@@ -118,8 +118,36 @@ pub fn check_build(system: &Path, programme: &str, manifest: &str, signature: &s
     Ok(m)
 }
 
-/// The downloaded files checked against the manifest: each one there, its size and hash right.
-pub fn check_downloads(m: &Manifest, downloaded: Vec<(String, Vec<u8>)>) -> Result<Ready, String> {
+/// A member's manifest as the coordinator handed it out (BP23): its text exactly as signed, the
+/// watermark key's signature, the keys taken (normally `identity::WATERMARK_KEYS`) and the
+/// player's own identity.
+pub struct Member<'a> {
+    pub manifest: Option<&'a str>,
+    pub signature: Option<&'a str>,
+    pub keys: &'a [&'a str],
+    pub identity: &'a str,
+}
+
+/// The downloaded files checked against the manifest: each one there, its size and hash right
+/// (a file with a mark slot: with the slot zeroed). A file with a slot must also be the marked
+/// copy `member`'s manifest names for this player (whole), with a mark in its slot: the beta
+/// key's manifest vouches for every byte but the mark, the watermark key's for the mark.
+pub fn check_downloads(m: &Manifest, downloaded: Vec<(String, Vec<u8>)>, member: &Member) -> Result<Ready, String> {
+    let marked = if m.files.iter().any(|f| f.slot.is_some()) {
+        let (Some(text), Some(sig)) = (member.manifest, member.signature) else {
+            return Err("The build's marked files came without the coordinator's word for them: not installed.".into());
+        };
+        if !identity::beta_member_signed(member.keys, text.as_bytes(), sig) {
+            return Err("The marked files aren't signed with the coordinator's watermark key: not installed.".into());
+        }
+        let mm = hooks_config::beta::parse_member(text.as_bytes()).map_err(|e| format!("{e}: not installed."))?;
+        if mm.programme != m.programme || mm.build != m.build || mm.identity != member.identity {
+            return Err("The marked files were handed out for another build or player: not installed.".into());
+        }
+        mm.files
+    } else {
+        Vec::new()
+    };
     let mut files = Vec::new();
     for f in &m.files {
         let Some((_, data)) = downloaded.iter().find(|(p, _)| *p == f.path) else {
@@ -127,6 +155,13 @@ pub fn check_downloads(m: &Manifest, downloaded: Vec<(String, Vec<u8>)>) -> Resu
         };
         if !hooks_config::beta::matches(f, data) {
             return Err(format!("{} isn't the file the build names (its size or hash differs): not installed.", f.path));
+        }
+        if let Some(slot) = f.slot {
+            let named = marked.iter().find(|x| x.path == f.path).is_some_and(|x| x.sha256 == hooks_config::beta::sha256_hex(data));
+            let has_mark = hooks_config::beta::slot_bytes(data, slot).and_then(hooks_config::beta::Mark::read).is_some();
+            if !named || !has_mark {
+                return Err(format!("{} isn't the copy handed out to you: not installed.", f.path));
+            }
         }
         let rel = relative(&f.path).ok_or_else(|| format!("{}: not in src/SYSTEM", f.path))?;
         files.push((rel.to_string(), data.clone()));
@@ -435,13 +470,75 @@ pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
             }
             downloaded.push((link.path, bytes.to_vec()));
         }
-        check_downloads(&m, downloaded)
+        let me = identity.global_id();
+        let member = Member {
+            manifest: links.member_manifest.as_deref(),
+            signature: links.member_signature.as_deref(),
+            keys: identity::WATERMARK_KEYS,
+            identity: &me,
+        };
+        check_downloads(&m, downloaded, &member)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_MEMBER: Member<'static> = Member {
+        manifest: None,
+        signature: None,
+        keys: &[],
+        identity: "",
+    };
+
+    /// BP23: a marked file needs the beta key's manifest (slot zeroed) and the watermark key's
+    /// member manifest (whole, for this player), and a mark in its slot.
+    #[test]
+    fn a_marked_file_needs_both_keys_and_its_mark() {
+        use hooks_config::beta::Mark;
+        use hooks_config::beta::Slot;
+        let (beta_key, watermark, me) = (identity::Identity::generate(), identity::Identity::generate(), identity::Identity::generate().global_id());
+        let slot = Slot { offset: 100, len: 64 };
+        let base = vec![0u8; 200];
+        let path = "src/SYSTEM/uplay_r1_loader.dll";
+        let m = serde_json::json!({ "programme": "ded", "build": 2, "version": "ded-0.1.2", "domain": "beta.example.org",
+            "files": [{ "path": path, "sha256": hooks_config::beta::sha256_slot_zeroed(&base, Some(slot)), "size": 200, "kind": "dll", "slot": { "offset": 100, "len": 64 } }] })
+        .to_string();
+        let system = dir("marked");
+        let checked = check_build(&system, "ded", &m, &beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), &[&beta_key.global_id()]).unwrap();
+        let mark = Mark {
+            build: 2,
+            tag: Mark::tag_of(&me),
+            nonce: [3; 12],
+            mac: [4; 32],
+        };
+        let copy = hooks_config::beta::with_mark(&base, slot, &mark).unwrap();
+        let member_text = |data: &[u8], who: &str| {
+            serde_json::json!({ "programme": "ded", "build": 2, "identity": who, "files": [{ "path": path, "sha256": hooks_config::beta::sha256_hex(data) }] }).to_string()
+        };
+        let keys = [watermark.global_id()];
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let try_with = |data: &[u8], text: &str, signer: &identity::Identity| {
+            let sig = signer.sign(&identity::beta_member_message(text.as_bytes()));
+            let member = Member {
+                manifest: Some(text),
+                signature: Some(&sig),
+                keys: &keys,
+                identity: &me,
+            };
+            check_downloads(&checked, vec![(path.into(), data.to_vec())], &member)
+        };
+        assert!(try_with(&copy, &member_text(&copy, &me), &watermark).is_ok(), "the marked copy handed to me");
+        assert!(check_downloads(&checked, vec![(path.into(), copy.clone())], &NO_MEMBER).is_err(), "no member manifest");
+        assert!(try_with(&copy, &member_text(&copy, &me), &beta_key).is_err(), "the beta key doesn't sign member manifests");
+        assert!(try_with(&copy, &member_text(&copy, "someone else"), &watermark).is_err(), "another player's copy");
+        assert!(try_with(&base, &member_text(&base, &me), &watermark).is_err(), "a blank (stripped) slot");
+        // A stolen watermark key: it can vouch for a changed file, but the beta key's hash fails.
+        let mut evil = copy.clone();
+        evil[10] = 0xcc;
+        assert!(try_with(&evil, &member_text(&evil, &me), &watermark).is_err(), "a byte changed outside the slot");
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("fe-beta-{name}-{}", std::process::id()));
@@ -463,7 +560,7 @@ mod tests {
         let m = manifest(build, files);
         let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
         let checked = check_build(system, "ded", &m, &sig, &[&key.global_id()])?;
-        check_downloads(&checked, files.iter().map(|(p, d)| (format!("src/SYSTEM/{p}"), d.to_vec())).collect())
+        check_downloads(&checked, files.iter().map(|(p, d)| (format!("src/SYSTEM/{p}"), d.to_vec())).collect(), &NO_MEMBER)
     }
 
     #[test]
@@ -477,10 +574,10 @@ mod tests {
         assert!(check_build(&system, "other", &m, &sig, &[&key.global_id()]).is_err(), "another beta's");
         let checked = check_build(&system, "ded", &m, &sig, &[&key.global_id()]).unwrap();
         assert!(
-            check_downloads(&checked, vec![("src/SYSTEM/uplay_r1_loader.dll".into(), b"tampered".to_vec())]).is_err(),
+            check_downloads(&checked, vec![("src/SYSTEM/uplay_r1_loader.dll".into(), b"tampered".to_vec())], &NO_MEMBER).is_err(),
             "a file that isn't the one named"
         );
-        assert!(check_downloads(&checked, vec![]).is_err(), "a file missing");
+        assert!(check_downloads(&checked, vec![], &NO_MEMBER).is_err(), "a file missing");
         let r = ready(&system, &key, 2, &[("uplay_r1_loader.dll", b"beta dll")]).unwrap();
         install(&system, &r).unwrap();
         assert!(ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"older")]).is_err(), "no downgrades");

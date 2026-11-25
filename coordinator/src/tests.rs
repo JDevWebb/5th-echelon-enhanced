@@ -6823,3 +6823,74 @@ async fn match_hours_are_exported_per_player_for_one_server() {
     let (_, body) = text("/api/match-hours?server=server-a&before=2000").await;
     assert_eq!(body.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["7 600", "8 600"], "{body}");
 }
+
+/// 0.5.7's BP23: a member's copy is marked in its slot only (the beta key's hash still holds),
+/// a bucket copy that isn't the build's own is never marked, and a leaked file's mark names the
+/// member it was handed to; a forged or blank one says so.
+#[tokio::test]
+async fn beta_marks_name_the_member_a_copy_was_handed_to() {
+    use hooks_config::beta::File;
+    use hooks_config::beta::Mark;
+    use hooks_config::beta::Slot;
+    let t = start("beta-marks").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let w = beta::Watermark::new(identity::Identity::generate());
+    beta::set_watermark(identity::Identity::from_secret(&w.key.secret()));
+    let (oni, kai) = (identity::Identity::generate().global_id(), identity::Identity::generate().global_id());
+
+    let mut base = vec![0x90u8; 1000];
+    base[900..964].fill(0);
+    let slot = Slot { offset: 900, len: 64 };
+    let f = File {
+        path: "src/SYSTEM/uplay_r1_loader.dll".into(),
+        sha256: hooks_config::beta::sha256_slot_zeroed(&base, Some(slot)),
+        size: 1000,
+        kind: "dll".into(),
+        slot: Some(slot),
+    };
+    let mark = w.mark("ded", 2, &oni, [1; 12]);
+    let copy = beta::marked_copy(&f, &base, &mark).unwrap();
+    assert!(hooks_config::beta::matches(&f, &copy), "the beta key's manifest still holds");
+    assert!(w.made("ded", &oni, &mark) && !w.made("ded", &kai, &mark), "the mark is Oni's, not Kai's");
+    let mut changed = base.clone();
+    changed[10] = 0;
+    assert!(beta::marked_copy(&f, &changed, &mark).is_err(), "a changed bucket copy isn't marked");
+    let mut filled = base.clone();
+    filled[900] = 1;
+    assert!(beta::marked_copy(&f, &filled, &mark).is_err(), "nor one with its slot not blank");
+
+    // The coordinator kept which nonce it handed Oni.
+    sqlx::query("INSERT INTO beta_programmes (id, name) VALUES ('ded', 'Dedicated host')")
+        .execute(&t.c.pool)
+        .await
+        .ok();
+    sqlx::query("INSERT INTO beta_marks (programme, build, identity, path, nonce, sha256, object, made_at) VALUES ('ded', 2, ?, ?, ?, ?, 'x', 1000)")
+        .bind(&oni)
+        .bind(&f.path)
+        .bind("01".repeat(12))
+        .bind(hooks_config::beta::sha256_hex(&copy))
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let trace = |mark: String| admin_call(&r, "POST", "/api/beta/ded/trace", &cookie, Some(json!({ "mark": mark })));
+    let (status, v) = trace(hex(hooks_config::beta::slot_bytes(&copy, slot).unwrap())).await;
+    assert_eq!(
+        (status, v["found"].as_bool(), v["identity"].as_str()),
+        (StatusCode::OK, Some(true), Some(oni.as_str())),
+        "{v}"
+    );
+    // A forged mark (Kai's tag on Oni's nonce, or a MAC made up), a blank slot: no member.
+    let mut forged = mark;
+    forged.tag = Mark::tag_of(&kai);
+    assert_eq!(trace(hex(&forged.to_bytes())).await.1["found"], json!(false));
+    let mut forged = mark;
+    forged.mac = [7; 32];
+    let (_, v) = trace(hex(&forged.to_bytes())).await;
+    assert!(v["found"] == json!(false) && v["why"].as_str().unwrap().contains("forged"), "{v}");
+    let (_, v) = trace("00".repeat(64)).await;
+    assert!(v["why"].as_str().unwrap().contains("blank"), "{v}");
+    let (_, v) = trace(hex(&w.mark("ded", 2, &kai, [2; 12]).to_bytes())).await;
+    assert!(v["why"].as_str().unwrap().contains("never handed out"), "{v}");
+}

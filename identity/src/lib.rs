@@ -248,6 +248,24 @@ pub fn beta_signed(keys: &[&str], manifest: &[u8], signature: &str) -> bool {
     keys.iter().any(|key| verify(key, &message, signature.trim()))
 }
 
+/// The public halves of the watermark keys (0.5.7's BP23): the coordinator's online key, which
+/// signs only members' manifests (which marked copy of a beta build's files each member was
+/// handed). It can't stand in for the beta key: the launcher also checks every file, slot
+/// zeroed, against the beta key's manifest, so a stolen watermark key changes only a mark.
+/// Rotating it: a launcher carries the old and new halves for one release. Empty until made.
+pub const WATERMARK_KEYS: &[&str] = &[];
+
+/// What the watermark key signs: a member's manifest, exactly as handed out (its bytes).
+pub fn beta_member_message(manifest: &[u8]) -> String {
+    format!("5th-echelon/beta-member/v1\n{}", base32_encode(&sha256(manifest)))
+}
+
+/// Whether one of `keys` (normally [`WATERMARK_KEYS`]) signed `manifest` as a member's.
+pub fn beta_member_signed(keys: &[&str], manifest: &[u8], signature: &str) -> bool {
+    let message = beta_member_message(manifest);
+    keys.iter().any(|key| verify(key, &message, signature.trim()))
+}
+
 fn sha256(data: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(data).into()
@@ -371,6 +389,11 @@ mod tests {
         // A release signature over the same bytes isn't a beta one, nor the other way round.
         let release = key.sign(&release_message("0.5.7", std::str::from_utf8(manifest).unwrap()));
         assert!(!beta_signed(&[&public], manifest, &release));
+        // Nor is a watermark (member manifest) signature a beta one, nor the other way round.
+        let member = key.sign(&beta_member_message(manifest));
+        assert!(beta_member_signed(&[&public], manifest, &member));
+        assert!(!beta_signed(&[&public], manifest, &member));
+        assert!(!beta_member_signed(&[&public], manifest, &signature));
         assert!(!verify(&public, &release_message("0.5.7", std::str::from_utf8(manifest).unwrap()), &signature));
     }
     #[test]

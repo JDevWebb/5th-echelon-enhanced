@@ -15,6 +15,7 @@
 //! * `POST /api/beta/<programme>/builds` `{manifest, signature}`: publishes one (signed with the
 //!   beta key; a higher build than any before).
 //! * `POST /api/beta/<programme>/builds/<build>` `{retired}`: retires one, or hands it out again.
+//! * `POST /api/beta/<programme>/trace` `{mark}`: who a leaked file's mark names (BP23).
 
 use axum::extract::Path;
 use axum::extract::Query;
@@ -49,6 +50,33 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/members/{identity}", post(set_member))
         .route("/beta/{programme}/builds", get(builds).post(publish))
         .route("/beta/{programme}/builds/{build}", post(retire))
+        .route("/beta/{programme}/trace", post(trace))
+}
+
+#[derive(Deserialize)]
+struct Trace {
+    /// A leaked file's slot bytes, hex (the page reads them from the file).
+    mark: String,
+}
+
+/// Who a leaked file was handed to (BP23): read from its mark. Audited.
+async fn trace(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Json(t): Json<Trace>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.beta_trace(&programme, t.mark.trim()).await {
+        Ok(found) => {
+            let what = if found["found"] == true {
+                format!("{} in {programme}", identity::short(found["identity"].as_str().unwrap_or_default()))
+            } else {
+                format!("{programme}: no member")
+            };
+            c.audit(&s.username, Some(&client), "beta: leaked file traced", &what).await;
+            ok(found)
+        }
+        Err(e) => internal(e),
+    }
 }
 
 async fn builds(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {

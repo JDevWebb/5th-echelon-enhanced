@@ -117,6 +117,23 @@
       </div>
     </section>
   </div>
+
+  <section v-if="pid && pid !== NEW" class="panel">
+    <header><h2>Trace a leaked file</h2></header>
+    <p class="small muted">Each member's copy of a beta file with a mark slot carries their mark. Choose a file found outside the beta: the page reads its mark (only the mark is sent) and names who it was handed to.</p>
+    <div class="row">
+      <input type="file" :disabled="busy" @change="traceFile" />
+      <span class="small muted">{{ traceNote }}</span>
+    </div>
+    <div v-if="traced" class="card">
+      <template v-if="traced.found">
+        <b>{{ traced.name || short(traced.identity) }}</b>
+        <p class="small">Build {{ traced.build }}, {{ traced.path }}, handed out {{ fmt.when(traced.handed_out) }}. Member: {{ traced.state || 'no longer' }}.</p>
+        <p class="small muted">Remove them above with the reason, then publish a new build.</p>
+      </template>
+      <p v-else class="small">{{ traced.why }}</p>
+    </div>
+  </section>
 </template>
 
 <script setup>
@@ -151,6 +168,9 @@ const busy = ref(false);
 const error = ref('');
 const saved = ref('');
 const form = reactive({ id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
+const builds = ref([]);
+const traced = ref(null);
+const traceNote = ref('');
 
 async function loadProgrammes() {
   try {
@@ -173,9 +193,10 @@ async function loadLists() {
   if (!pid.value || pid.value === NEW) return;
   const id = encodeURIComponent(pid.value);
   try {
-    const [r, m] = await Promise.all([api('GET', `/beta/${id}/requests?state=${rfilter.value}`), api('GET', `/beta/${id}/members`)]);
+    const [r, m, b] = await Promise.all([api('GET', `/beta/${id}/requests?state=${rfilter.value}`), api('GET', `/beta/${id}/members`), api('GET', `/beta/${id}/builds`)]);
     requests.value = r.requests;
     members.value = m.members;
+    builds.value = b.builds;
   } catch (e) {
     error.value = e.message;
   }
@@ -211,6 +232,35 @@ const setMember = (m, state) =>
     await api('POST', `/beta/${encodeURIComponent(pid.value)}/members/${m.identity}`, { state, reason: reasons[m.identity] || '' });
     delete reasons[m.identity];
   });
+
+// BP23: a leaked file's mark, read where a build of this beta has a slot in a file of its size.
+async function traceFile(ev) {
+  const file = ev.target.files?.[0];
+  traced.value = null;
+  traceNote.value = '';
+  if (!file) return;
+  const slots = builds.value.flatMap(b => (b.slots || []).filter(s => s.size === file.size));
+  if (!slots.length) {
+    traceNote.value = 'Not one of this beta\'s marked files: its size matches none.';
+    return;
+  }
+  busy.value = true;
+  try {
+    let last = null;
+    for (const s of slots) {
+      const bytes = new Uint8Array(await file.slice(s.offset, s.offset + s.len).arrayBuffer());
+      const mark = Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
+      last = await api('POST', `/beta/${encodeURIComponent(pid.value)}/trace`, { mark });
+      if (last.found) break;
+    }
+    traced.value = last;
+  } catch (e) {
+    error.value = e.message;
+  } finally {
+    busy.value = false;
+    ev.target.value = '';
+  }
+}
 
 watch(rfilter, loadLists);
 watch(() => live.betaTick, () => { loadProgrammes(); loadLists(); });

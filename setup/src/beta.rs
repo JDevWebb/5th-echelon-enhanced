@@ -209,6 +209,12 @@ pub struct Build {
 pub struct Files {
     pub build: i64,
     pub files: Vec<Link>,
+    /// BP23: when the build has files with a mark slot, the member's manifest (exactly as
+    /// signed with the coordinator's watermark key) naming their marked copies, and its signature.
+    #[serde(default)]
+    pub member_manifest: Option<String>,
+    #[serde(default)]
+    pub member_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

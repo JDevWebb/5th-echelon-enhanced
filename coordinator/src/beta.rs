@@ -181,6 +181,101 @@ pub fn file_key(programme: &str, build: u64, path: &str) -> String {
     format!("{programme}/{build}/{path}")
 }
 
+/// Where a member's marked copy of a build's file is in the betas' bucket (BP23).
+pub fn marked_key(programme: &str, build: u64, nonce: &str, path: &str) -> String {
+    format!("{programme}/{build}/m/{nonce}/{path}")
+}
+
+/// The watermark key (BP23): the coordinator's online key for members' manifests, from
+/// `FE_BETA_WATERMARK_KEY` (a key file's text, as `release-sign keygen` writes it; its public half
+/// goes in `identity::WATERMARK_KEYS`), and the mark secret derived from it (so it rotates with
+/// it). Without one, no build with a slot is handed out.
+pub struct Watermark {
+    pub key: identity::Identity,
+    pub mac_secret: [u8; 32],
+}
+
+impl Watermark {
+    pub fn new(key: identity::Identity) -> Self {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(b"5th-echelon/beta-mark-secret/v1\n");
+        h.update(key.secret());
+        Watermark {
+            key,
+            mac_secret: h.finalize().into(),
+        }
+    }
+
+    fn mac(&self, programme: &str, build: u64, identity: &str, nonce: &[u8; 12]) -> [u8; 32] {
+        use hmac::Mac as _;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.mac_secret).expect("any key length");
+        mac.update(&hooks_config::beta::Mark::mac_input(programme, build, identity, nonce));
+        mac.finalize().into_bytes().into()
+    }
+
+    /// The mark for `identity`'s copy of `programme`'s `build`.
+    pub fn mark(&self, programme: &str, build: u64, identity: &str, nonce: [u8; 12]) -> hooks_config::beta::Mark {
+        hooks_config::beta::Mark {
+            build,
+            tag: hooks_config::beta::Mark::tag_of(identity),
+            nonce,
+            mac: self.mac(programme, build, identity, &nonce),
+        }
+    }
+
+    /// Whether this coordinator made `mark` for `identity` (its tag and MAC).
+    pub fn made(&self, programme: &str, identity: &str, mark: &hooks_config::beta::Mark) -> bool {
+        use hmac::Mac as _;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.mac_secret).expect("any key length");
+        mac.update(&hooks_config::beta::Mark::mac_input(programme, mark.build, identity, &mark.nonce));
+        mark.tag == hooks_config::beta::Mark::tag_of(identity) && mac.verify_slice(&mark.mac).is_ok()
+    }
+}
+
+/// The watermark key, if the coordinator has one (tests set theirs with [`set_watermark`]).
+fn watermark() -> Option<std::sync::Arc<Watermark>> {
+    #[cfg(test)]
+    if let Some(w) = TEST_WATERMARK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
+        return Some(w);
+    }
+    static KEY: std::sync::OnceLock<Option<std::sync::Arc<Watermark>>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let text = std::env::var("FE_BETA_WATERMARK_KEY").ok()?;
+        let secret: Option<[u8; 32]> = identity::base32_decode(text.trim()).and_then(|s| s.try_into().ok());
+        match secret {
+            Some(s) => Some(std::sync::Arc::new(Watermark::new(identity::Identity::from_secret(&s)))),
+            None => {
+                tracing::warn!("FE_BETA_WATERMARK_KEY isn't a key; no marked beta builds");
+                None
+            }
+        }
+    })
+    .clone()
+}
+
+#[cfg(test)]
+static TEST_WATERMARK: std::sync::Mutex<Option<std::sync::Arc<Watermark>>> = std::sync::Mutex::new(None);
+
+/// Sets the tests' watermark key.
+#[cfg(test)]
+pub fn set_watermark(key: identity::Identity) {
+    *TEST_WATERMARK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(Watermark::new(key)));
+}
+
+/// A member's marked copy of `base` (the bucket's copy of file `f`, its slot blank): checked
+/// against the beta key's manifest first, so only the build's own bytes are ever marked.
+pub fn marked_copy(f: &hooks_config::beta::File, base: &[u8], mark: &hooks_config::beta::Mark) -> Result<Vec<u8>, &'static str> {
+    let slot = f.slot.ok_or("no slot")?;
+    if !hooks_config::beta::matches(f, base) {
+        return Err("the bucket's copy isn't the file the build names");
+    }
+    if hooks_config::beta::slot_bytes(base, slot).is_none_or(|b| b.iter().any(|&x| x != 0)) {
+        return Err("the bucket's copy has something in its slot");
+    }
+    hooks_config::beta::with_mark(base, slot, mark).ok_or("its slot is shorter than a mark")
+}
+
 impl Coordinator {
     /// Publishes a beta build (admins): its manifest exactly as signed, which must read, be this
     /// programme's, carry a beta key's signature, and be a higher build than any before.
@@ -243,7 +338,9 @@ impl Coordinator {
             .map(|(build, version, by, at, retired_at, manifest, links, members)| {
                 let m = hooks_config::beta::parse(manifest.as_bytes()).ok();
                 json!({ "build": build, "version": version, "published_by": by, "published_at": at, "retired_at": retired_at,
-                        "files": m.as_ref().map_or(0, |m| m.files.len()), "notes": m.map(|m| m.notes).unwrap_or_default(),
+                        "files": m.as_ref().map_or(0, |m| m.files.len()),
+                        "slots": m.as_ref().map(|m| m.files.iter().filter_map(|f| f.slot.map(|s| json!({ "path": f.path, "size": f.size, "offset": s.offset, "len": s.len }))).collect::<Vec<_>>()).unwrap_or_default(),
+                        "notes": m.map(|m| m.notes).unwrap_or_default(),
                         "links": links, "members": members })
             })
             .collect();
@@ -294,8 +391,19 @@ impl Coordinator {
             return Ok(Err("Beta downloads aren't set up on this network yet."));
         };
         let mut links = Vec::new();
+        let mut marked = Vec::new();
         for f in &m.files {
-            let key = file_key(programme, m.build, &f.path);
+            let key = if f.slot.is_some() {
+                match self.beta_marked(store, programme, &m, f, identity, now).await? {
+                    Ok((key, sha256)) => {
+                        marked.push(hooks_config::beta::MemberFile { path: f.path.clone(), sha256 });
+                        key
+                    }
+                    Err(why) => return Ok(Err(why)),
+                }
+            } else {
+                file_key(programme, m.build, &f.path)
+            };
             links.push(json!({ "path": f.path, "url": store.presigned_get(&key, LINK_FOR, now), "sha256": f.sha256, "size": f.size }));
             sqlx::query("INSERT INTO beta_downloads (programme, build, identity, path, at) VALUES (?, ?, ?, ?, ?)")
                 .bind(programme)
@@ -306,7 +414,122 @@ impl Coordinator {
                 .execute(&self.pool)
                 .await?;
         }
-        Ok(Ok(json!({ "build": build, "expires_in": LINK_FOR, "files": links })))
+        let mut answer = json!({ "build": build, "expires_in": LINK_FOR, "files": links });
+        if !marked.is_empty() {
+            let Some(w) = watermark() else {
+                return Ok(Err("Beta downloads aren't set up on this network yet."));
+            };
+            let member = hooks_config::beta::MemberManifest {
+                programme: programme.to_string(),
+                build: m.build,
+                identity: identity.to_string(),
+                files: marked,
+            };
+            let text = serde_json::to_string(&member).unwrap_or_default();
+            answer["member_signature"] = json!(w.key.sign(&identity::beta_member_message(text.as_bytes())));
+            answer["member_manifest"] = json!(text);
+        }
+        Ok(Ok(answer))
+    }
+
+    /// The bucket key and SHA-256 of `identity`'s marked copy of file `f` of build `m` (BP23):
+    /// made the first time (the base copy fetched, checked, marked, put back under the member's
+    /// nonce) and the same copy after that.
+    async fn beta_marked(
+        &self,
+        store: &objstore::Store,
+        programme: &str,
+        m: &hooks_config::beta::Manifest,
+        f: &hooks_config::beta::File,
+        identity: &str,
+        now: i64,
+    ) -> sqlx::Result<Result<(String, String), &'static str>> {
+        let build = i64::try_from(m.build).unwrap_or(i64::MAX);
+        let made: Option<(String, String)> = sqlx::query_as("SELECT object, sha256 FROM beta_marks WHERE programme = ? AND build = ? AND identity = ? AND path = ?")
+            .bind(programme)
+            .bind(build)
+            .bind(identity)
+            .bind(&f.path)
+            .fetch_optional(&self.pool)
+            .await?;
+        if let Some(made) = made {
+            return Ok(Ok(made));
+        }
+        let Some(w) = watermark() else {
+            return Ok(Err("Beta downloads aren't set up on this network yet."));
+        };
+        const NOT_READY: &str = "The beta's files couldn't be got ready: try again in a while.";
+        let base = match store.get(&crate::http(), &file_key(programme, m.build, &f.path)).await {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                tracing::warn!("beta {programme} build {}: {} isn't in the bucket", m.build, f.path);
+                return Ok(Err(NOT_READY));
+            }
+            Err(e) => {
+                tracing::warn!("beta {programme} build {}: {}: {e}", m.build, f.path);
+                return Ok(Err(NOT_READY));
+            }
+        };
+        let nonce: [u8; 12] = rand::random();
+        let copy = match marked_copy(f, &base, &w.mark(programme, m.build, identity, nonce)) {
+            Ok(c) => c,
+            Err(why) => {
+                tracing::warn!("beta {programme} build {}: {}: {why}", m.build, f.path);
+                return Ok(Err(NOT_READY));
+            }
+        };
+        let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let key = marked_key(programme, m.build, &nonce_hex, &f.path);
+        let sha256 = hooks_config::beta::sha256_hex(&copy);
+        if let Err(e) = store.put(&crate::http(), &key, copy, "application/octet-stream").await {
+            tracing::warn!("beta {programme} build {}: {}: {e}", m.build, f.path);
+            return Ok(Err(NOT_READY));
+        }
+        sqlx::query("INSERT INTO beta_marks (programme, build, identity, path, nonce, sha256, object, made_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            .bind(programme)
+            .bind(build)
+            .bind(identity)
+            .bind(&f.path)
+            .bind(&nonce_hex)
+            .bind(&sha256)
+            .bind(&key)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(Ok((key, sha256)))
+    }
+
+    /// Who a leaked file's mark names (BP23, admins): `mark` is its slot's bytes, hex. The mark
+    /// is looked up by its nonce, and its tag and MAC checked: a mark this coordinator didn't make
+    /// (forged, or from another network) or none (a blank or stripped slot) says so.
+    pub(crate) async fn beta_trace(&self, programme: &str, mark_hex: &str) -> sqlx::Result<Value> {
+        let bytes: Option<Vec<u8>> = (mark_hex.len() % 2 == 0 && mark_hex.len() <= 2 * hooks_config::beta::MAX_SLOT as usize)
+            .then(|| (0..mark_hex.len()).step_by(2).map(|i| u8::from_str_radix(mark_hex.get(i..i + 2)?, 16).ok()).collect())
+            .flatten();
+        let Some(mark) = bytes.as_deref().and_then(hooks_config::beta::Mark::read) else {
+            return Ok(json!({ "found": false, "why": "No mark in it: its slot is blank or was changed (stripped)." }));
+        };
+        let nonce: String = mark.nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let row: Option<(String, i64, String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT k.identity, k.build, k.path, k.made_at, m.name, m.state FROM beta_marks k
+             LEFT JOIN beta_members m ON m.programme = k.programme AND m.identity = k.identity
+             WHERE k.programme = ? AND k.nonce = ?",
+        )
+        .bind(programme)
+        .bind(&nonce)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((identity, build, path, made_at, name, state)) = row else {
+            return Ok(json!({ "found": false, "why": "A mark this beta never handed out: forged, or another network's." }));
+        };
+        let genuine = i64::try_from(mark.build).ok() == Some(build) && watermark().is_some_and(|w| w.made(programme, &identity, &mark));
+        if !genuine {
+            return Ok(json!({ "found": false, "why": "The mark's proof doesn't hold: it was forged or changed." }));
+        }
+        Ok(
+            json!({ "found": true, "identity": identity, "name": name.unwrap_or_default(), "state": state.unwrap_or_default(),
+                   "build": build, "path": path, "handed_out": made_at }),
+        )
     }
 
     /// A player's view (`GET /v1/beta`): each programme open to requests or that they've asked

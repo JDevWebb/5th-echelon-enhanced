@@ -199,6 +199,126 @@ pub fn matches(f: &File, data: &[u8]) -> bool {
     data.len() as u64 == f.size && sha256_slot_zeroed(data, f.slot) == f.sha256
 }
 
+/// A member's mark (BP23), as the coordinator writes it into the slot of their copy: who it was
+/// handed to, without the coordinator's secret to prove it.
+///
+/// `5EM1` · the build (8 bytes, big-endian) · the member's tag (the first 8 bytes of the SHA-256
+/// of their identity) · a nonce (12 bytes) · a MAC (32 bytes, HMAC-SHA256 with the coordinator's
+/// mark secret over [`Mark::mac_input`]). 64 bytes; the rest of a longer slot stays zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub build: u64,
+    pub tag: [u8; 8],
+    pub nonce: [u8; 12],
+    pub mac: [u8; 32],
+}
+
+/// A mark's length: a slot holding marks is at least this long.
+pub const MARK_LEN: usize = 64;
+const MARK_MAGIC: &[u8; 4] = b"5EM1";
+
+impl Mark {
+    /// A member's tag: the first 8 bytes of the SHA-256 of their identity.
+    pub fn tag_of(identity: &str) -> [u8; 8] {
+        let d = sha2::Sha256::digest(identity.as_bytes());
+        let mut t = [0u8; 8];
+        t.copy_from_slice(&d[..8]);
+        t
+    }
+
+    /// What the MAC covers: the programme, the build, the member's whole identity, the nonce.
+    pub fn mac_input(programme: &str, build: u64, identity: &str, nonce: &[u8; 12]) -> Vec<u8> {
+        let mut v = format!("5th-echelon/beta-mark/v1\n{programme}\n{build}\n{identity}\n").into_bytes();
+        v.extend_from_slice(nonce);
+        v
+    }
+
+    pub fn to_bytes(&self) -> [u8; MARK_LEN] {
+        let mut b = [0u8; MARK_LEN];
+        b[..4].copy_from_slice(MARK_MAGIC);
+        b[4..12].copy_from_slice(&self.build.to_be_bytes());
+        b[12..20].copy_from_slice(&self.tag);
+        b[20..32].copy_from_slice(&self.nonce);
+        b[32..64].copy_from_slice(&self.mac);
+        b
+    }
+
+    /// Reads a mark from a slot's bytes. `None`: no mark there (blank, stripped or not one).
+    pub fn read(slot: &[u8]) -> Option<Self> {
+        if slot.len() < MARK_LEN || &slot[..4] != MARK_MAGIC {
+            return None;
+        }
+        let mut m = Mark {
+            build: u64::from_be_bytes(slot[4..12].try_into().ok()?),
+            tag: [0; 8],
+            nonce: [0; 12],
+            mac: [0; 32],
+        };
+        m.tag.copy_from_slice(&slot[12..20]);
+        m.nonce.copy_from_slice(&slot[20..32]);
+        m.mac.copy_from_slice(&slot[32..64]);
+        Some(m)
+    }
+}
+
+/// The bytes of `slot` in `data`, if it's inside.
+pub fn slot_bytes(data: &[u8], slot: Slot) -> Option<&[u8]> {
+    let start = usize::try_from(slot.offset).ok()?;
+    data.get(start..start.checked_add(usize::try_from(slot.len).ok()?)?)
+}
+
+/// `data` with `mark` written at the start of `slot` (the rest of the slot zeroed). `None`: the
+/// slot isn't inside, or is shorter than a mark.
+pub fn with_mark(data: &[u8], slot: Slot, mark: &Mark) -> Option<Vec<u8>> {
+    let start = usize::try_from(slot.offset).ok()?;
+    let len = usize::try_from(slot.len).ok()?;
+    if len < MARK_LEN || start.checked_add(len)? > data.len() {
+        return None;
+    }
+    let mut out = data.to_vec();
+    out[start..start + len].fill(0);
+    out[start..start + MARK_LEN].copy_from_slice(&mark.to_bytes());
+    Some(out)
+}
+
+/// A member's manifest (BP23): the coordinator's word, signed with its online watermark key
+/// (`identity::beta_member_signed`), that these marked copies of `build`'s files are the ones
+/// handed to `identity`. The launcher takes a file with a slot only when it matches both the
+/// beta key's manifest (slot zeroed) and this (whole).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberManifest {
+    pub programme: String,
+    pub build: u64,
+    pub identity: String,
+    pub files: Vec<MemberFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberFile {
+    pub path: String,
+    /// Of the whole marked copy.
+    pub sha256: String,
+}
+
+/// Reads a member's manifest (its signature is checked apart, over the same bytes).
+pub fn parse_member(bytes: &[u8]) -> Result<MemberManifest, Refused> {
+    if bytes.len() > MAX_MANIFEST {
+        return refused("the member manifest is too large");
+    }
+    let m: MemberManifest = serde_json::from_slice(bytes).map_err(|e| Refused(format!("the member manifest can't be read: {e}")))?;
+    if !valid_programme(&m.programme) || m.build == 0 || m.files.len() > MAX_FILES || m.files.iter().any(|f| !valid_sha256(&f.sha256)) {
+        return refused("the member manifest isn't one");
+    }
+    Ok(m)
+}
+
+/// The SHA-256 of `data`, lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    sha256_slot_zeroed(data, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +368,28 @@ mod tests {
         ] {
             assert!(allowed_path(path, kind).is_err(), "{path} as {kind}");
         }
+    }
+
+    #[test]
+    fn a_mark_goes_in_its_slot_and_reads_back() {
+        let base = vec![7u8; 300];
+        let mut base = base;
+        base[200..264].fill(0);
+        let slot = Slot { offset: 200, len: 64 };
+        let mark = Mark {
+            build: 3,
+            tag: Mark::tag_of("ID-A"),
+            nonce: [9; 12],
+            mac: [5; 32],
+        };
+        let marked = with_mark(&base, slot, &mark).unwrap();
+        assert_eq!(sha256_slot_zeroed(&marked, Some(slot)), sha256_slot_zeroed(&base, Some(slot)), "the code is the same");
+        assert_ne!(sha256_hex(&marked), sha256_hex(&base));
+        assert_eq!(Mark::read(slot_bytes(&marked, slot).unwrap()), Some(mark));
+        assert_eq!(Mark::read(slot_bytes(&base, slot).unwrap()), None, "a blank slot holds no mark");
+        assert!(with_mark(&base, Slot { offset: 200, len: 32 }, &mark).is_none(), "a slot too short");
+        assert!(with_mark(&base, Slot { offset: 280, len: 64 }, &mark).is_none(), "a slot past the end");
+        assert_ne!(Mark::tag_of("ID-A"), Mark::tag_of("ID-B"));
     }
 
     #[test]
