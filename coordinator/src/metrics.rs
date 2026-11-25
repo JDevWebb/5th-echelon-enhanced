@@ -425,8 +425,7 @@ impl Coordinator {
             ("DELETE FROM audit WHERE at < ?", HOURLY_FOR),
             ("DELETE FROM daily_players WHERE day < ?", HOURLY_FOR),
             ("DELETE FROM alerts WHERE resolved_at < ?", HOURLY_FOR),
-            ("DELETE FROM play_sessions WHERE COALESCE(ended, started) < ?", crate::players::KEEP_FOR),
-            ("DELETE FROM matches WHERE ended < ?", crate::players::KEEP_FOR),
+            // Players' matches and play sessions: kept (retention, 0.5.7), deleted by an admin.
             ("DELETE FROM player_actions WHERE created_at < ?", crate::players::KEEP_FOR),
             ("DELETE FROM pulses WHERE at < ?", LIVE_FOR),
             ("DELETE FROM live_feed WHERE at < ?", LIVE_FOR),
@@ -435,7 +434,7 @@ impl Coordinator {
             sqlx::query(sql).bind(now - keep).execute(&self.pool).await?;
         }
         self.prune_reports().await?;
-        self.prune_session_events().await?;
+        self.archive_session_events(now).await?;
         self.prune_content().await?;
         self.prune_support().await?;
         self.prune_chat().await?;

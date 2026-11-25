@@ -9,8 +9,8 @@
 //! [`MAX_UPLOAD`] (the RPC's limit) and unpacking to at most the crate's limit.
 //!
 //! 0.5.6's RP3: with an R2 key (`FE_RECORDINGS_R2_*`, an environment file the operator writes),
-//! each recording goes up to R2 at [`r2_key`] with its note beside it, where it's kept 30 days
-//! (the bucket's lifecycle rule) for the admins' reviews; the copy here is then a cache, deleted
+//! each recording goes up to R2 at [`r2_key`] with its note beside it, where it's kept until an admin deletes it (0.5.7)
+//! for the admins' reviews; the copy here is then a cache, deleted
 //! [`CACHED_FOR`] after it's up ([`upload_pending`]: queued, retried each minute, the ones here at
 //! the start too). One not up after a day is said in the log and the pulse's metrics.
 
@@ -282,7 +282,7 @@ pub async fn keep_uploading(store: objstore::Store, logger: slog::Logger) {
         slog::warn!(logger, "Recordings: no HTTP client; they stay here only");
         return;
     };
-    slog::info!(logger, "Recordings: kept in R2 ({}, bucket {}) for 30 days, here a cache", store.endpoint, store.bucket);
+    slog::info!(logger, "Recordings: kept in R2 ({}, bucket {}), here a cache", store.endpoint, store.bucket);
     loop {
         let sent = upload_pending(&store, &client, &logger).await;
         if sent > 0 {

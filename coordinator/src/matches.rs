@@ -7,7 +7,7 @@
 //! host, players, how each left, whether it got under way, and when it ended (its host's leave
 //! with `ended`). A player's game writes its stats at the end of a match or mission
 //! (`stats`, with the room since 0.5.6): those values are the player's result. A match keeps
-//! its rows after its events (30 days) and recordings (30 days) are gone.
+//! its rows after its older events are archived and its recordings deleted (an admin decides, 0.5.7).
 //!
 //! Every number here is as a player's game gave it, so it can be doctored; the Match page sets
 //! the players' results side by side (one side's wins are the other's losses).
@@ -323,7 +323,7 @@ impl Coordinator {
                     .await?;
             let end = ended_at.unwrap_or(last_at);
             // Recordings: a player's sent within 15 minutes of the match's end (the events'
-            // 30 days, as R2 keeps them).
+            // live ones: recording events stay out of the archive).
             let recordings: i64 = sqlx::query_scalar(
                 "SELECT COUNT(DISTINCT json_extract(e.detail, '$.id')) FROM session_events e
                   WHERE e.server_id = ?1 AND e.kind = 'recording' AND e.at BETWEEN ?2 AND ?3

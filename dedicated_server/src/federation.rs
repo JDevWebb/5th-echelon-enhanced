@@ -1269,6 +1269,8 @@ async fn carry_out_actions(logger: &Logger, storage: &Arc<Storage>, client: &Coo
             None => {
                 let outcome = if action.kind == "send_recording" {
                     send_recording(client, &action).await
+                } else if action.kind == "delete_match" {
+                    crate::players::delete_match(storage, &action).await
                 } else {
                     crate::players::perform(logger, storage, &action).await
                 };

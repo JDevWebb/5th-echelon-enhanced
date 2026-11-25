@@ -112,6 +112,17 @@
       </ul>
     </section>
   </template>
+  <section v-if="!local" class="panel">
+    <header><h2>Delete this recording</h2><span class="small muted">when it's no longer needed for fair play reviews</span></header>
+    <div class="row">
+      <button v-if="!confirmDelete" class="small danger" type="button" :disabled="deletingRec" @click="confirmDelete = true">Delete this recording…</button>
+      <template v-else>
+        <button class="small danger" type="button" :disabled="deletingRec" @click="deleteRecording">Yes, delete it</button>
+        <button class="small" type="button" :disabled="deletingRec" @click="confirmDelete = false">Keep it</button>
+      </template>
+      <span class="small muted">{{ deletedRec }}</span>
+    </div>
+  </section>
 </template>
 
 <script setup>
@@ -129,6 +140,22 @@ import { session } from '../lib/session.js';
 const props = defineProps({ server: { type: String, default: '' }, player: { type: String, default: '' }, id: { type: String, default: '' } });
 // /replay/files: recordings opened from this computer, none fetched.
 const local = computed(() => !props.id);
+// Retention (0.5.7): an admin deletes a recording that's no longer needed (here and in R2).
+const confirmDelete = ref(false);
+const deletingRec = ref(false);
+const deletedRec = ref('');
+async function deleteRecording() {
+  deletingRec.value = true;
+  try {
+    const d = await api('DELETE', `/recordings/${encodeURIComponent(props.server)}/${encodeURIComponent(props.id)}`);
+    deletedRec.value = d.left_in_r2?.length ? 'Deleted here; still in R2: the coordinator\'s R2 key can\'t delete (delete it in the dashboard).' : 'Deleted.';
+    confirmDelete.value = false;
+  } catch (e) {
+    deletedRec.value = e.message;
+  } finally {
+    deletingRec.value = false;
+  }
+}
 // The recordings' own bytes, to download: [{ name, bytes }].
 const files = ref([]);
 

@@ -120,6 +120,34 @@ pub(super) async fn close_stints(conn: &mut sqlx::SqliteConnection, which: Stint
         StintEnd::Now => format!("MIN({NOW}, COALESCE(mp.seen_at, mp.stint_start) + 90)"),
         StintEnd::LastSeen => "COALESCE(mp.seen_at, mp.stint_start)".to_string(),
     };
+    // The permanent history first (retention, 0.5.7): the match, then each closing stint's time
+    // added to its player's row in it.
+    let started = "CAST(strftime('%s', g.created_at) AS INTEGER)";
+    let history = format!(
+        "INSERT INTO match_history (game_id, started_at, ended_at, peak_players, private, attributes)
+         SELECT g.id, {started}, MAX({until}), g.peak_players, COALESCE(g.is_private, 0), COALESCE(g.attributes, '')
+         FROM match_players mp JOIN game_sessions g ON g.id = mp.game_id
+         WHERE mp.stint_start IS NOT NULL AND g.peak_players >= 2 AND {filter}
+         GROUP BY g.id
+         ON CONFLICT (game_id, started_at) DO UPDATE SET ended_at = MAX(ended_at, excluded.ended_at), peak_players = MAX(peak_players, excluded.peak_players)"
+    );
+    let mut q = sqlx::query(&history);
+    for b in &binds {
+        q = q.bind(*b);
+    }
+    q.execute(&mut *conn).await?;
+    let history_players = format!(
+        "INSERT INTO match_history_players (match_id, user_id, seconds, stints)
+         SELECT h.id, mp.user_id, MAX(0, {until} - mp.stint_start), 1
+         FROM match_players mp JOIN game_sessions g ON g.id = mp.game_id JOIN match_history h ON h.game_id = g.id AND h.started_at = {started}
+         WHERE mp.stint_start IS NOT NULL AND g.peak_players >= 2 AND {filter}
+         ON CONFLICT (match_id, user_id) DO UPDATE SET seconds = seconds + excluded.seconds, stints = stints + 1"
+    );
+    let mut q = sqlx::query(&history_players);
+    for b in &binds {
+        q = q.bind(*b);
+    }
+    q.execute(&mut *conn).await?;
     let add = format!(
         "UPDATE users SET match_seconds = match_seconds + (
             SELECT COALESCE(SUM(MAX(0, {until} - mp.stint_start)), 0) FROM match_players mp JOIN game_sessions g ON g.id = mp.game_id
@@ -148,6 +176,29 @@ impl Storage {
     pub(super) async fn close_stints(&self, which: Stints, end: StintEnd) -> sqlx::Result<()> {
         let mut conn = self.pool.acquire().await?;
         close_stints(&mut conn, which, end).await
+    }
+
+    /// Deletes a match from the history (an admin's `delete_match`): the server's room `game_id`
+    /// made at `started_at` (Unix seconds), as the coordinator names a match. Whether there was one.
+    /// The hours it gave stay on the accounts (a deleted match's review is over, not its play).
+    pub async fn delete_match_history(&self, game_id: u32, started_at: i64) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM match_history WHERE game_id = ? AND started_at = ?")
+            .bind(game_id)
+            .bind(started_at)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// A player's match history, newest first: (game id, started, ended, seconds, stints).
+    pub async fn match_history_of(&self, user_id: u32) -> Result<Vec<(i64, i64, i64, i64, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT h.game_id, h.started_at, h.ended_at, p.seconds, p.stints FROM match_history_players p JOIN match_history h ON h.id = p.match_id
+             WHERE p.user_id = ? ORDER BY h.started_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Each named account's time in matches (R2's PlayerHours): names matched ignoring case,
@@ -688,6 +739,44 @@ mod tests {
         assert!(about(seconds(&storage, "Ada"), 600), "under way: {}", seconds(&storage, "Ada"));
         storage.leave_game_session(a, game).unwrap();
         assert!(about(seconds(&storage, "Ada"), 600), "{}", seconds(&storage, "Ada"));
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_history_keeps_each_match_and_goes_with_the_account() {
+        let (storage, dir) = temp_storage("r2-history");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let game = match_with(&storage, &[a, b]);
+        back(&storage, game, a, 300, 0);
+        storage.leave_game_session(a, game).unwrap();
+        storage.add_participants(1, game, vec![], vec![a]).unwrap();
+        storage.note_match_player(game, a).unwrap();
+        back(&storage, game, a, 200, 0);
+        back(&storage, game, b, 900, 0);
+        storage.leave_game_session(a, game).unwrap();
+        storage.leave_game_session(b, game).unwrap();
+        // The live rows go; the history stays.
+        crate::storage::run(sqlx::query("DELETE FROM game_sessions WHERE id = ?").bind(game).execute(&storage.pool))
+            .unwrap()
+            .unwrap();
+        let ada = crate::storage::run(storage.match_history_of(a)).unwrap().unwrap();
+        assert_eq!(ada.len(), 1);
+        assert!(about(ada[0].3, 500) && ada[0].4 == 2, "{ada:?}");
+        let bo = crate::storage::run(storage.match_history_of(b)).unwrap().unwrap();
+        assert!(about(bo[0].3, 900), "{bo:?}");
+        // A deleted account takes its rows; an admin's delete_match takes the match.
+        crate::storage::run(storage.delete_user_async(a)).unwrap().unwrap();
+        let left: i64 = crate::storage::run(sqlx::query_scalar("SELECT COUNT(*) FROM match_history_players").fetch_one(&storage.pool))
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, 1, "only Bo's row");
+        let (game_id, started) = (bo[0].0, bo[0].1);
+        assert!(crate::storage::run(storage.delete_match_history(u32::try_from(game_id).unwrap(), started))
+            .unwrap()
+            .unwrap());
+        assert!(crate::storage::run(storage.match_history_of(b)).unwrap().unwrap().is_empty());
+        assert!(about(seconds(&storage, "Bo"), 900), "the hours stay");
         drop(storage);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -20,13 +20,14 @@ const ICON = {
   alerts: '<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4.5M12 17.5h.01"/>',
   security: '<path d="M12 3 19 6v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="m9 12 2 2 4-4"/>',
   matches: '<path d="M4 5h16M4 12h16M4 19h10"/><circle cx="18" cy="19" r="2"/>',
+  review: '<path d="M5 4h14v16H5z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   beta: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3l-5-9V3"/><path d="M7.5 15h9"/>',
 };
 const item = (id, label) => [id, label, ICON[id]];
 export const NAV = [
   ['', [item('inbox', 'Inbox'), item('players', 'Players')]],
   ['Support', [item('support', 'Support'), item('reports', 'Reports'), item('moderation', 'Chat and names')]],
-  ['Network', [item('overview', 'Overview'), item('servers', 'Servers'), item('live', 'Live matches'), item('matches', 'Matches'), item('sessions', 'Sessions'), item('network', 'Traffic')]],
+  ['Network', [item('overview', 'Overview'), item('servers', 'Servers'), item('live', 'Live matches'), item('matches', 'Matches'), item('review', 'Data review'), item('sessions', 'Sessions'), item('network', 'Traffic')]],
   ['Game health', [item('crashes', 'Crashes')]],
   ['Operations', [item('updates', 'Releases'), item('beta', 'Beta'), item('roadmap', 'Roadmap'), item('alerts', 'Alerts'), item('security', 'Admins and security')]],
 ];
@@ -49,6 +50,7 @@ export const router = createRouter({
     { path: '/live', component: () => import('./views/Live.vue') },
     { path: '/match/:server/:room/:since', component: () => import('./views/Match.vue'), props: true },
     { path: '/matches', component: () => import('./views/Matches.vue') },
+    { path: '/review', component: () => import('./views/Review.vue') },
     { path: '/sessions', component: () => import('./views/Sessions.vue') },
     { path: '/replay/files', component: () => import('./views/Replay.vue') },
     { path: '/replay/:server/:player/:id', component: () => import('./views/Replay.vue'), props: true },

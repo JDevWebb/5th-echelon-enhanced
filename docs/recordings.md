@@ -1,7 +1,9 @@
 # Match recordings in R2
 
-From 0.5.6 a network can keep its players' match recordings in a Cloudflare R2 bucket for 30
-days, for reviewing reported matches. Without it, each server keeps the recordings its players
+From 0.5.6 a network can keep its players' match recordings in a Cloudflare R2 bucket, for
+reviewing reported matches. From 0.5.7 they stay there until an admin deletes them: match data,
+replays included, is kept only for fair play reviews and to improve the network, and deleted when
+it's no longer needed for those, not after a set time. Without it, each server keeps the recordings its players
 send for a week, and the admin UI's replay viewer asks that server for one.
 
 ## What happens
@@ -12,17 +14,21 @@ send for a week, and the admin UI's replay viewer asks that server for one.
   deleted two days after it went up. One that hasn't gone up within a day is an alert on the
   admin UI ("hasn't put a recording in R2").
 - Recordings already on the server when it first starts with a key go up too.
-- The coordinator, with its own read-only key, fetches a recording from R2 when an admin opens
-  it. It still asks the player's server when it has no key, or R2 doesn't have it.
-- The bucket deletes each recording 30 days after it went up (a lifecycle rule).
+- The coordinator, with its own key, fetches a recording from R2 when an admin opens it. It still
+  asks the player's server when it has no key, or R2 doesn't have it.
+- A recording stays in the bucket until an admin deletes it (a match's page, a recording's page,
+  or deleting a player), and **Data review** in the admin UI lists matches older than a year every
+  three months for the admins to decide.
 
 ## Setting it up
 
-1. **A bucket**, for example `fe-recordings`. Add a lifecycle rule on the prefix `recordings/`:
-   delete objects 30 days after upload.
+1. **A bucket**, for example `fe-recordings`, with no lifecycle rule (a bucket set up for 0.5.6
+   had one deleting `recordings/` after 30 days: remove it from 0.5.7 on).
 2. **A key for each server** that takes recordings (the matchmaking server, or any game
    server): an R2 API token with Object Read & Write on that bucket only.
-3. **A read-only key for the coordinator**: Object Read only, on that bucket only.
+3. **A key for the coordinator**: Object Read & Write on that bucket only (from 0.5.7 it deletes
+   the recordings an admin deletes; a read-only key still works, and the admin UI says what it
+   couldn't delete).
 4. On each machine, as root, write `/etc/5th-echelon/recordings-r2.env` (mode 600):
 
    ```

@@ -41,6 +41,7 @@
 
 pub mod admin;
 pub mod alerts;
+pub mod archive;
 pub mod beta;
 pub mod chat;
 pub mod clients;
@@ -58,6 +59,7 @@ pub mod players;
 pub mod reboots;
 pub mod recordings;
 pub mod reports;
+pub mod retention;
 pub mod roadmap;
 pub mod sessions;
 pub mod standby;

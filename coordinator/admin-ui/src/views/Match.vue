@@ -49,7 +49,7 @@
       </table>
     </div>
   </section>
-  <div v-if="!stays.length && data" class="panel"><div class="empty">Nothing on record for this match (events are kept 30 days).</div></div>
+  <div v-if="!stays.length && data" class="panel"><div class="empty">Nothing on record for this match.</div></div>
   <section v-if="stays.length" class="panel">
     <header><h2>What happened</h2><span class="small muted">every player's side, in order</span></header>
     <div class="table-wrap">
@@ -65,10 +65,22 @@
       </table>
     </div>
   </section>
+  <section v-if="since" class="panel">
+    <header><h2>Delete this match</h2><span class="small muted">when it's no longer needed for fair play reviews or the network</span></header>
+    <p class="small muted">Deletes its players, results, rounds and recordings here and in R2, and asks its server to delete its history. Players keep the match hours it gave them. This can't be undone.</p>
+    <div class="row">
+      <button v-if="!confirming" class="small danger" type="button" :disabled="deleting" @click="confirming = true">Delete this match…</button>
+      <template v-else>
+        <button class="small danger" type="button" :disabled="deleting" @click="deleteMatch">Yes, delete it</button>
+        <button class="small" type="button" :disabled="deleting" @click="confirming = false">Keep it</button>
+      </template>
+      <span class="small" :class="deleteError ? 'err' : 'muted'">{{ deleteError || deleted }}</span>
+    </div>
+  </section>
 </template>
 
 <script setup>
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import PageTop from '../components/PageTop.vue';
 import Stat from '../components/Stat.vue';
 import { api } from '../lib/api.js';
@@ -130,6 +142,24 @@ const replay = computed(() => {
   const others = rest.map(r => `${r.server}~${r.player}~${r.id}`).join(',');
   return { count: list.length, to: { path: `/replay/${first.server}/${first.player}/${first.id}`, query: others ? { with: others } : {} } };
 });
+// Retention (0.5.7): an admin deletes a match that's no longer needed.
+const confirming = ref(false);
+const deleting = ref(false);
+const deleted = ref('');
+const deleteError = ref('');
+async function deleteMatch() {
+  deleting.value = true;
+  deleteError.value = '';
+  try {
+    const d = await api('DELETE', `/matches/${encodeURIComponent(props.server)}/${room.value}/${since.value}`);
+    deleted.value = `Deleted, with ${d.recordings} recording${d.recordings === 1 ? '' : 's'}.` + (d.left_in_r2?.length ? ` ${d.left_in_r2.length} still in R2: the coordinator's R2 key can't delete (delete them in the dashboard).` : '');
+    confirming.value = false;
+  } catch (e) {
+    deleteError.value = e.message;
+  } finally {
+    deleting.value = false;
+  }
+}
 const time = t => new Date(t * 1000).toLocaleString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
 // Every player's joins and leaves, and what they went through meanwhile.

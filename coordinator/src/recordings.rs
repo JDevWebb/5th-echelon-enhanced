@@ -1,5 +1,5 @@
 //! Match recordings brought here for the admin UI's replay viewer (the replay research, step
-//! 2). Players' games send them to their own server, which keeps them a week (30 days in R2 from 0.5.6); an admin asks
+//! 2). Players' games send them to their own server, which keeps them a week (in R2 from 0.5.6, until an admin deletes it from 0.5.7); an admin asks
 //! for one (`send_recording`, an action through the server's pulse), and the server posts it
 //! (`POST /v1/recordings/<id>`). Only one asked for in the last [`ASKED_WITHIN`] is taken, and
 //! only once it reads as a recording. Kept as files in the data folder's `recordings`
@@ -31,8 +31,8 @@ fn valid_key(key: &str, id: &str) -> bool {
             && *f == format!("{id}.{}", replay::EXTENSION))
 }
 
-/// The coordinator's R2 key for recordings (read only: `FE_RECORDINGS_R2_*`), if it has one.
-fn r2_store() -> Option<&'static objstore::Store> {
+/// The coordinator's R2 key for recordings (`FE_RECORDINGS_R2_*`: read, and from 0.5.7 delete for an admin deleting a match or a replay), if it has one.
+pub(crate) fn r2_store() -> Option<&'static objstore::Store> {
     static STORE: std::sync::OnceLock<Option<objstore::Store>> = std::sync::OnceLock::new();
     STORE
         .get_or_init(|| match objstore::Store::from_env("FE_RECORDINGS_R2") {

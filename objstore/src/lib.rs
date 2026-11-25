@@ -112,6 +112,22 @@ impl Store {
         }
     }
 
+    /// Deletes the object at `key` (gone already counts as deleted). The store's key must be
+    /// allowed to delete (retention, 0.5.7: an admin deleting a match or a replay).
+    pub async fn delete(&self, client: &reqwest::Client, key: &str) -> Result<(), String> {
+        let sha = hex(&sha2::Sha256::digest(b""));
+        let mut req = client.delete(self.url(key));
+        for (k, v) in self.sign("DELETE", key, &sha, &amz_now()) {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("{} from the store", resp.status()))
+        }
+    }
+
     /// A link anyone holding it can GET `key` with for `expires` seconds from `now` (Unix seconds),
     /// signed in its query (AWS Signature Version 4, presigned): the 0.5.7 beta's downloads, handed
     /// to one member at a time, so the store's key never leaves the coordinator.

@@ -28,7 +28,7 @@ use super::Shared;
 pub(super) fn routes() -> Router<Shared> {
     Router::new()
         .route("/recordings/{server}/{player}/{id}", post(ask))
-        .route("/recordings/{server}/{id}", get(fetch))
+        .route("/recordings/{server}/{id}", get(fetch).delete(remove))
 }
 
 async fn ask(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path((server, player, id)): Path<(String, i64, String)>) -> Response {
@@ -78,6 +78,23 @@ async fn fetch(State(c): State<Shared>, Extension(client): Extension<Client>, he
     match c.recording_asked(&server, &id).await {
         Ok(Some((status, message))) => (StatusCode::ACCEPTED, axum::Json(json!({ "status": status, "message": message }))).into_response(),
         Ok(None) => fail(StatusCode::NOT_FOUND, "not asked for yet"),
+        Err(e) => internal(e),
+    }
+}
+
+/// Deletes a recording (retention, 0.5.7): its R2 copy, its events, the copy here. Wants a second
+/// factor proved lately; audited.
+async fn remove(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path((server, id)): Path<(String, String)>) -> Response {
+    let s = match c.recent(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.delete_recording(&server, &id).await {
+        Ok(Some(done)) => {
+            c.audit(&s.username, Some(&client), "recording deleted", &format!("{server} {id}")).await;
+            ok(done.json())
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such recording."),
         Err(e) => internal(e),
     }
 }

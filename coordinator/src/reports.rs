@@ -8,7 +8,8 @@
 //!   again is the same report (answered `{ok: true}` and not stored twice). [`PER_HOUR`] new
 //!   reports an hour per server.
 //!
-//! Reports are kept [`KEEP_FOR`]; their files on disk (`reports/<id>/<name>.gz` in the
+//! Reports are kept until an admin deletes them (retention, 0.5.7: for fair play reviews and to
+//! improve the network); a report written more than [`KEEP_FOR`] ago isn't taken. Their files on disk (`reports/<id>/<name>.gz` in the
 //! coordinator's folder, gzip as received) up to [`STORAGE_CAP`] in all, the oldest reports'
 //! files going first. Admins read, resolve and delete them in the admin UI, and new ones are
 //! posted to the alert webhook (see [`Batcher`]).
@@ -41,7 +42,7 @@ const MAX_CLIENT_FIELD: usize = 64;
 pub const MAX_NOTE: usize = 500;
 /// The longest reply to a player, in characters.
 pub const MAX_REPLY: usize = 1000;
-/// Reports (and their files) are kept this long.
+/// A report older than this when it comes isn't taken.
 pub const KEEP_FOR: i64 = 90 * 86_400;
 /// The most the reports' files may take on disk (as stored, compressed).
 pub const STORAGE_CAP: u64 = 2 * 1024 * 1024 * 1024;
@@ -333,7 +334,7 @@ pub struct ListQuery {
 
 impl Coordinator {
     /// Where a report's files are.
-    fn report_dir(&self, id: &str) -> PathBuf {
+    pub(crate) fn report_dir(&self, id: &str) -> PathBuf {
         self.files_dir.join("reports").join(id)
     }
 
@@ -465,15 +466,10 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Removes reports past keeping, with their files. Run with the hourly rollup.
+    /// Keeps the reports' files within their storage cap (the oldest reports' files going first).
+    /// Reports themselves are kept until an admin deletes them (retention, 0.5.7). Run with the
+    /// hourly rollup.
     pub(crate) async fn prune_reports(&self) -> sqlx::Result<()> {
-        let old: Vec<String> = sqlx::query_scalar("DELETE FROM player_reports WHERE received_at < ? RETURNING id")
-            .bind(identity::now() - KEEP_FOR)
-            .fetch_all(&self.pool)
-            .await?;
-        for id in old {
-            let _ = tokio::fs::remove_dir_all(self.report_dir(&id)).await;
-        }
         self.cap_report_storage().await
     }
 

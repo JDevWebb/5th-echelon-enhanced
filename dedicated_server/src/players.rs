@@ -91,6 +91,25 @@ pub struct Action {
     /// For `send_recording`: which (recordings.rs).
     #[serde(default)]
     pub recording: Option<String>,
+    /// For `delete_match`: the room and when it was made (Unix seconds), as the coordinator
+    /// names a match.
+    #[serde(default)]
+    pub room: Option<u32>,
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// An admin deleted a match (retention, 0.5.7): its history on this server goes. Not a player's
+/// action, so before the player checks.
+pub async fn delete_match(storage: &Storage, action: &Action) -> Outcome {
+    let (Some(room), Some(since)) = (action.room, action.since) else {
+        return Outcome::failed("Which match wasn't said");
+    };
+    match storage.delete_match_history(room, since).await {
+        Ok(true) => Outcome::done(format!("Deleted match {room} ({since}) from this server's history")),
+        Ok(false) => Outcome::done(format!("This server keeps no history of match {room} ({since})")),
+        Err(e) => Outcome::failed(format!("Couldn't delete it: {e}")),
+    }
 }
 
 /// What came of an action, for the admin.

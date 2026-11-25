@@ -3263,7 +3263,7 @@ async fn players_read_the_admins_replies_to_their_reports() {
 }
 
 #[tokio::test]
-async fn reports_files_keep_under_the_cap_and_reports_go_after_90_days() {
+async fn reports_files_keep_under_the_cap_and_reports_stay_past_90_days() {
     let t = start("reports-storage").await;
     let a = t.join("server-a").await;
     let ids: Vec<String> = (1..=3).map(report_id).collect();
@@ -3294,17 +3294,15 @@ async fn reports_files_keep_under_the_cap_and_reports_go_after_90_days() {
     assert!(!t.dir.join("reports").join(&ids[1]).exists());
     assert!(t.dir.join("reports").join(report_id(4)).exists());
 
-    // Past 90 days: the report and its files go, with the hourly rollup.
+    // Past 90 days: kept (retention, 0.5.7: until an admin deletes it), within the cap.
     sqlx::query("UPDATE player_reports SET received_at = received_at - 91 * 86400 WHERE id = ?")
         .bind(&ids[2])
         .execute(&t.c.pool)
         .await
         .unwrap();
     t.c.roll_up().await.unwrap();
-    assert!(!t.c.report_exists(&ids[2]).await.unwrap());
-    assert!(!t.dir.join("reports").join(&ids[2]).exists());
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM player_report_files").fetch_one(&t.c.pool).await.unwrap();
-    assert_eq!(left, 3, "its file rows went with it");
+    assert!(t.c.report_exists(&ids[2]).await.unwrap());
+    assert!(t.dir.join("reports").join(&ids[2]).exists());
 }
 
 #[tokio::test]
@@ -6893,4 +6891,163 @@ async fn beta_marks_name_the_member_a_copy_was_handed_to() {
     assert!(v["why"].as_str().unwrap().contains("blank"), "{v}");
     let (_, v) = trace(hex(&w.mark("ded", 2, &kai, [2; 12]).to_bytes())).await;
     assert!(v["why"].as_str().unwrap().contains("never handed out"), "{v}");
+}
+
+/// Retention (0.5.7): session events older than 30 days move to the archive bucket (recording
+/// events stay) and the Sessions page still shows them; nothing is lost without a bucket.
+#[tokio::test]
+async fn old_session_events_are_archived_not_deleted() {
+    let t = start("retention-archive").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    let old = now - 40 * 86_400;
+    for (id, at, kind, detail) in [
+        (1, old, "witness", r#"{"suspect":"x"}"#),
+        (2, old, "recording", r#"{"id":"abc","key":"recordings/2026/10/abc.fer"}"#),
+        (3, now - 60, "signin", "{}"),
+    ] {
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Oni', ?, ?)")
+            .bind(id)
+            .bind(at)
+            .bind(at)
+            .bind(kind)
+            .bind(detail)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let live = |t: &Test| {
+        let pool = t.c.pool.clone();
+        async move { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM session_events").fetch_one(&pool).await.unwrap() }
+    };
+    // No archive bucket: kept.
+    t.c.archive_session_events(now).await.unwrap();
+    assert_eq!(live(&t).await, 3);
+    *crate::archive::TEST_BUCKET.lock().unwrap() = Some(Default::default());
+    t.c.archive_session_events(now).await.unwrap();
+    assert_eq!(live(&t).await, 2, "the old witness event moved; the recording's and the new one stay");
+    let (status, v) = admin_call(&r, "GET", &format!("/api/sessions?server=server-a&from={}&to={}", old - 600, old + 600), &cookie, None).await;
+    *crate::archive::TEST_BUCKET.lock().unwrap() = None;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(v.to_string().contains("witness"), "the archived event is shown: {v}");
+}
+
+/// Retention (0.5.7): an admin deletes a match (its rows, recordings, and the server's history
+/// by an action), a player's data with them (their solo recordings, not ones of matches with
+/// others), and reviews what's kept every three months.
+#[tokio::test]
+async fn matches_and_players_are_deleted_on_purpose_and_reviewed() {
+    let t = start("retention-delete").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let fresh = admin_cookie(&t, "admin2", 0).await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    let old = now - 400 * 86_400;
+    // (room, since, players): a match of Oni and Kai a year ago, and Oni alone.
+    for (room, since, players) in [(1, old, vec![7, 8]), (2, old + 5000, vec![7])] {
+        sqlx::query("INSERT INTO played_matches (server_id, room, since, first_at, last_at, ended_at, host) VALUES ('server-a', ?, ?, ?, ?, ?, 7)")
+            .bind(room)
+            .bind(since)
+            .bind(since)
+            .bind(since + 600)
+            .bind(since + 600)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+        for p in players {
+            sqlx::query("INSERT INTO played_players (server_id, room, since, player, first_at, last_at) VALUES ('server-a', ?, ?, ?, ?, ?)")
+                .bind(room)
+                .bind(since)
+                .bind(p)
+                .bind(since)
+                .bind(since)
+                .execute(&t.c.pool)
+                .await
+                .unwrap();
+        }
+        // Oni's game recorded each.
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Oni', 'recording', ?)")
+            .bind(room)
+            .bind(since + 610)
+            .bind(since + 610)
+            .bind(json!({ "id": format!("rec{room}"), "key": format!("recordings/x/rec{room}.fer") }).to_string())
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let recordings = |t: &Test| {
+        let pool = t.c.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT json_extract(detail, '$.id') FROM session_events WHERE kind = 'recording' ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The review lists both, and is due (never done).
+    let (status, v) = admin_call(&r, "GET", "/api/retention/review", &cookie, None).await;
+    assert_eq!((status, v["due"].as_bool(), v["older"].as_i64()), (StatusCode::OK, Some(true), Some(2)), "{v}");
+    assert_eq!(v["matches"][0]["recordings"].as_i64(), Some(1), "{v}");
+
+    // Deleting the shared match: a second factor proved lately; its rows and recording go,
+    // and its server is asked to delete its history.
+    let path = format!("/api/matches/server-a/1/{old}");
+    assert_eq!(admin_call(&r, "DELETE", &path, &cookie, None).await.0, StatusCode::FORBIDDEN);
+    let (status, v) = admin_call(&r, "DELETE", &path, &fresh, None).await;
+    assert_eq!((status, v["recordings"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+    assert_eq!(v["left_in_r2"], json!(["recordings/x/rec1.fer"]), "no R2 key here: said, not hidden");
+    assert_eq!(recordings(&t).await, ["rec2"]);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM played_players WHERE room = 1").fetch_one(&t.c.pool).await.unwrap();
+    assert_eq!(left, 0);
+    let action: (String, String) = sqlx::query_as("SELECT kind, args FROM player_actions ORDER BY id DESC LIMIT 1")
+        .fetch_one(&t.c.pool)
+        .await
+        .unwrap();
+    assert_eq!(action.0, "delete_match");
+    let args: Value = serde_json::from_str(&action.1).unwrap();
+    assert_eq!((args["room"].as_i64(), args["since"].as_i64()), (Some(1), Some(old)));
+    let sent = t.c.pending_actions("server-a").await.unwrap();
+    assert!(sent.iter().any(|a| a["kind"] == "delete_match" && a["since"] == json!(old)), "{sent:?}");
+    assert_eq!(admin_call(&r, "DELETE", &path, &fresh, None).await.0, StatusCode::NOT_FOUND);
+
+    // A recording in a match with others is kept when a player's data goes; a solo one isn't.
+    sqlx::query("INSERT INTO played_players (server_id, room, since, player, first_at, last_at) VALUES ('server-a', 2, ?, 9, ?, ?)")
+        .bind(old + 5000)
+        .bind(old + 5000)
+        .bind(old + 5000)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    t.c.forget_player("server-a", 7).await.unwrap();
+    assert_eq!(recordings(&t).await, ["rec2"], "player 9 was in it too, so it stays");
+    let oni: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM played_players WHERE player = 7")
+        .fetch_one(&t.c.pool)
+        .await
+        .unwrap();
+    assert_eq!(oni, 0);
+    sqlx::query("DELETE FROM played_players WHERE player = 9").execute(&t.c.pool).await.unwrap();
+    sqlx::query("INSERT INTO played_players (server_id, room, since, player, first_at, last_at) VALUES ('server-a', 2, ?, 7, ?, ?)")
+        .bind(old + 5000)
+        .bind(old + 5000)
+        .bind(old + 5000)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    t.c.forget_player("server-a", 7).await.unwrap();
+    assert!(recordings(&t).await.is_empty(), "alone in it: their recording goes with them");
+
+    // A replay on its own: deleted the same way.
+    assert_eq!(admin_call(&r, "DELETE", "/api/recordings/server-a/nope", &fresh, None).await.0, StatusCode::NOT_FOUND);
+
+    // The review, noted: not due again for three months.
+    assert_eq!(
+        admin_call(&r, "POST", "/api/retention/review", &cookie, Some(json!({ "note": "1 match deleted" }))).await.0,
+        StatusCode::OK
+    );
+    let (_, v) = admin_call(&r, "GET", "/api/retention/review", &cookie, None).await;
+    assert_eq!((v["due"].as_bool(), v["last_by"].as_str()), (Some(false), Some("admin1")), "{v}");
 }

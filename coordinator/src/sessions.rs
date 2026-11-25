@@ -322,6 +322,20 @@ impl Coordinator {
         .bind(player)
         .fetch_all(&self.pool)
         .await?;
+        // An older range than the live database holds: its archived events too (retention).
+        let mut rows = rows;
+        if self.oldest_live_event().await?.is_none_or(|oldest| from - 3600 < oldest) {
+            let archived = self.archived_events(from - 3600, to, server, player).await?;
+            if !archived.is_empty() {
+                rows.extend(
+                    archived
+                        .into_iter()
+                        .map(|(server, _, at, last_at, player, name, kind, detail, count)| (server, at, last_at, player, name, kind, detail, count)),
+                );
+                rows.sort_by_key(|r| r.1);
+                rows.truncate(usize::try_from(MOST_SHOWN + 1).unwrap_or(usize::MAX));
+            }
+        }
         let cut = rows.len() as i64 > MOST_SHOWN;
         let sessions: Vec<(String, i64, i64, Option<i64>)> = sqlx::query_as(
             "SELECT server_id, player, started, ended FROM play_sessions
@@ -423,15 +437,6 @@ impl Coordinator {
             "files": files,
             "cut": cut,
         }))
-    }
-
-    /// Deletes events past [`KEEP_FOR`] (with the rest of the daily cleanup).
-    pub(crate) async fn prune_session_events(&self) -> sqlx::Result<()> {
-        sqlx::query("DELETE FROM session_events WHERE last_at < ?")
-            .bind(identity::now() - KEEP_FOR)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 }
 

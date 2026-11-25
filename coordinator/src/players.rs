@@ -407,7 +407,7 @@ impl Coordinator {
             .into_iter()
             .map(|(id, player, kind, args)| {
                 let a: Value = serde_json::from_str(&args).unwrap_or_default();
-                json!({ "id": id, "kind": kind, "player": player, "reason": a["reason"].as_str().unwrap_or_default(), "until": a["until"], "name": a["name"], "recording": a["recording"] })
+                json!({ "id": id, "kind": kind, "player": player, "reason": a["reason"].as_str().unwrap_or_default(), "until": a["until"], "name": a["name"], "recording": a["recording"], "room": a["room"], "since": a["since"] })
             })
             .collect())
     }
@@ -494,6 +494,8 @@ impl Coordinator {
                     .bind(player)
                     .execute(&self.pool)
                     .await?;
+                // Their match data (retention, 0.5.7): see retention.rs.
+                self.forget_player(server, player).await?;
             }
             "rename" => {
                 let Some(name) = args["name"].as_str() else { return Ok(()) };
