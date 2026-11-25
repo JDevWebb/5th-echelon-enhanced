@@ -39,6 +39,8 @@ pub struct PlayerRecord {
     pub last_seen: Option<i64>,
     pub online: bool,
     pub play_seconds: i64,
+    /// Time in matches of two players or more (R2), beside the signed-in time above.
+    pub match_seconds: i64,
     pub sessions: u32,
     pub matches: u32,
     pub banned: Option<Ban>,
@@ -71,7 +73,131 @@ pub struct FinishedMatch {
     pub players: u32,
 }
 
+/// Whose stints under way [`close_stints`] closes (R2's match time).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Stints {
+    /// A player's, in any match (their game is gone).
+    User(u32),
+    /// A player's in one match (they left it).
+    UserInGame(u32, u32),
+    /// A player's in every match but one (they're in that one now: one match at a time).
+    UserExceptGame(u32, u32),
+    /// Everyone's in one match (it ended).
+    Game(u32),
+    /// Everyone's in every match that has ended.
+    EndedGames,
+    /// Everyone's (the server starting: nothing is under way).
+    All,
+}
+
+/// Where a stint ends: now, but at most 90 s past its last minute's mark (an end said late, or
+/// never, adds no more than that), or at that mark (the server was down since).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum StintEnd {
+    Now,
+    LastSeen,
+}
+
+/// A player's time in matches (R2), for `u` (users): the closed stints kept on the account, and
+/// the stints under way. Only matches that reached two players count.
+pub(super) const MATCH_SECONDS: &str = "(u.match_seconds + COALESCE((SELECT SUM(MAX(0, COALESCE(mp.seen_at, mp.stint_start) - mp.stint_start))
+    FROM match_players mp JOIN game_sessions g ON g.id = mp.game_id
+    WHERE mp.user_id = u.id AND mp.stint_start IS NOT NULL AND g.peak_players >= 2), 0))";
+
+/// Closes stints under way (R2): each one's length goes onto its player's account when its
+/// match reached two players, and the stint is no longer under way. On `conn`, so it can be part
+/// of a caller's transaction.
+pub(super) async fn close_stints(conn: &mut sqlx::SqliteConnection, which: Stints, end: StintEnd) -> sqlx::Result<()> {
+    let (filter, binds): (&str, Vec<u32>) = match which {
+        Stints::User(u) => ("mp.user_id = ?", vec![u]),
+        Stints::UserInGame(u, g) => ("mp.user_id = ? AND mp.game_id = ?", vec![u, g]),
+        Stints::UserExceptGame(u, g) => ("mp.user_id = ? AND mp.game_id != ?", vec![u, g]),
+        Stints::Game(g) => ("mp.game_id = ?", vec![g]),
+        Stints::EndedGames => ("mp.game_id IN (SELECT id FROM game_sessions WHERE destroyed_at IS NOT NULL)", vec![]),
+        Stints::All => ("1", vec![]),
+    };
+    let until = match end {
+        StintEnd::Now => format!("MIN({NOW}, COALESCE(mp.seen_at, mp.stint_start) + 90)"),
+        StintEnd::LastSeen => "COALESCE(mp.seen_at, mp.stint_start)".to_string(),
+    };
+    let add = format!(
+        "UPDATE users SET match_seconds = match_seconds + (
+            SELECT COALESCE(SUM(MAX(0, {until} - mp.stint_start)), 0) FROM match_players mp JOIN game_sessions g ON g.id = mp.game_id
+            WHERE mp.user_id = users.id AND mp.stint_start IS NOT NULL AND g.peak_players >= 2 AND {filter})
+         WHERE id IN (SELECT mp.user_id FROM match_players mp WHERE mp.stint_start IS NOT NULL AND {filter})"
+    );
+    let mut q = sqlx::query(&add);
+    for b in binds.iter().chain(&binds) {
+        q = q.bind(*b);
+    }
+    q.execute(&mut *conn).await?;
+    let clear = format!(
+        "UPDATE match_players SET stint_start = NULL
+         WHERE stint_start IS NOT NULL AND (game_id, user_id) IN (SELECT mp.game_id, mp.user_id FROM match_players mp WHERE mp.stint_start IS NOT NULL AND {filter})"
+    );
+    let mut q = sqlx::query(&clear);
+    for b in &binds {
+        q = q.bind(*b);
+    }
+    q.execute(&mut *conn).await?;
+    Ok(())
+}
+
 impl Storage {
+    /// Closes stints under way (R2, [`close_stints`]) on its own connection.
+    pub(super) async fn close_stints(&self, which: Stints, end: StintEnd) -> sqlx::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        close_stints(&mut conn, which, end).await
+    }
+
+    /// Each named account's time in matches (R2's PlayerHours): names matched ignoring case,
+    /// unknown ones left out; (the account's own spelling, seconds).
+    pub async fn match_seconds_of(&self, names: &[String]) -> Result<Vec<(String, i64)>> {
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let sql = format!(
+            "SELECT u.username, {MATCH_SECONDS} FROM users u
+             WHERE u.ubi_id IS NOT NULL AND u.ubi_id != '' AND u.username COLLATE NOCASE IN ({})",
+            vec!["?"; names.len()].join(",")
+        );
+        let mut q = sqlx::query_as::<_, (String, i64)>(&sql);
+        for n in names {
+            q = q.bind(n);
+        }
+        Ok(q.fetch_all(&self.pool).await?)
+    }
+
+    /// Adds `seconds` of match time to the account named `who` (or with that id), for
+    /// `--add-match-hours`. Whether there was one.
+    pub async fn add_match_seconds(&self, who: &str, seconds: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE users SET match_seconds = match_seconds + ?1
+             WHERE ubi_id IS NOT NULL AND ubi_id != '' AND (username = ?2 COLLATE NOCASE OR CAST(id AS TEXT) = ?2)",
+        )
+        .bind(seconds.max(0))
+        .bind(who)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Whether an import file (its hash) was applied before; notes it as applied when not.
+    pub async fn note_match_hours_import(&self, digest: &str, lines: i64) -> Result<bool> {
+        let done = sqlx::query(&format!("INSERT OR IGNORE INTO match_hours_imports (digest, applied_at, lines) VALUES (?, {NOW}, ?)"))
+            .bind(digest)
+            .bind(lines)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() == 0)
+    }
+
+    /// Every player account's time in matches, sorted, for the spread (`--match-hours-spread`).
+    pub async fn all_match_seconds(&self) -> Result<Vec<i64>> {
+        let sql = format!("SELECT {MATCH_SECONDS} AS s FROM users u WHERE u.ubi_id IS NOT NULL AND u.ubi_id != '' ORDER BY s");
+        Ok(sqlx::query_scalar(&sql).fetch_all(&self.pool).await?)
+    }
+
     /// `user_id` signed in to the game: a new play session, or the last one carried on
     /// when it ended moments ago. True for a new one.
     pub fn start_play(&self, user_id: u32) -> Result<bool> {
@@ -257,6 +383,11 @@ impl Storage {
     /// Every minute: the open play sessions are still going.
     pub fn touch_play(&self) -> Result<()> {
         run(sqlx::query(&format!("UPDATE play_sessions SET seen_at = {NOW} WHERE ended_at IS NULL")).execute(&self.pool))??;
+        // The stints in matches still under way (R2).
+        run(sqlx::query(&format!(
+            "UPDATE match_players SET seen_at = {NOW} WHERE stint_start IS NOT NULL AND game_id IN (SELECT id FROM game_sessions WHERE destroyed_at IS NULL)"
+        ))
+        .execute(&self.pool))??;
         Ok(())
     }
 
@@ -297,6 +428,7 @@ impl Storage {
                              CAST(strftime('%s', u.last_login) AS INTEGER)),
                     COALESCE(u.is_online, 0),
                     COALESCE((SELECT SUM(COALESCE(p.ended_at, p.seen_at) - p.started_at) FROM play_sessions p WHERE p.user_id = u.id), 0),
+                    {MATCH_SECONDS},
                     (SELECT COUNT(*) FROM play_sessions p WHERE p.user_id = u.id),
                     u.matches_played,
                     b.reason, b.until, b.created_at
@@ -304,7 +436,21 @@ impl Storage {
              WHERE u.ubi_id IS NOT NULL AND u.ubi_id != '' {filter}
              ORDER BY u.id"
         );
-        type Row = (u32, String, Option<String>, i64, Option<i64>, bool, i64, u32, u32, Option<String>, Option<i64>, Option<i64>);
+        type Row = (
+            u32,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+            bool,
+            i64,
+            i64,
+            u32,
+            u32,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+        );
         let mut query = sqlx::query_as::<_, Row>(&sql);
         for id in only.unwrap_or_default() {
             query = query.bind(id);
@@ -312,27 +458,30 @@ impl Storage {
         let rows = run(query.fetch_all(&self.pool))??;
         Ok(rows
             .into_iter()
-            .map(|(id, name, global_id, created_at, last_seen, online, play_seconds, sessions, matches, reason, until, at)| {
-                let (hardware, vm) = crate::hardware::of(id);
-                PlayerRecord {
-                    id,
-                    name,
-                    identity: global_id,
-                    created_at,
-                    last_seen,
-                    online,
-                    play_seconds: play_seconds.max(0),
-                    sessions,
-                    matches,
-                    banned: at.map(|at| Ban {
-                        reason: reason.unwrap_or_default(),
-                        until,
-                        at,
-                    }),
-                    hardware,
-                    vm,
-                }
-            })
+            .map(
+                |(id, name, global_id, created_at, last_seen, online, play_seconds, match_seconds, sessions, matches, reason, until, at)| {
+                    let (hardware, vm) = crate::hardware::of(id);
+                    PlayerRecord {
+                        id,
+                        name,
+                        identity: global_id,
+                        created_at,
+                        last_seen,
+                        online,
+                        play_seconds: play_seconds.max(0),
+                        match_seconds: match_seconds.max(0),
+                        sessions,
+                        matches,
+                        banned: at.map(|at| Ban {
+                            reason: reason.unwrap_or_default(),
+                            until,
+                            at,
+                        }),
+                        hardware,
+                        vm,
+                    }
+                },
+            )
             .collect())
     }
 
@@ -392,7 +541,18 @@ impl Storage {
                 .await?
                 .rows_affected()
                 > 0;
+            // Their time in it starts (R2): a new player's, or a rejoin's (a stint closed when
+            // they left). A player is in one match at a time: one they were in before is left.
+            close_stints(&mut tx, Stints::UserExceptGame(user_id, game_id), StintEnd::Now).await?;
+            sqlx::query(&format!(
+                "UPDATE match_players SET stint_start = {NOW}, seen_at = {NOW} WHERE game_id = ? AND user_id = ? AND stint_start IS NULL"
+            ))
+            .bind(game_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
             if !added {
+                tx.commit().await?;
                 return Ok(false);
             }
             let players: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM match_players WHERE game_id = ?")
@@ -468,11 +628,206 @@ impl Storage {
 
 #[cfg(test)]
 mod tests {
+    use super::NOW;
     use crate::storage::tests::temp_storage;
 
     fn player(storage: &crate::storage::Storage, name: &str) -> u32 {
         storage.register_user(name, "pw", Some(&format!("{name}-UBI"))).unwrap();
         storage.find_user_id_by_name(name).unwrap().unwrap()
+    }
+
+    // --- R2: match time ---------------------------------------------------------------------
+
+    const MATCH: &str = "113 => 0;3 => 8;4 => 0;102 => 7;103 => 0";
+
+    /// A match room with `players` in it (participants, each noted as in the match).
+    fn match_with(storage: &crate::storage::Storage, players: &[u32]) -> u32 {
+        let game = storage.create_game_session(players[0], 1, MATCH.into()).unwrap();
+        storage.add_participants(1, game, vec![], players.to_vec()).unwrap();
+        for &p in players {
+            storage.note_match_player(game, p).unwrap();
+        }
+        game
+    }
+
+    /// Moves a player's stint under way back: started `start` s ago, last marked `seen` s ago.
+    fn back(storage: &crate::storage::Storage, game: u32, user: u32, start: i64, seen: i64) {
+        crate::storage::run(
+            sqlx::query(&format!(
+                "UPDATE match_players SET stint_start = {NOW} - ?, seen_at = {NOW} - ? WHERE game_id = ? AND user_id = ?"
+            ))
+            .bind(start)
+            .bind(seen)
+            .bind(game)
+            .bind(user)
+            .execute(&storage.pool),
+        )
+        .unwrap()
+        .unwrap();
+    }
+
+    fn seconds(storage: &crate::storage::Storage, name: &str) -> i64 {
+        crate::storage::run(storage.match_seconds_of(&[name.to_string()]))
+            .unwrap()
+            .unwrap()
+            .first()
+            .map_or(-1, |(_, s)| *s)
+    }
+
+    /// Within a couple of seconds (the clock moves while a test runs).
+    fn about(got: i64, want: i64) -> bool {
+        (want - 2..=want + 2).contains(&got)
+    }
+
+    #[test]
+    fn a_stint_counts_from_join_to_leave() {
+        let (storage, dir) = temp_storage("r2-stint");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let game = match_with(&storage, &[a, b]);
+        back(&storage, game, a, 600, 0);
+        assert!(about(seconds(&storage, "Ada"), 600), "under way: {}", seconds(&storage, "Ada"));
+        storage.leave_game_session(a, game).unwrap();
+        assert!(about(seconds(&storage, "Ada"), 600), "{}", seconds(&storage, "Ada"));
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rejoin_counts_both_stints_and_not_the_gap() {
+        let (storage, dir) = temp_storage("r2-rejoin");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let game = match_with(&storage, &[a, b]);
+        back(&storage, game, a, 300, 0);
+        storage.leave_game_session(a, game).unwrap();
+        // Back in a while later, for 200 s.
+        storage.add_participants(1, game, vec![], vec![a]).unwrap();
+        storage.note_match_player(game, a).unwrap();
+        back(&storage, game, a, 200, 0);
+        storage.leave_game_session(a, game).unwrap();
+        assert!(about(seconds(&storage, "Ada"), 500), "{}", seconds(&storage, "Ada"));
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_match_ending_with_players_in_it_closes_their_stints() {
+        let (storage, dir) = temp_storage("r2-end");
+        let (a, b, c) = (player(&storage, "Ada"), player(&storage, "Bo"), player(&storage, "Cy"));
+        let game = match_with(&storage, &[a, b, c]);
+        for p in [a, b, c] {
+            back(&storage, game, p, 400, 0);
+        }
+        // Its host's game goes: the match ends with the other two still in it.
+        storage.delete_user_session(a).unwrap();
+        storage.leave_game_session(b, game).unwrap();
+        storage.leave_game_session(c, game).unwrap();
+        for name in ["Ada", "Bo", "Cy"] {
+            assert!(about(seconds(&storage, name), 400), "{name}: {}", seconds(&storage, name));
+        }
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restart_ends_stints_when_last_marked_and_a_late_end_adds_no_more_than_90_s() {
+        let (storage, dir) = temp_storage("r2-restart");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let game = match_with(&storage, &[a, b]);
+        // Started 1000 s ago, last marked 400 s ago: the server stopped then.
+        back(&storage, game, a, 1000, 400);
+        // Bo's end is said late: marked 600 s ago, so at most 90 s past that.
+        back(&storage, game, b, 1000, 600);
+        storage.leave_game_session(b, game).unwrap();
+        assert!(about(seconds(&storage, "Bo"), 490), "{}", seconds(&storage, "Bo"));
+        storage.invalidate_sessions().unwrap();
+        assert!(about(seconds(&storage, "Ada"), 600), "{}", seconds(&storage, "Ada"));
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_room_that_never_had_two_players_counts_nothing() {
+        let (storage, dir) = temp_storage("r2-alone");
+        let a = player(&storage, "Ada");
+        let game = match_with(&storage, &[a]);
+        back(&storage, game, a, 900, 0);
+        assert_eq!(seconds(&storage, "Ada"), 0, "under way, alone");
+        storage.leave_game_session(a, game).unwrap();
+        assert_eq!(seconds(&storage, "Ada"), 0);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hours_stay_when_the_match_is_purged_and_after_a_rename() {
+        let (storage, dir) = temp_storage("r2-purge");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let game = match_with(&storage, &[a, b]);
+        back(&storage, game, a, 700, 0);
+        back(&storage, game, b, 700, 0);
+        storage.leave_game_session(a, game).unwrap();
+        storage.leave_game_session(b, game).unwrap();
+        // The coordinator took it: the session goes, and its match_players rows with it.
+        crate::storage::run(sqlx::query("DELETE FROM game_sessions WHERE id = ?").bind(game).execute(&storage.pool))
+            .unwrap()
+            .unwrap();
+        assert!(about(seconds(&storage, "Ada"), 700), "{}", seconds(&storage, "Ada"));
+        crate::storage::run(storage.rename_user(a, "Adeline")).unwrap().unwrap().unwrap();
+        assert!(about(seconds(&storage, "Adeline"), 700), "{}", seconds(&storage, "Adeline"));
+        assert_eq!(seconds(&storage, "Ada"), -1, "the old name is nobody's");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_backfill_gives_a_finished_matchs_players_its_length_and_an_open_one_nothing() {
+        let (storage, dir) = temp_storage("r2-backfill");
+        let (a, b, c) = (player(&storage, "Ada"), player(&storage, "Bo"), player(&storage, "Cy"));
+        let done = match_with(&storage, &[a, b]);
+        let open = match_with(&storage, &[a, c]);
+        crate::storage::run(
+            sqlx::query("UPDATE game_sessions SET created_at = datetime('now', '-1 hour'), destroyed_at = datetime('now', '-30 minutes') WHERE id = ?")
+                .bind(done)
+                .execute(&storage.pool),
+        )
+        .unwrap()
+        .unwrap();
+        let _ = open;
+        // The migration's own backfill, run again over this data.
+        let migration = include_str!("migrations/20261126000001_match_time.sql");
+        let backfill = &migration[migration.find("UPDATE users SET match_seconds").unwrap()..];
+        let backfill = &backfill[..=backfill.find(';').unwrap()];
+        crate::storage::run(sqlx::query("UPDATE match_players SET stint_start = NULL").execute(&storage.pool))
+            .unwrap()
+            .unwrap();
+        crate::storage::run(sqlx::query(backfill).execute(&storage.pool)).unwrap().unwrap();
+        assert_eq!((seconds(&storage, "Ada"), seconds(&storage, "Bo"), seconds(&storage, "Cy")), (1800, 1800, 0));
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_adds_once_says_who_it_doesnt_know_and_adds_to_new_stints() {
+        let (storage, dir) = temp_storage("r2-import");
+        let (a, b) = (player(&storage, "Ada"), player(&storage, "Bo"));
+        let file = format!("# from the coordinator\nada 7200\n{b} 3600\nNobody 100\nnot a line\n");
+        let done = crate::storage::run(crate::match_hours::import(&storage, &file)).unwrap().unwrap();
+        assert_eq!(
+            (done.added, done.seconds, done.unknown.clone(), done.bad.clone()),
+            (2, 10_800, vec!["Nobody".to_string()], vec!["not a line".to_string()])
+        );
+        assert!(crate::storage::run(crate::match_hours::import(&storage, &file)).unwrap().is_err(), "a second run refuses");
+        assert_eq!((seconds(&storage, "Ada"), seconds(&storage, "Bo")), (7200, 3600));
+        // New stints on top.
+        let game = match_with(&storage, &[a, b]);
+        back(&storage, game, a, 600, 0);
+        storage.leave_game_session(a, game).unwrap();
+        assert!(about(seconds(&storage, "Ada"), 7800), "{}", seconds(&storage, "Ada"));
+        assert_eq!(crate::match_hours::hours(seconds(&storage, "Ada")), 2);
+        let spread = crate::storage::run(crate::match_hours::spread(&storage)).unwrap().unwrap();
+        assert!(spread.contains("accounts' match hours") && spread.ends_with("most 2 h"), "{spread}");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A player's reports a day, and the outbox's size, hold when many are sent at once:

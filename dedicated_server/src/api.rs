@@ -2608,6 +2608,34 @@ impl Misc for MyMisc {
         }))
     }
 
+    /// Match hours and stone of up to 16 players by account name (R2): for the names the game
+    /// shows. Unknown names are left out.
+    async fn player_hours(&self, request: Request<misc::PlayerHoursRequest>) -> Result<Response<misc::PlayerHoursResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let names = request.into_inner().names;
+        if names.len() > crate::match_hours::MOST_NAMES {
+            return Err(Status::invalid_argument("At most 16 names"));
+        }
+        let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty() && n.len() <= 64).collect();
+        let found = self.storage.match_seconds_of(&names).await.map_err(internal)?;
+        Ok(Response::new(misc::PlayerHoursResponse {
+            players: found
+                .into_iter()
+                .map(|(name, seconds)| {
+                    let hours = crate::match_hours::hours(seconds);
+                    misc::PlayerHours {
+                        name,
+                        hours,
+                        stone: crate::match_hours::stone(hours).into(),
+                    }
+                })
+                .collect(),
+        }))
+    }
+
     /// A report of a player the caller played with lately, for the network's admins (F5).
     async fn report_player(&self, request: Request<misc::ReportPlayerRequest>) -> Result<Response<misc::ReportResponse>, Status> {
         let user_id = caller(&request)?;
@@ -3303,6 +3331,51 @@ fn crash_place(place: &str) -> bool {
     match place.split_once("+0x") {
         Some((module, offset)) => (1..=64).contains(&module.len()) && module.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')) && hex(offset),
         None => place.strip_prefix("0x").is_some_and(hex),
+    }
+}
+
+#[cfg(test)]
+mod player_hours_tests {
+    use std::sync::Arc;
+
+    use server_api::misc::misc_server::Misc as _;
+    use server_api::misc::PlayerHoursRequest;
+    use tonic::Request;
+
+    /// R2's PlayerHours: by name ignoring case, unknown names left out, at most 16, signed in.
+    #[test]
+    fn player_hours_answers_known_names_only() {
+        let (storage, dir) = crate::storage::tests::temp_storage("player-hours");
+        storage.register_user("Ada", "pw", Some("Ada-UBI")).unwrap();
+        let ada = storage.find_user_id_by_name("Ada").unwrap().unwrap();
+        assert!(crate::storage::run(storage.add_match_seconds("Ada", 11 * 3600 + 59)).unwrap().unwrap());
+        let misc = super::MyMisc {
+            logger: slog::Logger::root(slog::Discard, slog::o!()),
+            storage: Arc::new(storage),
+            debug_config: Arc::new(dedicated_server_config::DebugConfig::default()),
+        };
+        let ask = |names: Vec<&str>, signed_in: bool| {
+            let mut r = Request::new(PlayerHoursRequest {
+                names: names.into_iter().map(String::from).collect(),
+            });
+            if signed_in {
+                r.metadata_mut().insert("user_id", ada.to_string().parse().unwrap());
+            }
+            r
+        };
+        let call = |r| crate::storage::run(misc.player_hours(r)).unwrap();
+        let got = call(ask(vec!["ADA", "nobody"], true)).unwrap().into_inner().players;
+        assert_eq!(got.len(), 1, "an unknown name left out");
+        assert_eq!(
+            (got[0].name.as_str(), got[0].hours, got[0].stone.as_str()),
+            ("Ada", 11, "Amethyst"),
+            "its own spelling, whole hours"
+        );
+        let seventeen = vec!["x"; 17];
+        assert_eq!(call(ask(seventeen, true)).unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(call(ask(vec!["Ada"], false)).unwrap_err().code(), tonic::Code::Unauthenticated);
+        drop(misc);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

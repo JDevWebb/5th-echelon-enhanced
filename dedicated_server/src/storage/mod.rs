@@ -592,6 +592,8 @@ impl Storage {
 
     pub fn delete_user_session(&self, user_id: u32) -> Result<()> {
         run(async {
+            // Their game is gone: their time in any match ends (R2).
+            self.close_stints(players::Stints::User(user_id), players::StintEnd::Now).await?;
             sqlx::query("DELETE FROM station_urls WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
             // Their game is gone: it's in nobody's match now, and a match whose host had left
             // before them, with nobody else in it, ends (see `leave_game_session`).
@@ -611,6 +613,8 @@ impl Storage {
                 .execute(&self.pool)
                 .await?;
             sqlx::query("DELETE FROM user_sessions WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
+            // Matches that just ended with them: the others' time in them ends too.
+            self.close_stints(players::Stints::EndedGames, players::StintEnd::Now).await?;
             // They're gone: friends must no longer see a session to join.
             sqlx::query("DELETE FROM advertised_sessions WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
             // Only called once the user's last game connection is gone.
@@ -622,6 +626,9 @@ impl Storage {
 
     pub fn invalidate_sessions(&self) -> Result<()> {
         run(async {
+            // Time in matches ended when the server last marked it, not now: it was down since
+            // (R2). Before the sessions go, and their match_players rows with them.
+            self.close_stints(players::Stints::All, players::StintEnd::LastSeen).await?;
             sqlx::query("DELETE FROM station_urls").execute(&self.pool).await?;
             sqlx::query("DELETE FROM user_sessions").execute(&self.pool).await?;
             // Nothing survives a restart: no game session is live and every
@@ -834,6 +841,13 @@ impl Storage {
                     .await?
                     .rows_affected()
                     > 0;
+            // The members moved on: their time in this match ends (R2), and everyone's if it did.
+            for &member in &moved {
+                players::close_stints(&mut tx, players::Stints::UserInGame(member, session_id), players::StintEnd::Now).await?;
+            }
+            if ended {
+                players::close_stints(&mut tx, players::Stints::Game(session_id), players::StintEnd::Now).await?;
+            }
             tx.commit().await?;
             Ok::<_, eyre::Error>((moved, ended))
         })?
@@ -1122,6 +1136,8 @@ impl Storage {
         for p in participants {
             stmt.query().bind(session_id).bind(p).execute(&self.pool).await?;
             guest.query().bind(session_id).bind(p).execute(&self.pool).await?;
+            // Out of it: their time in it ends (R2).
+            self.close_stints(players::Stints::UserInGame(p, session_id), players::StintEnd::Now).await?;
         }
         Ok(())
     }
@@ -1982,6 +1998,8 @@ impl Storage {
             if !was_in && !was_guest && (host.map(|(creator, _)| creator) != Some(user_id) || host_out) {
                 return Ok::<_, eyre::Error>(None);
             }
+            // Out of it: their time in it ends (R2).
+            self.close_stints(players::Stints::UserInGame(user_id, session_id), players::StintEnd::Now).await?;
             let left: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM participants WHERE game_id = ?1) + (SELECT COUNT(*) FROM guests WHERE game_id = ?1)")
                 .bind(session_id)
                 .fetch_one(&self.pool)
@@ -1995,6 +2013,9 @@ impl Storage {
                 .await?
                 .rows_affected()
                 > 0;
+            if ended {
+                self.close_stints(players::Stints::Game(session_id), players::StintEnd::Now).await?;
+            }
             Ok(Some(ended))
         })?
     }

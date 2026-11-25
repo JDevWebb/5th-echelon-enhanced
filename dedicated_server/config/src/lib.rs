@@ -437,6 +437,55 @@ pub struct Config {
     pub matchmaking: MatchmakingConfig,
     #[serde(default, skip_serializing_if = "RoleConfig::is_default")]
     pub role: RoleConfig,
+    #[serde(default, skip_serializing_if = "StonesConfig::is_default")]
+    pub stones: StonesConfig,
+}
+
+/// The stone tiers shown beside a player's name (R2): the hours in matches each starts at. The
+/// server picks the stone, so the bands change without a new client.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct StonesConfig {
+    pub amethyst: u32,
+    pub topaz: u32,
+    pub emerald: u32,
+    pub sapphire: u32,
+    pub ruby: u32,
+    pub diamond: u32,
+}
+
+impl Default for StonesConfig {
+    fn default() -> Self {
+        Self {
+            amethyst: 10,
+            topaz: 50,
+            emerald: 150,
+            sapphire: 300,
+            ruby: 600,
+            diamond: 1000,
+        }
+    }
+}
+
+impl StonesConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The stone `hours` in matches reach: the highest band at or under them (Quartz from 0).
+    pub fn stone(&self, hours: u32) -> &'static str {
+        [
+            (self.diamond, "Diamond"),
+            (self.ruby, "Ruby"),
+            (self.sapphire, "Sapphire"),
+            (self.emerald, "Emerald"),
+            (self.topaz, "Topaz"),
+            (self.amethyst, "Amethyst"),
+        ]
+        .into_iter()
+        .find(|(from, _)| hours >= *from)
+        .map_or("Quartz", |(_, name)| name)
+    }
 }
 
 /// What this server is for (global matchmaking): a game server, or a NAT helper and relay
@@ -720,12 +769,39 @@ impl Default for Config {
             federation: FederationConfig::default(),
             matchmaking: MatchmakingConfig::default(),
             role: RoleConfig::default(),
+            stones: StonesConfig::default(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stones_at_every_bands_edges() {
+        let s = StonesConfig::default();
+        for (hours, stone) in [
+            (0, "Quartz"),
+            (9, "Quartz"),
+            (10, "Amethyst"),
+            (49, "Amethyst"),
+            (50, "Topaz"),
+            (149, "Topaz"),
+            (150, "Emerald"),
+            (299, "Emerald"),
+            (300, "Sapphire"),
+            (599, "Sapphire"),
+            (600, "Ruby"),
+            (999, "Ruby"),
+            (1000, "Diamond"),
+            (u32::MAX, "Diamond"),
+        ] {
+            assert_eq!(s.stone(hours), stone, "{hours} h");
+        }
+        // Set in service.toml: the bands move, the stones don't.
+        let set: StonesConfig = toml::from_str("ruby = 400\ndiamond = 500").unwrap();
+        assert_eq!((set.stone(499), set.stone(500), set.amethyst), ("Ruby", "Diamond", 10));
+    }
     use super::*;
 
     #[test]

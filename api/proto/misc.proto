@@ -34,6 +34,9 @@ service Misc {
     // Who's in the player's match now, and who they played with in the last 30 minutes: who
     // they can report (F5).
     rpc MatchPlayers(MatchPlayersRequest) returns (MatchPlayersResponse);
+    // Match hours and stone of up to 16 players by account name, for the names the game shows
+    // (lists, scoreboard, HUD). Unknown names are left out.
+    rpc PlayerHours(PlayerHoursRequest) returns (PlayerHoursResponse);
     // Reports a player they're playing or just played with to the network's admins, with the
     // match and the server's log of it (F5). Limited as feedback is, and once a player a while.
     rpc ReportPlayer(ReportPlayerRequest) returns (ReportResponse);
@@ -182,6 +185,18 @@ message UnreachablePeer {
     uint32 rvcid = 5;
 }
 message UnreachablePeersResponse {}
+
+message PlayerHoursRequest {
+    repeated string names = 1;
+}
+message PlayerHoursResponse {
+    repeated PlayerHours players = 1;
+}
+message PlayerHours {
+    string name = 1;    // as stored (the account's own spelling)
+    uint32 hours = 2;   // whole hours in matches, rounded down
+    string stone = 3;   // "Quartz" .. "Diamond"
+}
 
 message MatchPlayersRequest {}
 message MatchPlayersResponse {

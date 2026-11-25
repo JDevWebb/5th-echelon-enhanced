@@ -96,6 +96,7 @@ mod link;
 mod lobbies;
 mod locale;
 mod maintenance;
+mod match_hours;
 mod match_queue;
 mod match_started;
 mod metrics;
@@ -544,6 +545,13 @@ struct Args {
     /// other server.
     #[argh(option)]
     merge_accounts: Vec<PathBuf>,
+    /// add match time from a file of `<account id or name> <seconds>` lines to the accounts
+    /// (R2: hours from before this release), once per file, then exit
+    #[argh(option)]
+    add_match_hours: Option<PathBuf>,
+    /// print the spread of every account's match hours (for setting the stone bands), then exit
+    #[argh(switch)]
+    match_hours_spread: bool,
 }
 
 /// An address from a command-line option or else an environment variable.
@@ -606,6 +614,23 @@ fn main() -> color_eyre::Result<()> {
 
     let storage = Arc::new(Storage::init(logger.clone())?);
     // Global matchmaking's move: other servers' accounts into this one's database, then done.
+    // R2's admin tools: hours from before this release, and their spread.
+    if let Some(file) = &args.add_match_hours {
+        let text = std::fs::read_to_string(file)?;
+        let done = storage::run(match_hours::import(&storage, &text))??;
+        println!("{}: {} accounts given {} hours in all", file.display(), done.added, done.seconds / 3600);
+        for who in &done.unknown {
+            println!("  no account here: {who}");
+        }
+        for line in &done.bad {
+            println!("  not read: {line}");
+        }
+        return Ok(());
+    }
+    if args.match_hours_spread {
+        println!("{}", storage::run(match_hours::spread(&storage))??);
+        return Ok(());
+    }
     if !args.merge_accounts.is_empty() {
         for from in &args.merge_accounts {
             let done = storage::run(storage.merge_accounts(from))??;
@@ -726,6 +751,7 @@ fn main() -> color_eyre::Result<()> {
     let nat = config.nat;
     relays::init(config.matchmaking.network_relays);
     far_rooms::init(config.matchmaking.far_ms, config.matchmaking.far_strict);
+    match_hours::init(config.stones);
     // Relay passes: signed here on the network's matchmaking server, for relays elsewhere to
     // take (relay_pass.rs); taken here from the key the operator set.
     if config.matchmaking.network_relays {
