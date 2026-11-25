@@ -1,0 +1,235 @@
+<template>
+  <PageTop title="Beta" sub="Players ask to join a beta from the launcher. Approve them here: members get the beta's builds and its test server. A full beta keeps a waiting list, and a freed place is offered to the first in line for 7 days.">
+    <template #stats>
+      <Stat :value="current ? `${current.active}/${current.capacity}` : '–'" label="Members" />
+      <Stat :value="current ? fmt.n(current.pending) : '–'" label="Waiting for you" :tone="current?.pending ? 'info' : ''" />
+      <Stat :value="current ? fmt.n(current.waiting + current.offered) : '–'" label="In line" />
+    </template>
+    <div class="seg" role="group" aria-label="Beta">
+      <button v-for="p in programmes" :key="p.id" type="button" :aria-pressed="String(pid === p.id)" @click="pick(p.id)">
+        {{ p.name }}<span v-if="p.pending" class="pill info">{{ p.pending }}</span>
+      </button>
+      <button type="button" :aria-pressed="String(pid === NEW)" @click="pick(NEW)">New beta</button>
+    </div>
+  </PageTop>
+
+  <div v-if="error" class="panel"><div class="empty">{{ error }}</div></div>
+
+  <section v-if="pid" class="panel">
+    <header><h2>{{ pid === NEW ? 'New beta' : 'Settings' }}</h2></header>
+    <form class="settings" @submit.prevent="save">
+      <label>Id <input v-model.trim="form.id" :disabled="pid !== NEW" maxlength="32" placeholder="dedicated" required /></label>
+      <label>Name <input v-model="form.name" maxlength="60" placeholder="Dedicated host" required /></label>
+      <label class="wide">What the launcher shows <textarea v-model="form.description" maxlength="1000" rows="3" placeholder="What testing it involves" /></label>
+      <label>State
+        <select v-model="form.state">
+          <option value="open">Open: takes requests</option>
+          <option value="closed">Closed: no new requests</option>
+          <option value="ended">Ended: members back to normal play</option>
+        </select>
+      </label>
+      <label>Places <input v-model.number="form.capacity" type="number" min="0" max="1000" /></label>
+      <label>Test server
+        <select v-model="form.server_id">
+          <option value="">None yet</option>
+          <option v-for="sv in servers" :key="sv.id" :value="sv.id">{{ serverName(sv) }}</option>
+        </select>
+      </label>
+      <div class="row">
+        <button class="primary small" type="submit" :disabled="busy">Save</button>
+        <span class="small muted">{{ saved }}</span>
+      </div>
+    </form>
+  </section>
+
+  <div v-if="pid && pid !== NEW" class="grid split">
+    <section class="panel">
+      <header class="row between">
+        <h2>Requests</h2>
+        <div class="seg" role="group" aria-label="Show">
+          <button v-for="[id, label] in REQUEST_FILTERS" :key="id" type="button" :aria-pressed="String(rfilter === id)" @click="rfilter = id">{{ label }}</button>
+        </div>
+      </header>
+      <div v-if="!requests" class="empty">Loading…</div>
+      <div v-else-if="!requests.length" class="empty">{{ rfilter === 'pending' ? 'Nothing waiting. Players ask from the launcher\'s Settings › Beta testing.' : 'None.' }}</div>
+      <ul v-else class="cards">
+        <li v-for="q in requests" :key="q.id" class="card">
+          <div class="row between">
+            <b>{{ q.name }}</b>
+            <span class="row tight">
+              <span class="pill" :class="REQUEST_TONE[q.state]">{{ REQUEST_LABEL[q.state] || q.state }}</span>
+              <span class="small muted" :title="fmt.when(q.at)">{{ fmt.ago(q.at) }}</span>
+            </span>
+          </div>
+          <template v-if="q.answers && q.answers.why">
+            <p class="why">{{ q.answers.why }}</p>
+            <p class="small muted">
+              {{ q.answers.dx === 'dx9' ? 'DirectX 9' : 'DirectX 11' }} · {{ q.answers.os === 'linux' ? 'Linux / Proton' : 'Windows' }}
+              <template v-if="q.answers.region"> · {{ q.answers.region }}</template>
+              <template v-if="q.answers.times?.length"> · plays {{ q.answers.times.join(', ') }}</template>
+              <template v-if="q.answers.contact"> · {{ q.answers.contact }}</template>
+              <template v-if="q.answers.credit"> · may be thanked by name</template>
+            </p>
+          </template>
+          <p v-else class="small muted">Answers cleared (kept 90 days after a request ends).</p>
+          <p v-if="q.reason" class="small">Reason: {{ q.reason }}</p>
+          <p v-if="q.state === 'offered'" class="small muted">Place offered until {{ fmt.when(q.offered_until) }}.</p>
+          <div v-if="q.state === 'pending'" class="row">
+            <input v-model="reasons[q.id]" class="grow" maxlength="500" placeholder="Reason (needed to decline; the player sees it)" />
+            <button class="primary small" type="button" :disabled="busy" @click="decide(q, true)">Approve</button>
+            <button class="small" type="button" :disabled="busy || !(reasons[q.id] || '').trim()" @click="decide(q, false)">Decline</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="panel">
+      <header><h2>Members</h2></header>
+      <div v-if="!members" class="empty">Loading…</div>
+      <div v-else-if="!members.length" class="empty">No members yet.</div>
+      <div v-else class="table-wrap">
+        <table>
+          <thead><tr><th>Player</th><th>State</th><th>Since</th><th>Last on the test server</th><th></th></tr></thead>
+          <tbody>
+            <tr v-for="m in members" :key="m.identity">
+              <td><b>{{ m.name }}</b><div class="small muted mono">{{ short(m.identity) }}</div></td>
+              <td>
+                <span class="pill" :class="MEMBER_TONE[m.state]">{{ m.state }}</span>
+                <div v-if="m.warned_at && m.state === 'active'" class="small warn">Warned: quiet</div>
+                <div v-if="m.away_until" class="small muted">Away until {{ fmt.when(m.away_until) }}</div>
+                <div v-if="m.reason" class="small muted">{{ m.reason }}</div>
+              </td>
+              <td class="nowrap" :title="fmt.when(m.since)">{{ fmt.ago(m.since) }}</td>
+              <td class="nowrap">{{ m.last_seen ? fmt.ago(m.last_seen) : 'never' }}</td>
+              <td>
+                <div class="row tight">
+                  <template v-if="m.state === 'active'">
+                    <input v-model="reasons[m.identity]" maxlength="500" placeholder="Reason" />
+                    <button class="small" type="button" :disabled="busy || !(reasons[m.identity] || '').trim()" @click="setMember(m, 'paused')">Pause</button>
+                    <button class="small danger" type="button" :disabled="busy || !(reasons[m.identity] || '').trim()" @click="setMember(m, 'removed')">Remove</button>
+                  </template>
+                  <button v-else class="small" type="button" :disabled="busy" @click="setMember(m, 'active')">Make active</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup>
+// The beta programme (0.5.7): each beta's settings, the requests to join it, and its members.
+// The coordinator keeps them (beta.rs); approved members' launchers get the beta's builds and
+// its test server, which lets only them in.
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import PageTop from '../components/PageTop.vue';
+import Stat from '../components/Stat.vue';
+import { api } from '../lib/api.js';
+import { ensureOverview } from '../lib/data.js';
+import { fmt, serverName } from '../lib/fmt.js';
+import { live } from '../lib/live.js';
+
+const NEW = '+new';
+const REQUEST_FILTERS = [['pending', 'Waiting for you'], ['waiting', 'In line'], ['offered', 'Offered'], ['', 'All']];
+const REQUEST_LABEL = { pending: 'Waiting for you', approved: 'Approved', waiting: 'In line', offered: 'Place offered', declined: 'Declined', withdrawn: 'Withdrawn', lapsed: 'Offer lapsed' };
+const REQUEST_TONE = { pending: 'info', approved: 'ok', waiting: 'warn', offered: 'warn', declined: '', withdrawn: '', lapsed: '' };
+const MEMBER_TONE = { active: 'ok', paused: 'warn', left: '', removed: 'bad' };
+const short = id => (id ? `${id.slice(0, 4)}-${id.slice(-4)}` : '');
+
+onMounted(() => ensureOverview().catch(() => {}));
+const servers = computed(() => live.overview?.servers || []);
+const programmes = ref([]);
+const pid = ref('');
+const current = computed(() => programmes.value.find(p => p.id === pid.value) || null);
+const requests = ref(null);
+const members = ref(null);
+const rfilter = ref('pending');
+const reasons = reactive({});
+const busy = ref(false);
+const error = ref('');
+const saved = ref('');
+const form = reactive({ id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
+
+async function loadProgrammes() {
+  try {
+    programmes.value = (await api('GET', '/beta')).programmes;
+    if (!pid.value) pick(programmes.value[0]?.id || NEW);
+  } catch (e) {
+    error.value = e.message;
+  }
+}
+
+function pick(id) {
+  pid.value = id;
+  saved.value = '';
+  const p = programmes.value.find(x => x.id === id);
+  Object.assign(form, p ? { id: p.id, name: p.name, description: p.description, state: p.state, capacity: p.capacity, server_id: p.server_id || '' } : { id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
+  loadLists();
+}
+
+async function loadLists() {
+  if (!pid.value || pid.value === NEW) return;
+  const id = encodeURIComponent(pid.value);
+  try {
+    const [r, m] = await Promise.all([api('GET', `/beta/${id}/requests?state=${rfilter.value}`), api('GET', `/beta/${id}/members`)]);
+    requests.value = r.requests;
+    members.value = m.members;
+  } catch (e) {
+    error.value = e.message;
+  }
+}
+
+async function run(fn) {
+  busy.value = true;
+  error.value = '';
+  try {
+    await fn();
+    await loadProgrammes();
+    await loadLists();
+  } catch (e) {
+    error.value = e.message;
+  } finally {
+    busy.value = false;
+  }
+}
+
+const save = () =>
+  run(async () => {
+    await api('POST', '/beta/programmes', { ...form, server_id: form.server_id || null });
+    saved.value = 'Saved.';
+    if (pid.value === NEW) pid.value = form.id;
+  });
+const decide = (q, approve) =>
+  run(async () => {
+    await api('POST', `/beta/requests/${q.id}`, { approve, reason: reasons[q.id] || '' });
+    delete reasons[q.id];
+  });
+const setMember = (m, state) =>
+  run(async () => {
+    await api('POST', `/beta/${encodeURIComponent(pid.value)}/members/${m.identity}`, { state, reason: reasons[m.identity] || '' });
+    delete reasons[m.identity];
+  });
+
+watch(rfilter, loadLists);
+watch(() => live.betaTick, () => { loadProgrammes(); loadLists(); });
+onMounted(loadProgrammes);
+</script>
+
+<style scoped>
+.settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 14px; align-items: end; }
+.settings label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--soft); }
+.settings .wide { grid-column: 1 / -1; }
+.split { grid-template-columns: minmax(300px, 1fr) minmax(0, 1.2fr); align-items: start; }
+.cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.why { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tight { gap: 6px; flex-wrap: wrap; }
+.grow { flex: 1 1 160px; min-width: 0; }
+.nowrap { white-space: nowrap; }
+.mono { font-family: var(--mono, monospace); }
+.seg .pill { margin-left: 6px; }
+@media (max-width: 1100px) { .split { grid-template-columns: 1fr; } }
+</style>

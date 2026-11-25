@@ -20,6 +20,7 @@ const ICON = {
   alerts: '<path d="M12 3.5 21.5 20h-19z"/><path d="M12 10v4.5M12 17.5h.01"/>',
   security: '<path d="M12 3 19 6v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6z"/><path d="m9 12 2 2 4-4"/>',
   matches: '<path d="M4 5h16M4 12h16M4 19h10"/><circle cx="18" cy="19" r="2"/>',
+  beta: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3l-5-9V3"/><path d="M7.5 15h9"/>',
 };
 const item = (id, label) => [id, label, ICON[id]];
 export const NAV = [
@@ -27,7 +28,7 @@ export const NAV = [
   ['Support', [item('support', 'Support'), item('reports', 'Reports'), item('moderation', 'Chat and names')]],
   ['Network', [item('overview', 'Overview'), item('servers', 'Servers'), item('live', 'Live matches'), item('matches', 'Matches'), item('sessions', 'Sessions'), item('network', 'Traffic')]],
   ['Game health', [item('crashes', 'Crashes')]],
-  ['Operations', [item('updates', 'Releases'), item('roadmap', 'Roadmap'), item('alerts', 'Alerts'), item('security', 'Admins and security')]],
+  ['Operations', [item('updates', 'Releases'), item('beta', 'Beta'), item('roadmap', 'Roadmap'), item('alerts', 'Alerts'), item('security', 'Admins and security')]],
 ];
 
 /** Pages shown as tabs of another page in the rail: Bandwidth and Activity under Network,
@@ -64,6 +65,7 @@ export const router = createRouter({
     { path: '/support', component: () => import('./views/Support.vue') },
     { path: '/support/:identity', component: () => import('./views/Support.vue') },
     { path: '/moderation', component: () => import('./views/Moderation.vue') },
+    { path: '/beta', component: () => import('./views/Beta.vue') },
     { path: '/security', component: () => import('./views/Security.vue') },
     { path: '/audit', component: () => import('./views/Audit.vue') },
     { path: '/:rest(.*)*', redirect: '/inbox' },
