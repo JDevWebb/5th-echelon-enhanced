@@ -2605,9 +2605,12 @@ struct BetaPost {
     /// `request`: the form's answers, as JSON text (signed as sent).
     #[serde(default)]
     answers: String,
-    /// `away`: until when (Unix seconds; 0 clears it).
+    /// `away`: until when (Unix seconds; 0 clears it); `files` and `feedback`: the build.
     #[serde(default)]
     value: i64,
+    /// `feedback`: the member's text (BP7).
+    #[serde(default)]
+    text: String,
     signature: String,
 }
 
@@ -2625,6 +2628,8 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
     let now = identity::now();
     let message = if action == "request" {
         identity::beta_request_message(host.as_str(), sent.time, &programme, &sent.answers)
+    } else if action == "feedback" {
+        identity::beta_feedback_message(host.as_str(), sent.time, &programme, sent.value, &sent.text)
     } else {
         let value = if matches!(action.as_str(), "away" | "files") {
             sent.value.to_string()
@@ -2660,6 +2665,17 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
                 ok(json!({ "id": id }))
             }
             Ok(Err(why)) => fail(StatusCode::CONFLICT, why),
+            Err(e) => internal(e),
+        };
+    }
+    // A member's feedback (BP7): to the Beta page's inbox, with the build they're on.
+    if action == "feedback" {
+        return match c.beta_feedback(&programme, &sent.identity, &name, sent.value, &sent.text, now).await {
+            Ok(Ok(id)) => {
+                c.publish(admin::live::Event::Beta);
+                ok(json!({ "id": id }))
+            }
+            Ok(Err(why)) => fail(StatusCode::BAD_REQUEST, why),
             Err(e) => internal(e),
         };
     }

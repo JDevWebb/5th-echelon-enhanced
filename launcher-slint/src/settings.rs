@@ -890,6 +890,14 @@ pub fn beta_ask(app: &tauri::AppHandle, programme: String, answers: setup::beta:
     });
 }
 
+/// A member's feedback on `programme` (BP7), about the build in place, in the background.
+pub fn beta_feedback(app: &tauri::AppHandle, programme: String, text: String) {
+    let Ok(dir) = game_dir(app) else { return };
+    work(app, "Sending your feedback", move || {
+        launcher::beta::send_feedback(&dir, &programme, &text).map(|()| "Thanks: your feedback is with the admins. Their answer comes in Support.".to_string())
+    });
+}
+
 /// One of the player's own actions on `programme`, in the background.
 pub fn beta_act(app: &tauri::AppHandle, programme: String, action: &'static str) {
     let title = match action {

@@ -7051,3 +7051,101 @@ async fn matches_and_players_are_deleted_on_purpose_and_reviewed() {
     let (_, v) = admin_call(&r, "GET", "/api/retention/review", &cookie, None).await;
     assert_eq!((v["due"].as_bool(), v["last_by"].as_str()), (Some(false), Some("admin1")), "{v}");
 }
+
+/// 0.5.7's BP7: members send feedback on the build they're on, admins read and answer it (in the
+/// player's Support conversation), and the Beta page counts logs and crashes per build.
+#[tokio::test]
+async fn beta_feedback_and_each_builds_logs_and_crashes() {
+    let t = start("beta-feedback").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let beta_key = identity::Identity::generate();
+    beta::add_beta_key(beta_key.global_id());
+    let (oni, kai) = (identity::Identity::generate(), identity::Identity::generate());
+    t.changes(&a, json!([link(&oni, "server-a", "Oni"), link(&kai, "server-a", "Kai")])).await;
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await.0, StatusCode::OK);
+    let m = json!({ "programme": "ded", "build": 2, "version": "ded-0.1.2", "domain": "beta.example.org",
+                    "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": "ab".repeat(32), "size": 1000, "kind": "dll" }] })
+    .to_string();
+    let publish = json!({ "signature": beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), "manifest": m });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish)).await.0, StatusCode::OK);
+    // Oni joins.
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "ded", &answers)) });
+    assert_eq!(t.call("POST", "/v1/beta/ded/request", None, Some(ask)).await.0, StatusCode::OK);
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/requests?state=pending", &cookie, None).await;
+    let id = v["requests"][0]["id"].as_i64().unwrap();
+    admin_call(&r, "POST", &format!("/api/beta/requests/{id}"), &cookie, Some(json!({ "approve": true }))).await;
+
+    let feedback = |who: &identity::Identity, build: i64, text: &str| {
+        let time = identity::now();
+        json!({ "identity": who.global_id(), "time": time, "value": build, "text": text,
+                "signature": who.sign(&identity::beta_feedback_message("coordinator.test", time, "ded", build, text)) })
+    };
+    let (status, v) = t
+        .call("POST", "/v1/beta/ded/feedback", None, Some(feedback(&oni, 2, "Lobby froze when the host left")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/feedback", None, Some(feedback(&kai, 2, "not a member"))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut forged = feedback(&oni, 2, "one text");
+    forged["text"] = json!("another");
+    assert_eq!(t.call("POST", "/v1/beta/ded/feedback", None, Some(forged)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/feedback", None, Some(feedback(&oni, 2, "   "))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, v) = admin_call(&r, "GET", "/api/beta", &cookie, None).await;
+    assert_eq!(v["programmes"][0]["feedback"].as_i64(), Some(1), "{v}");
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/feedback?state=open", &cookie, None).await;
+    let f = &v["feedback"][0];
+    assert_eq!((f["name"].as_str(), f["build"].as_i64()), (Some("Oni"), Some(2)), "{v}");
+    // Answered: in Oni's Support conversation (their account, as the server reports it), and no
+    // longer new.
+    sqlx::query("INSERT INTO players (server_id, id, name, identity, updated_at) VALUES ('server-a', 7, 'Oni', ?, 0)")
+        .bind(oni.global_id())
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let fid = f["id"].as_i64().unwrap();
+    let (status, v) = admin_call(&r, "POST", &format!("/api/beta/feedback/{fid}"), &cookie, Some(json!({ "answer": "Fixed in build 3" }))).await;
+    assert_eq!((status, v["state"].as_str()), (StatusCode::OK, Some("answered")), "{v}");
+    let body: String = sqlx::query_scalar("SELECT body FROM support_messages WHERE identity = ? AND admin = 'admin1'")
+        .bind(oni.global_id())
+        .fetch_one(&t.c.pool)
+        .await
+        .unwrap();
+    assert_eq!(body, "About your beta feedback (build 2): Fixed in build 3");
+    assert_eq!(admin_call(&r, "GET", "/api/beta", &cookie, None).await.1["programmes"][0]["feedback"].as_i64(), Some(0));
+
+    // Logs tagged with the build, and a crash after one: both counted on build 2 (published a
+    // while before them; a crash before the first build isn't the beta's).
+    let now = identity::now();
+    sqlx::query("UPDATE beta_builds SET published_at = ? WHERE programme = 'ded'")
+        .bind(now - 1000)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log, status)
+         VALUES ('r1', 'server-a', ?1, ?1, 7, 'Oni', '[]', '[\"beta\"]', '{\"beta_programme\":\"ded\",\"beta_build\":\"2\"}', '{}', '', '', 'auto')",
+    )
+    .bind(now - 100)
+    .execute(&t.c.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 900, ?, ?, 7, 'Oni', 'crash', '{}')")
+        .bind(now - 50)
+        .bind(now - 50)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/builds", &cookie, None).await;
+    assert_eq!((v["builds"][0]["logs"].as_i64(), v["builds"][0]["crashes"].as_i64()), (Some(1), Some(1)), "{v}");
+}

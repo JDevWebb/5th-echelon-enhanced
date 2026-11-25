@@ -16,6 +16,9 @@
 //!   beta key; a higher build than any before).
 //! * `POST /api/beta/<programme>/builds/<build>` `{retired}`: retires one, or hands it out again.
 //! * `POST /api/beta/<programme>/trace` `{mark}`: who a leaked file's mark names (BP23).
+//! * `GET /api/beta/<programme>/feedback?state=`: members' feedback (BP7), newest first.
+//! * `POST /api/beta/feedback/<id>` `{state, answer}`: answers it (in the player's Support
+//!   conversation) or marks it open or resolved.
 
 use axum::extract::Path;
 use axum::extract::Query;
@@ -51,6 +54,61 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/builds", get(builds).post(publish))
         .route("/beta/{programme}/builds/{build}", post(retire))
         .route("/beta/{programme}/trace", post(trace))
+        .route("/beta/{programme}/feedback", get(feedback))
+        .route("/beta/feedback/{id}", post(handle_feedback))
+}
+
+#[derive(Deserialize)]
+struct FeedbackQuery {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+/// A programme's feedback from its members (BP7).
+async fn feedback(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Query(q): Query<FeedbackQuery>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_feedback_list(&programme, q.state.as_deref().filter(|s| !s.is_empty()))
+        .await
+        .map_or_else(internal, ok)
+}
+
+#[derive(Deserialize)]
+struct HandleFeedback {
+    /// `open` or `resolved` (an answer makes it `answered`).
+    #[serde(default)]
+    state: String,
+    /// An answer, sent to the player's Support conversation.
+    #[serde(default)]
+    answer: String,
+}
+
+async fn handle_feedback(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(id): Path<i64>, Json(h): Json<HandleFeedback>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if h.answer.trim().is_empty() && !matches!(h.state.as_str(), "open" | "resolved") {
+        return fail(StatusCode::BAD_REQUEST, "Answer it, or mark it open or resolved.");
+    }
+    if !printable(&h.answer, crate::support::MAX_TEXT, true) {
+        return fail(StatusCode::BAD_REQUEST, "An answer of at most 2000 characters.");
+    }
+    match c.beta_feedback_handle(id, &h.state, &h.answer, &s.username, identity::now()).await {
+        Ok(Some((_, _, state))) if state == "unanswerable" => fail(
+            StatusCode::CONFLICT,
+            "That player has no account on a member server any more: there's nowhere to answer them.",
+        ),
+        Ok(Some((programme, name, state))) => {
+            c.audit(&s.username, Some(&client), &format!("beta: feedback {state}"), &format!("{name} in {programme}"))
+                .await;
+            c.publish(Event::Beta);
+            ok(json!({ "state": state }))
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such feedback."),
+        Err(e) => internal(e),
+    }
 }
 
 #[derive(Deserialize)]

@@ -237,6 +237,12 @@ pub fn release_signed(version: &str, sums: &str, signature: &str) -> bool {
 /// --beta`). Empty until the first beta key is made: no beta build installs before then.
 pub const BETA_KEYS: &[&str] = &[];
 
+/// What a member signs to send feedback on beta `programme`'s `build` (0.5.7's BP7, `POST
+/// /v1/beta/<programme>/feedback`): the text as sent.
+pub fn beta_feedback_message(host: &str, time: i64, programme: &str, build: i64, text: &str) -> String {
+    format!("5th-echelon/beta-feedback/v1\n{}\n{time}\n{programme}\n{build}\n{text}", host_key(host))
+}
+
 /// What the beta key signs: a beta build's manifest, exactly as published (its bytes).
 pub fn beta_manifest_message(manifest: &[u8]) -> String {
     format!("5th-echelon/beta-manifest/v1\n{}", base32_encode(&sha256(manifest)))

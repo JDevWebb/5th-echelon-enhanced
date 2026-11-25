@@ -46,6 +46,8 @@ pub struct SettingsPage {
     beta: Option<Result<::setup::beta::Status, String>>,
     /// The request form, for the beta it's open for.
     beta_form: Option<(String, ::setup::beta::Answers)>,
+    /// Feedback being written, for a beta the player is a member of (BP7).
+    beta_feedback: String,
 }
 
 impl SettingsPage {
@@ -255,6 +257,7 @@ impl Screen for SettingsPage {
                 }
             }
             "directory" => self.directory = Some(text.into()),
+            "beta:feedback" => self.beta_feedback = text.chars().take(::setup::beta::MAX_FEEDBACK).collect(),
             "beta:why" | "beta:contact" | "beta:region" => {
                 if let Some((_, a)) = self.beta_form.as_mut() {
                     match id {
@@ -324,6 +327,16 @@ impl Screen for SettingsPage {
                         "withdraw" => crate::settings::beta_act(app, programme, "withdraw"),
                         "leave" => crate::settings::beta_act(app, programme, "leave"),
                         "accept" => crate::settings::beta_act(app, programme, "accept"),
+                        "feedback-send" => {
+                            let text = std::mem::take(&mut self.beta_feedback);
+                            if text.trim().is_empty() {
+                                app.state::<Launcher>().lock().notices.error("Say what you found first.");
+                                self.beta_feedback = text;
+                            } else {
+                                crate::settings::beta_feedback(app, programme, text);
+                            }
+                            return;
+                        }
                         _ => {}
                     }
                     self.beta = None;
@@ -1021,6 +1034,20 @@ impl SettingsPage {
                         row.push(super::b(format!("beta:leave:{}", p.id), "Leave this beta").kind("link"));
                     }
                     r.add_if(!row.is_empty(), || buttons(row));
+                    // A member's feedback (BP7): to the beta's admins, with the build in place.
+                    if p.active() {
+                        let build = crate::settings::beta_mode(app).filter(|s| s.programme == p.id).map(|s| s.build);
+                        r.add(area(
+                            "beta:feedback",
+                            &match build {
+                                Some(b) => format!("Feedback on build {b}: what you found, what broke, what you'd change"),
+                                None => "Feedback: what you found, what broke, what you'd change".to_string(),
+                            },
+                            self.beta_feedback.clone(),
+                        ));
+                        r.add(buttons(vec![super::b(format!("beta:feedback-send:{}", p.id), "Send feedback")]));
+                        r.add(note("Your game's log goes with every game in beta mode already. The admins answer in Support."));
+                    }
                     if let Some((_, a)) = self.beta_form.as_ref().filter(|(id, _)| *id == p.id) {
                         r.add(area("beta:why", "Why you'd like to test (at most 500 characters)", a.why.clone()));
                         r.add(choice(

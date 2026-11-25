@@ -47,7 +47,7 @@ pub const ANSWERS_KEPT: i64 = 90 * 86_400;
 pub const MAX_WHY: usize = 500;
 pub const MAX_CONTACT: usize = 60;
 /// The largest request body.
-pub const MAX_BODY: usize = 8 * 1024;
+pub const MAX_BODY: usize = 16 * 1024;
 /// Requests and actions a player may send an hour.
 pub const PER_PLAYER_AN_HOUR: usize = 20;
 /// The times of day a player may say they play.
@@ -138,6 +138,9 @@ impl Programme {
         Ok(())
     }
 }
+
+/// The longest feedback (BP7).
+pub const MAX_FEEDBACK: usize = 2000;
 
 /// How long a download link works (BP4).
 pub const LINK_FOR: u32 = 600;
@@ -333,15 +336,17 @@ impl Coordinator {
         .bind(programme)
         .fetch_all(&self.pool)
         .await?;
+        let health = self.beta_build_health(programme).await?;
         let builds: Vec<Value> = rows
             .into_iter()
             .map(|(build, version, by, at, retired_at, manifest, links, members)| {
+                let (logs, crashes) = health.get(&build).copied().unwrap_or_default();
                 let m = hooks_config::beta::parse(manifest.as_bytes()).ok();
                 json!({ "build": build, "version": version, "published_by": by, "published_at": at, "retired_at": retired_at,
                         "files": m.as_ref().map_or(0, |m| m.files.len()),
                         "slots": m.as_ref().map(|m| m.files.iter().filter_map(|f| f.slot.map(|s| json!({ "path": f.path, "size": f.size, "offset": s.offset, "len": s.len }))).collect::<Vec<_>>()).unwrap_or_default(),
                         "notes": m.map(|m| m.notes).unwrap_or_default(),
-                        "links": links, "members": members })
+                        "links": links, "members": members, "logs": logs, "crashes": crashes })
             })
             .collect();
         Ok(json!({ "builds": builds }))
@@ -530,6 +535,128 @@ impl Coordinator {
             json!({ "found": true, "identity": identity, "name": name.unwrap_or_default(), "state": state.unwrap_or_default(),
                    "build": build, "path": path, "handed_out": made_at }),
         )
+    }
+
+    /// A member's feedback on `build` (BP7). `Err` with why it isn't taken.
+    pub(crate) async fn beta_feedback(&self, programme: &str, identity: &str, name: &str, build: i64, text: &str, now: i64) -> sqlx::Result<Result<i64, &'static str>> {
+        if !self.beta_active(programme, identity).await? {
+            return Ok(Err("Feedback is for the beta's active members."));
+        }
+        let text = text.trim();
+        if text.is_empty() || !crate::reports::printable(text, MAX_FEEDBACK, true) {
+            return Ok(Err("Say what you found, in at most 2000 characters."));
+        }
+        let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM beta_builds WHERE programme = ? AND build = ?")
+            .bind(programme)
+            .bind(build)
+            .fetch_one(&self.pool)
+            .await?;
+        // Feedback from a player whose launcher has no build yet is about none in particular.
+        let build = if known > 0 { build } else { 0 };
+        sqlx::query_scalar("INSERT INTO beta_feedback (programme, identity, name, build, at, text) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
+            .bind(programme)
+            .bind(identity)
+            .bind(name)
+            .bind(build)
+            .bind(now)
+            .bind(text)
+            .fetch_one(&self.pool)
+            .await
+            .map(Ok)
+    }
+
+    /// A programme's feedback in `state` (or all), newest first.
+    pub(crate) async fn beta_feedback_list(&self, programme: &str, state: Option<&str>) -> sqlx::Result<Value> {
+        let rows: Vec<(i64, String, String, i64, i64, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT id, identity, name, build, at, text, state, handled_by, handled_at FROM beta_feedback
+             WHERE programme = ? AND (? IS NULL OR state = ?) ORDER BY at DESC, id DESC LIMIT 500",
+        )
+        .bind(programme)
+        .bind(state)
+        .bind(state)
+        .fetch_all(&self.pool)
+        .await?;
+        let feedback: Vec<Value> = rows
+            .into_iter()
+            .map(|(id, identity, name, build, at, text, state, by, handled_at)| {
+                json!({ "id": id, "identity": identity, "name": name, "build": build, "at": at, "text": text, "state": state, "handled_by": by, "handled_at": handled_at })
+            })
+            .collect();
+        Ok(json!({ "feedback": feedback }))
+    }
+
+    /// An admin handles feedback `id`: `answer` (sent to the player's Support conversation, the
+    /// feedback then `answered`), or a new `state` (`open` or `resolved`). `None`: no such
+    /// feedback. Gives (programme, the player's name, the new state).
+    pub(crate) async fn beta_feedback_handle(&self, id: i64, state: &str, answer: &str, by: &str, now: i64) -> sqlx::Result<Option<(String, String, String)>> {
+        let row: Option<(String, String, String, i64)> = sqlx::query_as("SELECT programme, identity, name, build FROM beta_feedback WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some((programme, identity, name, build)) = row else { return Ok(None) };
+        let state = if answer.trim().is_empty() {
+            state.to_string()
+        } else {
+            let about = if build > 0 {
+                format!("About your beta feedback (build {build}): ")
+            } else {
+                "About your beta feedback: ".to_string()
+            };
+            if self.answer_support(&identity, by, &format!("{about}{}", answer.trim()), now).await?.is_none() {
+                // No account of theirs on a member server any more: nowhere to answer.
+                return Ok(Some((programme, name, "unanswerable".to_string())));
+            }
+            "answered".to_string()
+        };
+        sqlx::query("UPDATE beta_feedback SET state = ?, handled_by = ?, handled_at = ? WHERE id = ?")
+            .bind(&state)
+            .bind(by)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some((programme, name, state)))
+    }
+
+    /// Logs and crashes per build of `programme` (BP7): logs by the build the launcher named in
+    /// them; a crash by the build of that player's latest log before it (each game in beta mode
+    /// sends one), else the build handed out at the time.
+    async fn beta_build_health(&self, programme: &str) -> sqlx::Result<std::collections::HashMap<i64, (i64, i64)>> {
+        let server: Option<Option<String>> = sqlx::query_scalar("SELECT server_id FROM beta_programmes WHERE id = ?")
+            .bind(programme)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(server) = server.flatten() else { return Ok(Default::default()) };
+        let logs: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT player_id, received_at, CAST(json_extract(client, '$.beta_build') AS INTEGER) FROM player_reports
+             WHERE server_id = ? AND json_extract(client, '$.beta_programme') = ? AND json_extract(client, '$.beta_build') IS NOT NULL ORDER BY received_at",
+        )
+        .bind(&server)
+        .bind(programme)
+        .fetch_all(&self.pool)
+        .await?;
+        let builds: Vec<(i64, i64)> = sqlx::query_as("SELECT build, published_at FROM beta_builds WHERE programme = ? ORDER BY published_at")
+            .bind(programme)
+            .fetch_all(&self.pool)
+            .await?;
+        let first = builds.first().map_or(i64::MAX, |b| b.1);
+        let crashes: Vec<(Option<i64>, i64)> = sqlx::query_as("SELECT player, at FROM session_events WHERE server_id = ? AND kind = 'crash' AND at >= ?")
+            .bind(&server)
+            .bind(first)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut health: std::collections::HashMap<i64, (i64, i64)> = Default::default();
+        for (_, _, build) in &logs {
+            health.entry(*build).or_default().0 += 1;
+        }
+        for (player, at) in crashes {
+            let by_log = logs.iter().rev().find(|(p, received, _)| Some(*p) == player && *received <= at).map(|l| l.2);
+            let by_time = builds.iter().rev().find(|(_, published)| *published <= at).map(|b| b.0);
+            if let Some(build) = by_log.or(by_time) {
+                health.entry(build).or_default().1 += 1;
+            }
+        }
+        Ok(health)
     }
 
     /// A player's view (`GET /v1/beta`): each programme open to requests or that they've asked
@@ -954,11 +1081,15 @@ impl Coordinator {
         )
         .fetch_all(&self.pool)
         .await?;
+        let feedback: Vec<(String, i64)> = sqlx::query_as("SELECT programme, COUNT(*) FROM beta_feedback WHERE state = 'open' GROUP BY programme")
+            .fetch_all(&self.pool)
+            .await?;
         let programmes: Vec<Value> = rows
             .into_iter()
             .map(|(id, name, description, state, capacity, server_id, active, pending, waiting, offered)| {
                 json!({ "id": id, "name": name, "description": description, "state": state, "capacity": capacity, "server_id": server_id,
-                        "active": active, "pending": pending, "waiting": waiting, "offered": offered })
+                        "active": active, "pending": pending, "waiting": waiting, "offered": offered,
+                        "feedback": feedback.iter().find(|(p, _)| *p == id).map_or(0, |f| f.1) })
             })
             .collect();
         Ok(json!({ "programmes": programmes }))

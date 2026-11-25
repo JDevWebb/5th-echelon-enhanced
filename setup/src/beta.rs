@@ -95,6 +95,23 @@ pub fn action_body(coordinator: &str, identity: &identity::Identity, programme: 
     (format!("{}/v1/beta/{programme}/{action}", base(coordinator)), body)
 }
 
+/// The body and path of a member's feedback on `build` of `programme` (BP7: `POST
+/// /v1/beta/<programme>/feedback`).
+pub fn feedback_body(coordinator: &str, identity: &identity::Identity, programme: &str, build: i64, text: &str, time: i64) -> (String, serde_json::Value) {
+    let host = host_of(coordinator);
+    let body = serde_json::json!({
+        "identity": identity.global_id(),
+        "time": time,
+        "value": build,
+        "text": text,
+        "signature": identity.sign(&identity::beta_feedback_message(&host, time, programme, build, text)),
+    });
+    (format!("{}/v1/beta/{programme}/feedback", base(coordinator)), body)
+}
+
+/// The longest feedback.
+pub const MAX_FEEDBACK: usize = 2000;
+
 /// The player's betas, as `GET /v1/beta` answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Status {

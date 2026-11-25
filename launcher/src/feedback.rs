@@ -117,7 +117,9 @@ pub fn betas_in_log(log: &str) -> Vec<String> {
 }
 
 /// The beta log of the game in `game_dir` that just closed, if there's one to send: beta features
-/// on, an account here, and not a run of a few seconds (see [`check`]).
+/// on, or beta mode (0.5.7's BP7: a beta programme's build in place, whose testers agreed to send
+/// their logs after each game), an account here, and not a run of a few seconds (see [`check`]).
+/// In beta mode it names the programme and build.
 pub fn beta_log(game_dir: &std::path::Path, exit: GameExit, checks: &str) -> Result<Option<BetaLog>, String> {
     let Some(profile) = current_profile(game_dir) else { return Ok(None) };
     let path = game_dir.join("bl-tracing.log");
@@ -131,7 +133,8 @@ pub fn beta_log(game_dir: &std::path::Path, exit: GameExit, checks: &str) -> Res
     let now = Config::load(game_dir).hook_config.beta.on();
     let ran = betas_in_log(&log);
     let on: Vec<&str> = now.into_iter().filter(|b| ran.iter().any(|r| r == b)).collect();
-    if on.is_empty() {
+    let programme = crate::beta::state(game_dir).filter(|s| s.phase == "on");
+    if on.is_empty() && programme.is_none() {
         return Ok(None);
     }
     // A log already sent isn't sent again (R5: a game that died before writing its log left
@@ -168,12 +171,19 @@ pub fn beta_log(game_dir: &std::path::Path, exit: GameExit, checks: &str) -> Res
         format!("{checks}\n{}", exit.checklist_line())
     };
     let files = setup::feedback::prepare(game_dir, crate::logging::log_path().as_deref(), &[("checklist.txt", checks)], &private);
-    let triggers = std::iter::once("beta".to_string()).chain(on.iter().map(|b| format!("beta:{b}"))).collect();
-    let client = [
+    let triggers = std::iter::once("beta".to_string())
+        .chain(on.iter().map(|b| format!("beta:{b}")))
+        .chain(programme.as_ref().map(|p| format!("beta-programme:{}", p.programme)))
+        .collect();
+    let mut client = vec![
         ("launcher".to_string(), env!("FE_RELEASE").to_string()),
         ("os".to_string(), std::env::consts::OS.to_string()),
         ("exit_code".to_string(), exit.value()),
     ];
+    if let Some(p) = &programme {
+        client.push(("beta_programme".to_string(), p.programme.clone()));
+        client.push(("beta_build".to_string(), p.build.to_string()));
+    }
     Ok(Some(BetaLog {
         server: profile.api_server_url().to_string(),
         username: profile.user.username.clone(),

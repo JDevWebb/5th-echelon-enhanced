@@ -7,7 +7,7 @@
     </template>
     <div class="seg" role="group" aria-label="Beta">
       <button v-for="p in programmes" :key="p.id" type="button" :aria-pressed="String(pid === p.id)" @click="pick(p.id)">
-        {{ p.name }}<span v-if="p.pending" class="pill info">{{ p.pending }}</span>
+        {{ p.name }}<span v-if="p.pending + (p.feedback || 0)" class="pill info">{{ p.pending + (p.feedback || 0) }}</span>
       </button>
       <button type="button" :aria-pressed="String(pid === NEW)" @click="pick(NEW)">New beta</button>
     </div>
@@ -118,6 +118,59 @@
     </section>
   </div>
 
+  <div v-if="pid && pid !== NEW" class="grid split">
+    <section class="panel">
+      <header class="row between">
+        <h2>Feedback</h2>
+        <div class="seg" role="group" aria-label="Show">
+          <button v-for="[id, label] in FEEDBACK_FILTERS" :key="id" type="button" :aria-pressed="String(ffilter === id)" @click="ffilter = id">{{ label }}</button>
+        </div>
+      </header>
+      <div v-if="!feedback" class="empty">Loading…</div>
+      <div v-else-if="!feedback.length" class="empty">{{ ffilter === 'open' ? 'Nothing new. Members send feedback from the launcher\'s Settings › Beta testing.' : 'None.' }}</div>
+      <ul v-else class="cards">
+        <li v-for="f in feedback" :key="f.id" class="card">
+          <div class="row between">
+            <b>{{ f.name }}</b>
+            <span class="row tight">
+              <span class="pill">{{ f.build ? `build ${f.build}` : 'no build yet' }}</span>
+              <span class="pill" :class="f.state === 'open' ? 'info' : ''">{{ f.state }}</span>
+              <span class="small muted" :title="fmt.when(f.at)">{{ fmt.ago(f.at) }}</span>
+            </span>
+          </div>
+          <p class="why">{{ f.text }}</p>
+          <p v-if="f.handled_by" class="small muted">{{ f.state }} by {{ f.handled_by }} {{ fmt.ago(f.handled_at) }}</p>
+          <div class="row">
+            <input v-model="answers[f.id]" class="grow" maxlength="2000" placeholder="Answer (goes to their Support conversation)" />
+            <button class="primary small" type="button" :disabled="busy || !(answers[f.id] || '').trim()" @click="handle(f, '')">Answer</button>
+            <button v-if="f.state !== 'resolved'" class="small" type="button" :disabled="busy" @click="handle(f, 'resolved')">Resolved</button>
+            <button v-else class="small" type="button" :disabled="busy" @click="handle(f, 'open')">Reopen</button>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section class="panel">
+      <header><h2>Builds</h2><span class="small muted">logs and crashes from members' games on each</span></header>
+      <div v-if="!builds.length" class="empty">No build published yet (scripts/sign-beta.sh).</div>
+      <div v-else class="table-wrap">
+        <table>
+          <thead><tr><th>Build</th><th>Published</th><th class="r">Members</th><th class="r">Logs</th><th class="r">Crashes</th></tr></thead>
+          <tbody>
+            <tr v-for="b in builds" :key="b.build">
+              <td><b>{{ b.build }}</b> <span class="small muted">{{ b.version }}</span><div v-if="b.retired_at" class="small warn">retired</div></td>
+              <td class="nowrap" :title="fmt.when(b.published_at)">{{ fmt.ago(b.published_at) }}</td>
+              <td class="r">{{ fmt.n(b.members) }}</td>
+              <td class="r">{{ fmt.n(b.logs) }}</td>
+              <td class="r"><span :class="b.crashes && b.logs && b.crashes / b.logs > 0.2 ? 'warn' : ''">{{ fmt.n(b.crashes) }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="small muted">A crash counts on the build of that player's last log before it, else the build handed out then. Logs are under Reports (Automatic).</p>
+    </section>
+  </div>
+
   <section v-if="pid && pid !== NEW" class="panel">
     <header><h2>Trace a leaked file</h2></header>
     <p class="small muted">Each member's copy of a beta file with a mark slot carries their mark. Choose a file found outside the beta: the page reads its mark (only the mark is sent) and names who it was handed to.</p>
@@ -169,6 +222,10 @@ const error = ref('');
 const saved = ref('');
 const form = reactive({ id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
 const builds = ref([]);
+const feedback = ref(null);
+const ffilter = ref('open');
+const answers = reactive({});
+const FEEDBACK_FILTERS = [['open', 'New'], ['answered', 'Answered'], ['resolved', 'Resolved'], ['', 'All']];
 const traced = ref(null);
 const traceNote = ref('');
 
@@ -193,10 +250,16 @@ async function loadLists() {
   if (!pid.value || pid.value === NEW) return;
   const id = encodeURIComponent(pid.value);
   try {
-    const [r, m, b] = await Promise.all([api('GET', `/beta/${id}/requests?state=${rfilter.value}`), api('GET', `/beta/${id}/members`), api('GET', `/beta/${id}/builds`)]);
+    const [r, m, b, f] = await Promise.all([
+      api('GET', `/beta/${id}/requests?state=${rfilter.value}`),
+      api('GET', `/beta/${id}/members`),
+      api('GET', `/beta/${id}/builds`),
+      api('GET', `/beta/${id}/feedback?state=${ffilter.value}`),
+    ]);
     requests.value = r.requests;
     members.value = m.members;
     builds.value = b.builds;
+    feedback.value = f.feedback;
   } catch (e) {
     error.value = e.message;
   }
@@ -262,7 +325,14 @@ async function traceFile(ev) {
   }
 }
 
+const handle = (f, state) =>
+  run(async () => {
+    await api('POST', `/beta/feedback/${f.id}`, { state, answer: state ? '' : answers[f.id] || '' });
+    delete answers[f.id];
+  });
+
 watch(rfilter, loadLists);
+watch(ffilter, loadLists);
 watch(() => live.betaTick, () => { loadProgrammes(); loadLists(); });
 onMounted(loadProgrammes);
 </script>

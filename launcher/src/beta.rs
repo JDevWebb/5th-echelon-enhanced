@@ -441,6 +441,19 @@ pub fn act(programme: &str, action: &str, value: i64) -> Result<(), String> {
     crate::services::rt().block_on(post(path, body)).map(|_| ())
 }
 
+/// Sends the player's feedback on `programme` (BP7), about the build in place in `system` (none:
+/// build 0).
+pub fn send_feedback(system: &Path, programme: &str, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > setup::beta::MAX_FEEDBACK {
+        return Err("Say what you found, in at most 2000 characters.".into());
+    }
+    let build = state(system).filter(|s| s.programme == programme).map_or(0, |s| i64::try_from(s.build).unwrap_or(0));
+    let identity = crate::roadmap::load_identity()?;
+    let (path, body) = setup::beta::feedback_body(setup::directory::community(), &identity, programme, build, text, identity::now());
+    crate::services::rt().block_on(post(path, body)).map(|_| ())
+}
+
 /// Fetches, checks and downloads `programme`'s current build, ready to put in `system`.
 pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
     let identity = crate::roadmap::load_identity()?;
