@@ -263,6 +263,25 @@ pub struct MatchesQuery {
 }
 
 impl Coordinator {
+    /// R2's backfill: (account id, seconds) per player of `server`, from the matches that ended
+    /// before `before` with two players or more, each at its whole length (from its room's making
+    /// to its end) for everyone in it.
+    pub(crate) async fn match_hours_export(&self, server: &str, before: i64) -> sqlx::Result<Vec<(i64, i64)>> {
+        sqlx::query_as(
+            "SELECT pp.player, SUM(MAX(0, m.ended_at - m.since))
+             FROM played_players pp JOIN played_matches m ON m.server_id = pp.server_id AND m.room = pp.room AND m.since = pp.since
+             WHERE pp.server_id = ?1 AND m.ended_at IS NOT NULL AND m.ended_at < ?2
+               AND (SELECT COUNT(*) FROM played_players o WHERE o.server_id = m.server_id AND o.room = m.room AND o.since = m.since) >= 2
+             GROUP BY pp.player ORDER BY pp.player",
+        )
+        .bind(server)
+        .bind(before)
+        .fetch_all(&self.pool)
+        .await
+    }
+}
+
+impl Coordinator {
     /// The Matches page: matches newest first, with their players, results and recordings.
     pub async fn matches_view(&self, q: &MatchesQuery) -> sqlx::Result<Value> {
         let now = identity::now();

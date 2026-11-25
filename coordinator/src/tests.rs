@@ -6759,3 +6759,67 @@ async fn beta_builds_are_signed_and_go_to_active_members_only() {
         .await;
     assert_eq!(v["beta"]["beta_files"], json!(["uplay_r1_loader.dll"]), "{v}");
 }
+
+/// R2's backfill export: one server's players' seconds in finished matches of two or more that
+/// ended before the given time, each match at its whole length for everyone in it.
+#[tokio::test]
+async fn match_hours_are_exported_per_player_for_one_server() {
+    let t = start("match-hours").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    // (server, room, since, ended_at, players)
+    let matches: [(&str, i64, i64, Option<i64>, &[i64]); 5] = [
+        ("server-a", 1, 1000, Some(1600), &[7, 8]),    // 600 s each
+        ("server-a", 2, 2000, Some(2300), &[7, 8, 9]), // 300 s each
+        ("server-a", 3, 3000, Some(3900), &[7]),       // alone: not counted
+        ("server-a", 4, 4000, None, &[7, 8]),          // not ended: not counted
+        ("server-b", 1, 1000, Some(5000), &[7, 8]),    // another server's
+    ];
+    for (server, room, since, ended, players) in matches {
+        sqlx::query("INSERT INTO played_matches (server_id, room, since, first_at, last_at, ended_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(server)
+            .bind(room)
+            .bind(since)
+            .bind(since)
+            .bind(ended.unwrap_or(since))
+            .bind(ended)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+        for p in players {
+            sqlx::query("INSERT INTO played_players (server_id, room, since, player, first_at, last_at) VALUES (?, ?, ?, ?, ?, ?)")
+                .bind(server)
+                .bind(room)
+                .bind(since)
+                .bind(p)
+                .bind(since)
+                .bind(since)
+                .execute(&t.c.pool)
+                .await
+                .unwrap();
+        }
+    }
+    let text = |path: &'static str| {
+        let (r, cookie) = (r.clone(), cookie.clone());
+        async move {
+            let req = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("cookie", cookie)
+                .header("origin", "https://admin.example")
+                .header("x-fes-admin", "1")
+                .body(Body::empty())
+                .unwrap();
+            let resp = r.oneshot(req).await.unwrap();
+            let status = resp.status();
+            (status, String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap())
+        }
+    };
+    let (status, body) = text("/api/match-hours?server=server-a&before=10000").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lines: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, ["7 900", "8 900", "9 300"], "{body}");
+    // Matches that ended after the server counted for itself: left out.
+    let (_, body) = text("/api/match-hours?server=server-a&before=2000").await;
+    assert_eq!(body.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["7 600", "8 600"], "{body}");
+}

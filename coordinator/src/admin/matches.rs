@@ -10,6 +10,7 @@ use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::State;
 use axum::http::HeaderMap;
+use axum::response::IntoResponse as _;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Extension;
@@ -21,7 +22,50 @@ use super::Client;
 use super::Shared;
 
 pub(super) fn routes() -> Router<Shared> {
-    Router::new().route("/matches", get(list)).route("/match-results/{server}/{room}/{since}", get(results))
+    Router::new()
+        .route("/matches", get(list))
+        .route("/match-results/{server}/{room}/{since}", get(results))
+        .route("/match-hours", get(match_hours))
+}
+
+#[derive(serde::Deserialize)]
+struct MatchHoursQuery {
+    server: String,
+    /// Only matches that ended before this (Unix seconds): when the server started counting
+    /// stints itself (its update to the release with R2), so no match counts twice.
+    before: i64,
+}
+
+/// R2's backfill (5ee-dedicated's spec, the user's choice B): each player's seconds in one server's
+/// matches the coordinator kept, as `<account id> <seconds>` lines for that server's
+/// `--add-match-hours`. Each match that ended before `before` with two players or more counts at
+/// its whole length for everyone in it (generous to anyone who left early). Read only, and
+/// audited.
+async fn match_hours(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Query(q): Query<MatchHoursQuery>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.match_hours_export(&q.server, q.before).await {
+        Ok(rows) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "match hours exported",
+                &format!("{} ({} players, before {})", q.server, rows.len(), q.before),
+            )
+            .await;
+            let mut text = format!(
+                "# Match seconds per account on {}, from the coordinator's matches that ended before {} (R2's backfill: --add-match-hours)\n",
+                q.server, q.before
+            );
+            for (player, seconds) in rows {
+                text.push_str(&format!("{player} {seconds}\n"));
+            }
+            ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+        }
+        Err(e) => internal(e),
+    }
 }
 
 async fn list(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Query(q): Query<crate::matches::MatchesQuery>) -> Response {
