@@ -189,7 +189,7 @@ pub fn graphics(user_id: u32) -> Option<&'static str> {
 
 /// The game's files each account's add-on said at its last sign-in (D0, report only): its
 /// hashed files as (name, the hash's first 16 hex characters), and the other files' names.
-type GameFiles = (Vec<(String, String)>, Vec<String>);
+pub(crate) type GameFiles = (Vec<(String, String)>, Vec<String>);
 static FILES: Mutex<Option<HashMap<u32, GameFiles>>> = Mutex::new(None);
 
 /// The most hashed files, and other files' names, kept for one account.
@@ -216,6 +216,12 @@ pub fn note_files(user_id: u32, files: &[server_api::users::GameFile], others: &
     } else {
         map.insert(user_id, (hashed, others));
     }
+}
+
+/// The game's files its add-on said at its last sign-in: (name, the hash's first 16 hex
+/// characters) and the other files' names.
+pub fn files(user_id: u32) -> Option<GameFiles> {
+    FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.get(&user_id).cloned()
 }
 
 /// The game's files as a `game_files` event's detail: each hashed file by name (its hash's

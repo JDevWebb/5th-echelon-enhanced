@@ -6568,7 +6568,11 @@ async fn players_ask_to_join_a_beta_and_admins_let_them_in_in_turn() {
     // The programme's server gets its active member, Oni, with each pulse.
     let (status, v) = beat().await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["beta"], json!({ "programme": "dedicated", "members": [oni.global_id()] }), "{v}");
+    assert_eq!(
+        v["beta"],
+        json!({ "programme": "dedicated", "members": [oni.global_id()], "game_files": [], "beta_files": [] }),
+        "{v}"
+    );
 
     // Oni leaves: the place is offered to Kai, who accepts.
     let (status, v) = t.call("POST", "/v1/beta/dedicated/leave", None, Some(act(&oni, "dedicated", "leave", 0))).await;
@@ -6749,4 +6753,9 @@ async fn beta_builds_are_signed_and_go_to_active_members_only() {
     assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act(&oni, "build", 0))).await.0, StatusCode::OK);
     let (_, v) = admin_call(&r, "GET", "/api/beta/ded/builds", &cookie, None).await;
     assert_eq!((v["builds"][0]["build"].as_i64(), v["builds"][0]["files"].as_i64()), (Some(2), Some(1)), "{v}");
+    // The test server gets the build's own files with its members (BP11's check at sign-in).
+    let (_, v) = t
+        .call("POST", "/v1/heartbeat", Some(&a), Some(json!({ "name": "server-a", "host": "server-a", "listed": true })))
+        .await;
+    assert_eq!(v["beta"]["beta_files"], json!(["uplay_r1_loader.dll"]), "{v}");
 }

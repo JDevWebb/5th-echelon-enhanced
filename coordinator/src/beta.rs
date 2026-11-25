@@ -652,7 +652,18 @@ impl Coordinator {
             .bind(&programme)
             .fetch_all(&self.pool)
             .await?;
-        Ok(Some(json!({ "programme": programme, "members": members })))
+        // The current build's original game files and the beta's own (BP11): the server checks
+        // each sign-in's files against them.
+        let manifest: Option<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND retired_at IS NULL ORDER BY build DESC LIMIT 1")
+            .bind(&programme)
+            .fetch_optional(&self.pool)
+            .await?;
+        let m = manifest.and_then(|m| hooks_config::beta::parse(m.as_bytes()).ok());
+        let game_files: Vec<Value> = m.iter().flat_map(|m| &m.game_files).map(|g| json!({ "name": g.name, "sha256": g.sha256 })).collect();
+        let beta_files: Vec<&str> = m.iter().flat_map(|m| &m.files).filter_map(|f| f.path.strip_prefix(hooks_config::beta::SYSTEM)).collect();
+        Ok(Some(
+            json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files }),
+        ))
     }
 
     /// The daily round: offers not taken lapse and go to the next in line; quiet members are

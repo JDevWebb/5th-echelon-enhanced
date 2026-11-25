@@ -24,6 +24,13 @@ struct Kept {
     /// The beta this server is the test server of; none: not one, open to all.
     programme: Option<String>,
     members: Vec<String>,
+    /// The current build's original game files: (name, its hash's first 16 hex characters),
+    /// any of a name's (BP11).
+    #[serde(default)]
+    game_files: Vec<(String, String)>,
+    /// The beta's own files (relative to the game's SYSTEM folder).
+    #[serde(default)]
+    beta_files: Vec<String>,
 }
 
 pub struct Gate {
@@ -71,6 +78,23 @@ impl Gate {
                 .filter_map(|m| m.as_str().filter(|m| identity::is_global_id(m)).map(String::from))
                 .take(MAX_MEMBERS)
                 .collect(),
+            game_files: beta["game_files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|g| {
+                    let (name, sha) = (g["name"].as_str()?, g["sha256"].as_str()?);
+                    (sha.len() == 64 && name.len() <= 120).then(|| (name.to_string(), sha[..16].to_ascii_lowercase()))
+                })
+                .take(200)
+                .collect(),
+            beta_files: beta["beta_files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().filter(|f| f.len() <= 200).map(String::from))
+                .take(64)
+                .collect(),
         };
         let mut k = self.kept();
         if *k != new {
@@ -99,6 +123,33 @@ impl Gate {
         }
     }
 
+    /// Whether a game's files (as its add-on said at sign-in: `files`, none if it said none) are
+    /// the originals and the beta's own (BP11): an error with what to tell the player. Nothing to
+    /// check when this isn't a beta's server or its build names no original files.
+    pub fn files_ok(&self, files: Option<&(Vec<(String, String)>, Vec<String>)>) -> Result<(), String> {
+        let k = self.kept();
+        if k.programme.is_none() || k.game_files.is_empty() {
+            return Ok(());
+        }
+        let Some((hashed, others)) = files else {
+            return Err("Your game didn't say which files it has: start it from the 5th Echelon launcher, in beta mode.".into());
+        };
+        for (name, sha) in hashed {
+            let known: Vec<&str> = k.game_files.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s.as_str()).collect();
+            if !known.is_empty() && !known.iter().any(|s| s.eq_ignore_ascii_case(sha)) {
+                return Err(format!(
+                    "{name} isn't the game's original file: beta testing needs the game's own files (repair the game in Steam or Ubisoft Connect)."
+                ));
+            }
+        }
+        if let Some(other) = others.iter().find(|o| !k.beta_files.iter().any(|b| b.eq_ignore_ascii_case(o))) {
+            return Err(format!(
+                "{other} changes the game: beta testing needs the original files. Move it aside in the launcher (Settings › Beta testing)."
+            ));
+        }
+        Ok(())
+    }
+
     /// Of `online` (each player's id and identity), the ones to sign out: not members of this
     /// server's beta. None when it isn't a beta's server.
     pub fn sign_outs(&self, online: &[(u32, Option<String>)]) -> Vec<u32> {
@@ -123,6 +174,11 @@ pub fn message(programme: &str) -> String {
 /// The server's gate (see [`Gate`]).
 pub fn gate() -> &'static Gate {
     &GATE
+}
+
+/// Whether `user_id`'s game files may play here (BP11, at the game's sign-in).
+pub fn files_ok(user_id: u32) -> Result<(), String> {
+    GATE.files_ok(crate::clients::files(user_id).as_ref())
 }
 
 /// Whether `user_id` may play here (the beta gate, by their identity).
@@ -164,6 +220,33 @@ mod tests {
         assert!(!again.note(&json!({ "maintenance_testers": [] })));
         assert!(again.admits(Some(&b)).is_ok());
         assert!(again.sign_outs(&[(2, Some(b))]).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_betas_server_takes_the_original_files_and_the_betas_own_only() {
+        let dir = std::env::temp_dir().join(format!("fe-beta-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = Gate::new(dir.join(FILE));
+        let exe = "ab".repeat(32);
+        let files = |sha: &str, others: &[&str]| {
+            (
+                vec![("Blacklist_DX11_game.exe".to_string(), sha[..16].to_string())],
+                others.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        // No build's files known yet: nothing to check.
+        gate.note(&json!({ "beta": { "programme": "ded", "members": [] } }));
+        assert!(gate.files_ok(Some(&files(&"cd".repeat(32), &["dxgi.dll"]))).is_ok());
+        gate.note(&json!({ "beta": { "programme": "ded", "members": [],
+            "game_files": [{ "name": "Blacklist_DX11_game.exe", "sha256": exe }], "beta_files": ["dedicated/rooms.umd"] } }));
+        assert!(gate.files_ok(Some(&files(&exe, &["dedicated/rooms.umd"]))).is_ok(), "the originals and the beta's own");
+        assert!(gate
+            .files_ok(Some(&files(&"cd".repeat(32), &[])))
+            .unwrap_err()
+            .contains("Blacklist_DX11_game.exe isn't the game's original"));
+        assert!(gate.files_ok(Some(&files(&exe, &["dxgi.dll"]))).unwrap_err().contains("dxgi.dll changes the game"));
+        assert!(gate.files_ok(None).is_err(), "a game that said nothing");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
