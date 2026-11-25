@@ -272,6 +272,11 @@ impl<T> TicketGrantingProtocolServerTrait<T> for TicketGrantingProtocolServerImp
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "game", None);
             return Err(quazal::rmc::Error::AccessDenied);
         }
+        // A beta's test server: its testers only (0.5.7).
+        if crate::storage::run(crate::beta::may_play(&self.storage, user_id)).is_ok_and(|r| r.is_err()) {
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "game", None);
+            return Err(quazal::rmc::Error::AccessDenied);
+        }
         // A name that breaks the rules: the game stays out until they choose another (the
         // overlay and the launcher say how).
         if crate::storage::run(self.storage.find_person(user_id))

@@ -1307,6 +1307,8 @@ async fn check_token<T>(logger: &Logger, key: &Key, storage: &Arc<Storage>, mut 
     }
     // Nothing online while a maintenance window closes the server, but for its testers (0.5.2).
     crate::maintenance::may_play(id).map_err(Status::unavailable)?;
+    // A beta's test server: its testers only (0.5.7).
+    crate::beta::may_play(storage, id).await.map_err(Status::permission_denied)?;
 
     debug!(logger, "Looking for user {user_id}");
 
@@ -1420,6 +1422,11 @@ impl Users for MyUsers {
         if let Err(why) = crate::maintenance::may_play(user_id) {
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "api", Some(client.as_str()));
             return Err(Status::unavailable(why));
+        }
+        // A beta's test server: its testers only (0.5.7).
+        if let Err(why) = crate::beta::may_play(&self.storage, user_id).await {
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "api", Some(client.as_str()));
+            return Err(Status::permission_denied(why));
         }
         // Their PC's ids, for the coordinator (F10): a PC tied to a banned player's is banned.
         crate::hardware::note(user_id, &hardware, &vm, peer);

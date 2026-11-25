@@ -792,6 +792,23 @@ pub async fn run(logger: Logger, storage: Arc<Storage>, cfg: FederationConfig, l
                         } else {
                             crate::maintenance::gate().sign_outs_due(&[], identity::now());
                         }
+                        // A beta's test server (0.5.7): its members only; a member removed or
+                        // paused since is signed out.
+                        if crate::beta::gate().note(&answer) {
+                            if let Ok(online) = storage.online_players_async(100_000).await {
+                                let mut ids = Vec::with_capacity(online.len());
+                                for (user, _, _) in online {
+                                    ids.push((user, storage.global_id_of(user).await.ok().flatten()));
+                                }
+                                let out = crate::beta::gate().sign_outs(&ids);
+                                if !out.is_empty() {
+                                    info!(logger, "Beta test server: signed out {} players who aren't its testers", out.len());
+                                }
+                                for user in out {
+                                    crate::players::sign_out(user);
+                                }
+                            }
+                        }
                         // Which client builds to take (clients.rs).
                         crate::clients::note_build_rules(&answer);
                         // The network's relays (relays.rs).
