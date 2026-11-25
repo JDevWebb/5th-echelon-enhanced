@@ -24,11 +24,13 @@ pub enum Section {
     Advanced,
     Display,
     Feedback,
+    /// 0.5.7's beta programme: asking to join, beta mode.
+    Beta,
     About,
 }
 
 impl Section {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Game,
         Self::Network,
         Self::Servers,
@@ -39,6 +41,7 @@ impl Section {
         Self::Advanced,
         Self::Display,
         Self::Feedback,
+        Self::Beta,
         Self::About,
     ];
 
@@ -54,6 +57,7 @@ impl Section {
             Self::Advanced => "Advanced",
             Self::Display => "Display",
             Self::Feedback => "Feedback",
+            Self::Beta => "Beta testing",
             Self::About => "About",
         }
     }

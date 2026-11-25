@@ -47,6 +47,9 @@ pub struct State {
     /// each Play (BP11).
     #[serde(default)]
     pub manifest: String,
+    /// The server played on before beta mode: chosen again when it ends.
+    #[serde(default)]
+    pub previous_server: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,8 +166,9 @@ pub fn install(system: &Path, ready: &Ready) -> Result<State, String> {
         domain: ready.manifest.domain.clone(),
         phase: "installing".into(),
         files: placed.clone(),
-        aside: previous.map(|p| p.aside).unwrap_or_default(),
+        aside: previous.as_ref().map(|p| p.aside.clone()).unwrap_or_default(),
         manifest: serde_json::to_string(&ready.manifest).unwrap_or_default(),
+        previous_server: previous.map(|p| p.previous_server).unwrap_or_default(),
     };
     write_state(system, &s)?;
     for (p, (rel, data)) in placed.iter().zip(&ready.files) {
@@ -334,6 +338,17 @@ pub fn before_play(system: &Path, server: &str) -> Option<(String, Vec<String>)>
     }
     let movable = problems.iter().filter(|p| p.movable).map(|p| p.name.clone()).collect();
     Some((problems.into_iter().map(|p| p.why).collect::<Vec<_>>().join(" "), movable))
+}
+
+/// Notes the server played on before beta mode (chosen again when it ends); an earlier one
+/// stays (a newer build doesn't forget where the player came from).
+pub fn remember_server(system: &Path, server: &str) -> Result<(), String> {
+    let Some(mut s) = state(system) else { return Ok(()) };
+    if s.previous_server.is_empty() && !server.eq_ignore_ascii_case(&s.domain) {
+        s.previous_server = server.to_string();
+        write_state(system, &s)?;
+    }
+    Ok(())
 }
 
 /// Whether beta mode has put its own client in `system`: the launcher's own isn't installed

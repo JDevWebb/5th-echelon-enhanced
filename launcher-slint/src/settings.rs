@@ -184,6 +184,7 @@ fn section_id(s: launcher::settings::Section) -> &'static str {
         S::Advanced => "advanced",
         S::Display => "display",
         S::Feedback => "feedback",
+        S::Beta => "beta",
         S::About => "about",
     }
 }
@@ -873,4 +874,99 @@ pub fn my_reports() -> Result<Option<Vec<ReportView>>, String> {
             })
             .collect(),
     ))
+}
+
+// --- The beta programme (0.5.7, launcher::beta) ----------------------------------------------
+
+/// The player's betas (read on the Beta testing section's first view, and on "Check again").
+pub fn beta_status() -> Result<setup::beta::Status, String> {
+    launcher::task::guarded(launcher::beta::status)
+}
+
+/// Asks to join `programme`, in the background.
+pub fn beta_ask(app: &tauri::AppHandle, programme: String, answers: setup::beta::Answers) {
+    work(app, "Asking to join the beta", move || {
+        launcher::beta::ask(&programme, &answers).map(|()| "Your request is in: the admins will answer it here.".to_string())
+    });
+}
+
+/// One of the player's own actions on `programme`, in the background.
+pub fn beta_act(app: &tauri::AppHandle, programme: String, action: &'static str) {
+    let title = match action {
+        "withdraw" => "Withdrawing your request",
+        "leave" => "Leaving the beta",
+        _ => "Taking the place",
+    };
+    work(app, title, move || {
+        launcher::beta::act(&programme, action, 0).map(|()| match action {
+            "withdraw" => "Your request is withdrawn.".to_string(),
+            "leave" => "You've left the beta.".to_string(),
+            _ => "The place is yours: turn on beta mode to play.".to_string(),
+        })
+    });
+}
+
+/// Beta mode on: the build fetched and checked, put in, and the beta's test server connected to.
+pub fn beta_on(app: &tauri::AppHandle, programme: String) {
+    let Ok(dir) = game_dir(app) else { return };
+    let server = app
+        .state::<Launcher>()
+        .lock()
+        .game
+        .as_ref()
+        .and_then(|g| g.cfg.current_profile().map(|p| p.server.clone()))
+        .unwrap_or_default();
+    let core = app.state::<Launcher>().0.clone();
+    work(app, "Turning on beta mode", move || {
+        if setup::game::game_running() {
+            return Err("Close Splinter Cell: Blacklist first.".into());
+        }
+        let ready = launcher::beta::fetch(&dir, &programme)?;
+        let s = launcher::beta::install(&dir, &ready)?;
+        launcher::beta::remember_server(&dir, &server)?;
+        crate::core::connect(&core, &s.domain, None);
+        Ok(format!("Beta mode is on: build {} of {}. Play goes to its test server.", s.build, s.programme))
+    });
+}
+
+/// Back to normal play: the game's own files back, and the server played on before.
+pub fn beta_off(app: &tauri::AppHandle) {
+    let Ok(dir) = game_dir(app) else { return };
+    let core = app.state::<Launcher>().0.clone();
+    work(app, "Back to normal play", move || {
+        if setup::game::game_running() {
+            return Err("Close Splinter Cell: Blacklist first.".into());
+        }
+        let before = launcher::beta::state(&dir).map(|s| s.previous_server).unwrap_or_default();
+        launcher::beta::restore(&dir)?;
+        if !before.is_empty() {
+            let _ = crate::core::switch_server(&core, &before);
+        }
+        Ok("Back to normal play: the game's own files are back.".to_string())
+    });
+}
+
+/// Moves the mods that keep beta mode from playing aside (back when it ends).
+pub fn beta_move_aside(app: &tauri::AppHandle) {
+    let Ok(dir) = game_dir(app) else { return };
+    let server = app
+        .state::<Launcher>()
+        .lock()
+        .game
+        .as_ref()
+        .and_then(|g| g.cfg.current_profile().map(|p| p.server.clone()))
+        .unwrap_or_default();
+    work(app, "Moving mods aside", move || {
+        let names = launcher::beta::before_play(&dir, &server).map(|(_, m)| m).unwrap_or_default();
+        let moved = launcher::beta::move_aside(&dir, &names)?;
+        Ok(format!(
+            "Moved aside: {}. They come back with Back to normal play.",
+            if moved.is_empty() { "nothing".to_string() } else { moved.join(", ") }
+        ))
+    });
+}
+
+/// Beta mode's state in the game folder, if it's on.
+pub fn beta_mode(app: &tauri::AppHandle) -> Option<launcher::beta::State> {
+    game_dir(app).ok().and_then(|d| launcher::beta::state(&d))
 }

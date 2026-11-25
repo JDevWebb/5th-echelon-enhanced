@@ -65,6 +65,12 @@ impl Game {
     /// so when its settings came from an earlier launcher and started over.
     pub fn open_tidied(dir: PathBuf, notices: &mut crate::activity::Activities) -> Self {
         let game = Self::open(dir);
+        // A switch into or out of beta mode cut short (a crash, the power): undone (beta.rs).
+        match crate::beta::recover(&game.dir) {
+            Ok(true) => notices.info("A switch into beta mode was cut short last time: the game's own files are back in place."),
+            Ok(false) => {}
+            Err(e) => notices.error(format!("A switch into beta mode was cut short, and not all of it could be undone: {e}")),
+        }
         // Data version logging's files, from before it was off by default (0.4.2).
         if !game.cfg.hook_config.log_data_version {
             hooks_config::remove_data_version_files(&game.dir);

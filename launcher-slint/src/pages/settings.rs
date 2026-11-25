@@ -42,6 +42,10 @@ pub struct SettingsPage {
     size: f32,
     /// Why starting with the system couldn't be changed, if it couldn't.
     autostart_failed: Option<String>,
+    /// The player's betas, once read (0.5.7).
+    beta: Option<Result<::setup::beta::Status, String>>,
+    /// The request form, for the beta it's open for.
+    beta_form: Option<(String, ::setup::beta::Answers)>,
 }
 
 impl SettingsPage {
@@ -106,7 +110,7 @@ impl Screen for SettingsPage {
             r.add(note(format!("{managed} manages this install: server, account and network settings are read-only here.")));
         }
         let has_game = v.get("game").is_some_and(|g| !g.is_null());
-        if !has_game && !matches!(self.section.as_str(), "game" | "identity" | "display" | "feedback" | "about") {
+        if !has_game && !matches!(self.section.as_str(), "game" | "identity" | "display" | "feedback" | "beta" | "about") {
             r.add(note("Find the game first (Settings › Game)."));
         }
         match self.section.as_str() {
@@ -120,6 +124,7 @@ impl Screen for SettingsPage {
             "advanced" => advanced(&v, &mut r),
             "display" => self.display(&mut r),
             "feedback" => self.feedback(&v, &mut r),
+            "beta" => self.beta(app, &mut r),
             "about" => self.about(&v, &mut r),
             _ => {}
         }
@@ -160,12 +165,38 @@ impl Screen for SettingsPage {
                 let how = launcher::autostart::how().unwrap_or(launcher::autostart::Start::Minimised);
                 self.autostart_failed = launcher::autostart::set(on, how).err();
             }
+            "beta:terms" | "beta:credit" => {
+                if let Some((_, a)) = self.beta_form.as_mut() {
+                    if id == "beta:terms" {
+                        a.terms = on;
+                    } else {
+                        a.credit = on;
+                    }
+                }
+            }
+            _ if id.starts_with("beta:time:") => {
+                if let Some((_, a)) = self.beta_form.as_mut() {
+                    let t = id["beta:time:".len()..].to_string();
+                    a.times.retain(|x| *x != t);
+                    if on {
+                        a.times.push(t);
+                    }
+                }
+            }
             _ if id.starts_with("hook:") => self.set(app, "hook", json!([&id[5..], on])),
             _ => self.set(app, id, Value::Bool(on)),
         }
     }
 
     fn chosen(&mut self, app: &AppHandle, id: &str, index: usize) {
+        if let Some((_, a)) = self.beta_form.as_mut().filter(|_| matches!(id, "beta:dx" | "beta:os")) {
+            if id == "beta:dx" {
+                a.dx = if index == 1 { "dx9" } else { "dx11" }.into();
+            } else {
+                a.os = if index == 1 { "linux" } else { "windows" }.into();
+            }
+            return;
+        }
         let v = json(&crate::settings::settings(app.state::<Launcher>()));
         let g = v.get("game").cloned().unwrap_or(Value::Null);
         let n = v.get("network").cloned().unwrap_or(Value::Null);
@@ -224,6 +255,15 @@ impl Screen for SettingsPage {
                 }
             }
             "directory" => self.directory = Some(text.into()),
+            "beta:why" | "beta:contact" | "beta:region" => {
+                if let Some((_, a)) = self.beta_form.as_mut() {
+                    match id {
+                        "beta:why" => a.why = text.into(),
+                        "beta:contact" => a.contact = text.chars().take(60).collect(),
+                        _ => a.region = text.chars().take(40).collect(),
+                    }
+                }
+            }
             "rename" => {
                 if let Some((_, to)) = self.renaming.as_mut() {
                     *to = text.into();
@@ -249,6 +289,44 @@ impl Screen for SettingsPage {
             "pick-folder" => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Choose the folder with Blacklist_game.exe").pick_folder() {
                     crate::core::choose_game_dir(&app.state::<Launcher>().0, &dir.display().to_string());
+                }
+            }
+            "beta:refresh" => self.beta = None,
+            "beta:off" => crate::settings::beta_off(app),
+            "beta:aside" => crate::settings::beta_move_aside(app),
+            "beta:cancel" => self.beta_form = None,
+            "beta:send" => {
+                if let Some((programme, answers)) = self.beta_form.clone() {
+                    match answers.check() {
+                        Ok(()) => {
+                            crate::settings::beta_ask(app, programme, answers);
+                            self.beta_form = None;
+                            self.beta = None;
+                        }
+                        Err(why) => app.state::<Launcher>().lock().notices.error(why),
+                    }
+                }
+            }
+            _ if id.starts_with("beta:") => {
+                let rest = &id[5..];
+                if let Some((action, programme)) = rest.split_once(':') {
+                    let programme = programme.to_string();
+                    match action {
+                        "ask" => {
+                            let answers = ::setup::beta::Answers {
+                                dx: "dx11".into(),
+                                os: if cfg!(windows) { "windows" } else { "linux" }.into(),
+                                ..::setup::beta::Answers::default()
+                            };
+                            self.beta_form = Some((programme, answers));
+                        }
+                        "on" => crate::settings::beta_on(app, programme),
+                        "withdraw" => crate::settings::beta_act(app, programme, "withdraw"),
+                        "leave" => crate::settings::beta_act(app, programme, "leave"),
+                        "accept" => crate::settings::beta_act(app, programme, "accept"),
+                        _ => {}
+                    }
+                    self.beta = None;
                 }
             }
             "save-command-line" => {
@@ -886,6 +964,99 @@ impl SettingsPage {
             None => {}
         }
         r.add(buttons(vec![super::b("reports", "Check again").kind("link")]));
+    }
+
+    /// Beta testing (0.5.7): the betas, asking to join, and beta mode.
+    fn beta(&mut self, app: &AppHandle, r: &mut Rows) {
+        r.card("Beta testing");
+        r.add(note("Help test what's coming before it's released. Builds are unfinished and may crash; while beta mode is on the game's logs go to the admins after every game; the beta's files and its test server's address are not to be shared. Leaving is one click, and Back to normal play puts the game's own files back."));
+        // Beta mode, when it's on.
+        if let Some(s) = crate::settings::beta_mode(app).filter(|s| s.phase == "on") {
+            r.card("Beta mode is on");
+            r.add(item(format!("{} build {}", s.programme, s.build), format!("Plays on its test server, {}", s.domain)));
+            let server = app
+                .state::<Launcher>()
+                .lock()
+                .game
+                .as_ref()
+                .and_then(|g| g.cfg.current_profile().map(|p| p.server.clone()))
+                .unwrap_or_default();
+            if let Some((why, movable)) = app.state::<Launcher>().lock().game.as_ref().and_then(|g| launcher::beta::before_play(&g.dir, &server)) {
+                r.add(warn(why));
+                r.add_if(!movable.is_empty(), || buttons(vec![super::b("beta:aside", "Move the mods aside")]));
+            }
+            r.add(buttons(vec![super::b("beta:off", "Back to normal play").kind("primary")]));
+        }
+        if self.beta.is_none() {
+            self.beta = Some(crate::settings::beta_status());
+        }
+        let now = identity::now();
+        match self.beta.as_ref() {
+            Some(Err(e)) => {
+                r.add(note(e.clone()));
+            }
+            Some(Ok(status)) if status.programmes.is_empty() => {
+                r.add(note("No beta is taking requests now."));
+            }
+            Some(Ok(status)) => {
+                for p in &status.programmes {
+                    r.card(&p.name);
+                    r.add_if(!p.description.is_empty(), || text(p.description.clone()));
+                    let standing = p.standing(now);
+                    r.add_if(!standing.is_empty(), || bold(standing.clone()));
+                    let mut row = Vec::new();
+                    if p.active() && crate::settings::beta_mode(app).is_none_or(|s| s.programme != p.id || s.phase != "on") {
+                        row.push(super::b(format!("beta:on:{}", p.id), "Turn on beta mode").kind("primary"));
+                    }
+                    if p.may_ask(now) && self.beta_form.as_ref().is_none_or(|(id, _)| *id != p.id) {
+                        row.push(super::b(format!("beta:ask:{}", p.id), "Ask to join").kind("primary"));
+                    }
+                    if p.request.as_ref().is_some_and(|q| q.state == "offered") {
+                        row.push(super::b(format!("beta:accept:{}", p.id), "Take the place").kind("primary"));
+                    }
+                    if p.request.as_ref().is_some_and(|q| matches!(q.state.as_str(), "pending" | "waiting" | "offered")) {
+                        row.push(super::b(format!("beta:withdraw:{}", p.id), "Withdraw my request"));
+                    }
+                    if p.member.as_ref().is_some_and(|m| matches!(m.state.as_str(), "active" | "paused")) {
+                        row.push(super::b(format!("beta:leave:{}", p.id), "Leave this beta").kind("link"));
+                    }
+                    r.add_if(!row.is_empty(), || buttons(row));
+                    if let Some((_, a)) = self.beta_form.as_ref().filter(|(id, _)| *id == p.id) {
+                        r.add(area("beta:why", "Why you'd like to test (at most 500 characters)", a.why.clone()));
+                        r.add(choice(
+                            "beta:dx",
+                            "Which DirectX you play",
+                            &[("dx11".into(), "DirectX 11".into()), ("dx9".into(), "DirectX 9".into())],
+                            &a.dx,
+                        ));
+                        r.add(choice(
+                            "beta:os",
+                            "Your system",
+                            &[("windows".into(), "Windows".into()), ("linux".into(), "Linux or Steam Deck (Proton)".into())],
+                            &a.os,
+                        ));
+                        r.add(field("beta:region", "Your region (optional)", a.region.clone()));
+                        r.add(note("When you usually play:"));
+                        for (id, label) in ::setup::beta::TIMES {
+                            r.add(switch(format!("beta:time:{id}"), label, a.times.iter().any(|t| t == id)));
+                        }
+                        r.add(field("beta:contact", "A contact, e.g. your Discord name (optional)", a.contact.clone()));
+                        r.add(switch("beta:credit", "Thank me by name in What's new", a.credit));
+                        r.add(switch(
+                            "beta:terms",
+                            "I agree: unfinished builds, logs sent after each game, files and address kept private",
+                            a.terms,
+                        ));
+                        r.add(buttons(vec![
+                            super::b("beta:send", "Send my request").kind("primary").enabled(a.check().is_ok()),
+                            super::b("beta:cancel", "Cancel").kind("link"),
+                        ]));
+                    }
+                }
+            }
+            None => {}
+        }
+        r.add(buttons(vec![super::b("beta:refresh", "Check again").kind("link")]));
     }
 
     pub(crate) fn about(&mut self, v: &Value, r: &mut Rows) {
