@@ -1,0 +1,554 @@
+//! The beta programme in the launcher (0.5.7): asking to join (BP3), beta mode (BP5) and the
+//! original-files check (BP11). The requests are `setup::beta`'s; the coordinator's side is
+//! `coordinator::beta`.
+//!
+//! **Beta mode** (toggle in place): the beta's build is checked (the beta key's signature over
+//! its manifest, never a lower build than the one in place, every file's SHA-256 before anything
+//! is touched), then each game file it replaces is kept in `5e-stable/` under the game's SYSTEM
+//! folder, and the beta's files go in. [`STATE`] says what's in place; "Back to normal play" puts
+//! the kept files back (each checked against its hash) and takes away the ones the beta added. A
+//! switch cut short (a crash, the power) is found by [`STATE`] at the next start and undone
+//! ([`recover`]).
+//!
+//! **Original files only (BP11):** in beta mode the game folder must hold the original game
+//! files (the manifest's `game_files`), 5th Echelon's own, and the beta's, nothing else that
+//! changes the game ([`check_files`]). Mods aren't deleted: they can be moved into
+//! `5e-mods-aside/` and are put back when beta mode ends.
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use hooks_config::beta::Manifest;
+use serde::Deserialize;
+use serde::Serialize;
+
+/// What's in place, beside the game's files.
+pub const STATE: &str = "beta-state.json";
+/// Where the files a beta replaced are kept.
+pub const STABLE: &str = "5e-stable";
+/// Where mods are moved while beta mode is on.
+pub const ASIDE: &str = "5e-mods-aside";
+
+/// Beta mode's state, as kept in [`STATE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub programme: String,
+    pub build: u64,
+    /// The beta's test server (from the signed manifest).
+    pub domain: String,
+    /// `installing` while the switch is under way; `on` once it's done.
+    pub phase: String,
+    /// The beta's files in place (relative to the SYSTEM folder) and their hashes as manifested.
+    pub files: Vec<Placed>,
+    /// Mods moved aside (relative to the SYSTEM folder).
+    #[serde(default)]
+    pub aside: Vec<String>,
+    /// The build's manifest, as signed: its original game files' hashes for the check before
+    /// each Play (BP11).
+    #[serde(default)]
+    pub manifest: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placed {
+    pub path: String,
+    /// The game file it replaced: its hash, kept in [`STABLE`]; none when the beta added it.
+    pub replaced: Option<String>,
+}
+
+/// The beta's state in `system` (the game's SYSTEM folder), if beta mode is on (or was being
+/// switched).
+pub fn state(system: &Path) -> Option<State> {
+    std::fs::read(system.join(STATE)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn write_state(system: &Path, s: &State) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    write_whole(&system.join(STATE), text.as_bytes())
+}
+
+/// Writes `data` at `path` whole or not at all (a temporary file, then a rename).
+fn write_whole(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let part = path.with_extension("5e-part");
+    std::fs::write(&part, data).map_err(|e| format!("{}: {e}", part.display()))?;
+    std::fs::rename(&part, path).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}: {e}", path.display())
+    })
+}
+
+/// A manifest path (`src/SYSTEM/...`) relative to the SYSTEM folder.
+fn relative(path: &str) -> Option<&str> {
+    path.strip_prefix(hooks_config::beta::SYSTEM)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A build checked and downloaded, ready to put in.
+pub struct Ready {
+    pub manifest: Manifest,
+    /// Each file's path (relative to the SYSTEM folder) and bytes, every one checked.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// Checks a build the coordinator handed out: `keys` (normally `identity::BETA_KEYS`) signed its
+/// manifest exactly; it's `programme`'s; it isn't lower than the build in place in `system`.
+pub fn check_build(system: &Path, programme: &str, manifest: &str, signature: &str, keys: &[&str]) -> Result<Manifest, String> {
+    if !identity::beta_signed(keys, manifest.as_bytes(), signature) {
+        return Err("The beta's build isn't signed with the beta key: not installed.".into());
+    }
+    let m = hooks_config::beta::parse(manifest.as_bytes()).map_err(|e| format!("The beta's build isn't one the launcher can use: {e}."))?;
+    if m.programme != programme {
+        return Err("The build is another beta's: not installed.".into());
+    }
+    if let Some(s) = state(system) {
+        if s.programme == programme && s.phase == "on" && m.build < s.build {
+            return Err(format!("Build {} is older than build {} in place: not installed.", m.build, s.build));
+        }
+    }
+    Ok(m)
+}
+
+/// The downloaded files checked against the manifest: each one there, its size and hash right.
+pub fn check_downloads(m: &Manifest, downloaded: Vec<(String, Vec<u8>)>) -> Result<Ready, String> {
+    let mut files = Vec::new();
+    for f in &m.files {
+        let Some((_, data)) = downloaded.iter().find(|(p, _)| *p == f.path) else {
+            return Err(format!("{} didn't download.", f.path));
+        };
+        if !hooks_config::beta::matches(f, data) {
+            return Err(format!("{} isn't the file the build names (its size or hash differs): not installed.", f.path));
+        }
+        let rel = relative(&f.path).ok_or_else(|| format!("{}: not in src/SYSTEM", f.path))?;
+        files.push((rel.to_string(), data.clone()));
+    }
+    Ok(Ready { manifest: m.clone(), files })
+}
+
+/// Puts a checked build in `system`: keeps each file it replaces in [`STABLE`] (once: a newer
+/// build over an older one keeps the original game file, not the older build's), then writes
+/// the beta's files. A build already in place is replaced.
+pub fn install(system: &Path, ready: &Ready) -> Result<State, String> {
+    let previous = state(system).filter(|s| s.phase == "on");
+    let mut placed = Vec::new();
+    for (rel, _) in &ready.files {
+        // Replaced before by an earlier build: that game file stays the one kept.
+        let earlier = previous.as_ref().and_then(|s| s.files.iter().find(|p| p.path == *rel).cloned());
+        let replaced = match earlier {
+            Some(p) => p.replaced,
+            None => match std::fs::read(system.join(rel)) {
+                Ok(bytes) => Some(sha256_hex(&bytes)),
+                Err(_) => None,
+            },
+        };
+        placed.push(Placed { path: rel.clone(), replaced });
+    }
+    // An earlier build's files the new one doesn't carry go back as they were.
+    if let Some(prev) = &previous {
+        for p in &prev.files {
+            if !placed.iter().any(|n| n.path == p.path) {
+                put_back(system, p)?;
+            }
+        }
+    }
+    let mut s = State {
+        programme: ready.manifest.programme.clone(),
+        build: ready.manifest.build,
+        domain: ready.manifest.domain.clone(),
+        phase: "installing".into(),
+        files: placed.clone(),
+        aside: previous.map(|p| p.aside).unwrap_or_default(),
+        manifest: serde_json::to_string(&ready.manifest).unwrap_or_default(),
+    };
+    write_state(system, &s)?;
+    for (p, (rel, data)) in placed.iter().zip(&ready.files) {
+        let target = system.join(rel);
+        let kept = system.join(STABLE).join(rel);
+        if p.replaced.is_some() && !kept.exists() {
+            let bytes = std::fs::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+            write_whole(&kept, &bytes)?;
+        }
+        write_whole(&target, data)?;
+    }
+    s.phase = "on".into();
+    write_state(system, &s)?;
+    Ok(s)
+}
+
+/// One beta file taken away: the game file it replaced back from [`STABLE`] (checked), or the
+/// file removed when the beta added it.
+fn put_back(system: &Path, p: &Placed) -> Result<(), String> {
+    let target = system.join(&p.path);
+    match &p.replaced {
+        Some(hash) => {
+            let kept = system.join(STABLE).join(&p.path);
+            let bytes = std::fs::read(&kept).map_err(|_| format!("The kept copy of {} is missing: repair it from the 5th Echelon release.", p.path))?;
+            if sha256_hex(&bytes) != *hash {
+                return Err(format!("The kept copy of {} changed: repair it from the 5th Echelon release.", p.path));
+            }
+            write_whole(&target, &bytes)?;
+            let _ = std::fs::remove_file(&kept);
+        }
+        None => {
+            let _ = std::fs::remove_file(&target);
+        }
+    }
+    Ok(())
+}
+
+/// "Back to normal play": the game's own files back, the beta's taken away, mods put back, and
+/// beta mode off. The files that couldn't be put back are said (the launcher repairs its own
+/// from its release; a game file needs the game's own repair).
+pub fn restore(system: &Path) -> Result<(), String> {
+    let Some(s) = state(system) else { return Ok(()) };
+    let mut failed = Vec::new();
+    for p in &s.files {
+        if let Err(e) = put_back(system, p) {
+            failed.push(e);
+        }
+    }
+    if let Err(e) = put_back_aside(system, &s.aside) {
+        failed.push(e);
+    }
+    if !failed.is_empty() {
+        // Kept: the next try knows what's still to put back.
+        return Err(failed.join(" "));
+    }
+    let _ = std::fs::remove_file(system.join(STATE));
+    let _ = std::fs::remove_dir_all(system.join(STABLE));
+    Ok(())
+}
+
+/// At the launcher's start: a switch cut short is undone (the files it had written go back).
+/// Whether there was one.
+pub fn recover(system: &Path) -> Result<bool, String> {
+    match state(system) {
+        Some(s) if s.phase != "on" => restore(system).map(|()| true),
+        _ => Ok(false),
+    }
+}
+
+/// Something in the game folder that keeps beta mode from starting (BP11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    /// Relative to the SYSTEM folder.
+    pub name: String,
+    /// What's wrong, in the player's words.
+    pub why: String,
+    /// A mod the launcher can move aside (rather than a changed game file).
+    pub movable: bool,
+}
+
+/// The game folder against the build (BP11): every original game file the manifest names that's
+/// here must have one of its hashes, and nothing else that changes the game may be here but
+/// 5th Echelon's and the beta's own. `files` is `hooks_config::game_files::look`'s answer.
+pub fn check_files(m: &Manifest, files: &hooks_config::game_files::Files) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for h in &files.hashed {
+        let known: Vec<&str> = m.game_files.iter().filter(|g| g.name.eq_ignore_ascii_case(&h.name)).map(|g| g.sha256.as_str()).collect();
+        if !known.is_empty() && !known.iter().any(|k| k.eq_ignore_ascii_case(&h.sha256)) {
+            problems.push(Problem {
+                name: h.name.clone(),
+                why: format!(
+                    "{} isn't the game's original file. Beta testing needs the game's own files: repair the game in Steam or Ubisoft Connect.",
+                    h.name
+                ),
+                movable: false,
+            });
+        }
+    }
+    let beta: Vec<&str> = m.files.iter().filter_map(|f| relative(&f.path)).collect();
+    for other in &files.others {
+        if beta.iter().any(|b| b.eq_ignore_ascii_case(other)) {
+            continue;
+        }
+        problems.push(Problem {
+            name: other.clone(),
+            why: format!("{other} changes the game (a mod, an overlay or a fix): beta testing needs the game's original files. Move it aside, or out of the game folder."),
+            movable: true,
+        });
+    }
+    problems
+}
+
+/// Moves mods (relative to `system`) into [`ASIDE`], noted in the state so they go back when
+/// beta mode ends. The ones moved.
+pub fn move_aside(system: &Path, names: &[String]) -> Result<Vec<String>, String> {
+    let mut moved = Vec::new();
+    for name in names {
+        if name.contains("..") || Path::new(name).is_absolute() {
+            continue;
+        }
+        let from = system.join(name);
+        let to = system.join(ASIDE).join(name);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&from, &to).map_err(|e| format!("{name} couldn't be moved aside: {e}"))?;
+        moved.push(name.clone());
+    }
+    if let Some(mut s) = state(system) {
+        s.aside.extend(moved.iter().cloned());
+        write_state(system, &s)?;
+    }
+    Ok(moved)
+}
+
+fn put_back_aside(system: &Path, names: &[String]) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for name in names {
+        let from = system.join(ASIDE).join(name);
+        if from.exists() && std::fs::rename(&from, system.join(name)).is_err() {
+            failed.push(name.clone());
+        }
+    }
+    if failed.is_empty() {
+        let _ = std::fs::remove_dir_all(system.join(ASIDE));
+        Ok(())
+    } else {
+        Err(format!("{} couldn't be put back from {ASIDE}.", failed.join(", ")))
+    }
+}
+
+/// Before Play in beta mode (BP5, BP11): only on the beta's test server, and only with the
+/// original game files and the beta's own. `None`: beta mode is off, or all is well; else what
+/// keeps the game from starting, and the mods that can be moved aside.
+pub fn before_play(system: &Path, server: &str) -> Option<(String, Vec<String>)> {
+    let s = state(system).filter(|s| s.phase == "on")?;
+    if !server.eq_ignore_ascii_case(&s.domain) {
+        return Some((
+            format!("Beta mode is on: it plays on the beta's test server only. Choose it as your server, or Back to normal play (Settings › Beta testing) to play on {server}."),
+            vec![],
+        ));
+    }
+    let m = hooks_config::beta::parse(s.manifest.as_bytes()).ok()?;
+    let problems = check_files(&m, &hooks_config::game_files::look(system));
+    if problems.is_empty() {
+        return None;
+    }
+    let movable = problems.iter().filter(|p| p.movable).map(|p| p.name.clone()).collect();
+    Some((problems.into_iter().map(|p| p.why).collect::<Vec<_>>().join(" "), movable))
+}
+
+/// Whether beta mode has put its own client in `system`: the launcher's own isn't installed
+/// over it then (at each start's checks, in setup, or by a repair).
+pub fn client_in_place(system: &Path) -> bool {
+    state(system).is_some_and(|s| s.phase == "on" && s.files.iter().any(|p| p.path.eq_ignore_ascii_case(setup::install::DLL_NAME)))
+}
+
+/// The game's SYSTEM folder's path to a manifest file.
+pub fn target(system: &Path, manifest_path: &str) -> Option<PathBuf> {
+    relative(manifest_path).map(|r| system.join(r))
+}
+
+// --- Requests to the coordinator (BP3) ------------------------------------------------------
+
+/// The player's betas on the community network.
+pub fn status() -> Result<setup::beta::Status, String> {
+    let identity = crate::roadmap::load_identity()?;
+    let url = setup::beta::status_url(setup::directory::community(), &identity, identity::now());
+    crate::services::rt().block_on(async {
+        let resp = crate::roadmap::client()?
+            .get(url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(crate::roadmap::unreachable)?;
+        let body = crate::roadmap::body(resp).await?;
+        serde_json::from_str(&body).map_err(|_| "The project's server sent an answer the launcher can't read.".to_string())
+    })
+}
+
+async fn post(path: String, body: serde_json::Value) -> Result<String, String> {
+    let resp = crate::roadmap::client()?
+        .post(path)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(crate::roadmap::unreachable)?;
+    crate::roadmap::body(resp).await
+}
+
+/// Asks to join `programme`.
+pub fn ask(programme: &str, answers: &setup::beta::Answers) -> Result<(), String> {
+    answers.check()?;
+    let identity = crate::roadmap::load_identity()?;
+    let (path, body) = setup::beta::request_body(setup::directory::community(), &identity, programme, answers, identity::now());
+    crate::services::rt().block_on(post(path, body)).map(|_| ())
+}
+
+/// One of the player's own actions: `withdraw`, `leave`, `accept`, `away` (until `value`).
+pub fn act(programme: &str, action: &str, value: i64) -> Result<(), String> {
+    let identity = crate::roadmap::load_identity()?;
+    let (path, body) = setup::beta::action_body(setup::directory::community(), &identity, programme, action, value, identity::now());
+    crate::services::rt().block_on(post(path, body)).map(|_| ())
+}
+
+/// Fetches, checks and downloads `programme`'s current build, ready to put in `system`.
+pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
+    let identity = crate::roadmap::load_identity()?;
+    let community = setup::directory::community();
+    crate::services::rt().block_on(async {
+        let (path, body) = setup::beta::action_body(community, &identity, programme, "build", 0, identity::now());
+        let build: setup::beta::Build = serde_json::from_str(&post(path, body).await?).map_err(|_| "The build's answer can't be read.".to_string())?;
+        let m = check_build(system, programme, &build.manifest, &build.signature, identity::BETA_KEYS)?;
+        let (path, body) = setup::beta::action_body(community, &identity, programme, "files", build.build, identity::now());
+        let links: setup::beta::Files = serde_json::from_str(&post(path, body).await?).map_err(|_| "The download links can't be read.".to_string())?;
+        // Straight from the bucket: no redirects, a size cap per file.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut downloaded = Vec::new();
+        for link in links.files {
+            let Some(f) = m.files.iter().find(|f| f.path == link.path) else { continue };
+            let resp = client.get(&link.url).send().await.map_err(crate::roadmap::unreachable)?;
+            if !resp.status().is_success() {
+                return Err(format!("{} didn't download ({}).", link.path, resp.status()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != f.size {
+                return Err(format!("{} didn't download whole.", link.path));
+            }
+            downloaded.push((link.path, bytes.to_vec()));
+        }
+        check_downloads(&m, downloaded)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fe-beta-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn manifest(build: u64, files: &[(&str, &[u8])]) -> String {
+        serde_json::json!({
+            "programme": "ded", "build": build, "version": format!("ded-0.1.{build}"), "domain": "beta.example.org",
+            "files": files.iter().map(|(p, d)| serde_json::json!({ "path": format!("src/SYSTEM/{p}"), "sha256": sha256_hex(d), "size": d.len(), "kind": if p.ends_with(".dll") { "dll" } else { "data" } })).collect::<Vec<_>>(),
+            "game_files": [{ "name": "Blacklist_DX11_game.exe", "sha256": sha256_hex(b"the original exe") }]
+        })
+        .to_string()
+    }
+
+    fn ready(system: &Path, key: &identity::Identity, build: u64, files: &[(&str, &[u8])]) -> Result<Ready, String> {
+        let m = manifest(build, files);
+        let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
+        let checked = check_build(system, "ded", &m, &sig, &[&key.global_id()])?;
+        check_downloads(&checked, files.iter().map(|(p, d)| (format!("src/SYSTEM/{p}"), d.to_vec())).collect())
+    }
+
+    #[test]
+    fn a_build_must_be_signed_whole_and_not_older() {
+        let system = dir("check");
+        let key = identity::Identity::generate();
+        let m = manifest(2, &[("uplay_r1_loader.dll", b"beta dll")]);
+        let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
+        assert!(check_build(&system, "ded", &m, &sig, &[]).is_err(), "no beta key: nothing installs");
+        assert!(check_build(&system, "ded", &m, &sig, &[&identity::Identity::generate().global_id()]).is_err());
+        assert!(check_build(&system, "other", &m, &sig, &[&key.global_id()]).is_err(), "another beta's");
+        let checked = check_build(&system, "ded", &m, &sig, &[&key.global_id()]).unwrap();
+        assert!(
+            check_downloads(&checked, vec![("src/SYSTEM/uplay_r1_loader.dll".into(), b"tampered".to_vec())]).is_err(),
+            "a file that isn't the one named"
+        );
+        assert!(check_downloads(&checked, vec![]).is_err(), "a file missing");
+        let r = ready(&system, &key, 2, &[("uplay_r1_loader.dll", b"beta dll")]).unwrap();
+        install(&system, &r).unwrap();
+        assert!(ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"older")]).is_err(), "no downgrades");
+        let _ = std::fs::remove_dir_all(system);
+    }
+
+    #[test]
+    fn beta_mode_goes_on_and_back_to_normal_play() {
+        let system = dir("mode");
+        let key = identity::Identity::generate();
+        std::fs::write(system.join("uplay_r1_loader.dll"), b"the release dll").unwrap();
+        let r = ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"beta dll"), ("dedicated/rooms.dat", b"rooms")]).unwrap();
+        let s = install(&system, &r).unwrap();
+        assert_eq!((s.phase.as_str(), s.build, s.domain.as_str()), ("on", 1, "beta.example.org"));
+        assert_eq!(std::fs::read(system.join("uplay_r1_loader.dll")).unwrap(), b"beta dll");
+        assert_eq!(std::fs::read(system.join(STABLE).join("uplay_r1_loader.dll")).unwrap(), b"the release dll");
+
+        // A newer build over it: the kept file is still the release's, and a file the newer
+        // build doesn't carry is taken away.
+        let r2 = ready(&system, &key, 2, &[("uplay_r1_loader.dll", b"beta dll 2")]).unwrap();
+        install(&system, &r2).unwrap();
+        assert!(!system.join("dedicated/rooms.dat").exists());
+        assert_eq!(std::fs::read(system.join(STABLE).join("uplay_r1_loader.dll")).unwrap(), b"the release dll");
+
+        restore(&system).unwrap();
+        assert_eq!(std::fs::read(system.join("uplay_r1_loader.dll")).unwrap(), b"the release dll");
+        assert!(state(&system).is_none() && !system.join(STABLE).exists());
+        let _ = std::fs::remove_dir_all(system);
+    }
+
+    #[test]
+    fn a_switch_cut_short_is_undone_and_a_changed_copy_is_said() {
+        let system = dir("recover");
+        let key = identity::Identity::generate();
+        std::fs::write(system.join("uplay_r1_loader.dll"), b"the release dll").unwrap();
+        let r = ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"beta dll")]).unwrap();
+        let mut s = install(&system, &r).unwrap();
+        // As if the power went halfway through the switch.
+        s.phase = "installing".into();
+        write_state(&system, &s).unwrap();
+        assert_eq!(recover(&system), Ok(true));
+        assert_eq!(std::fs::read(system.join("uplay_r1_loader.dll")).unwrap(), b"the release dll");
+        assert_eq!(recover(&system), Ok(false), "nothing left to undo");
+
+        install(&system, &r).unwrap();
+        std::fs::write(system.join(STABLE).join("uplay_r1_loader.dll"), b"something else").unwrap();
+        let e = restore(&system).unwrap_err();
+        assert!(e.contains("changed"), "{e}");
+        assert!(state(&system).is_some(), "kept, to try again");
+        let _ = std::fs::remove_dir_all(system);
+    }
+
+    #[test]
+    fn only_the_original_files_and_the_betas_own() {
+        let m = hooks_config::beta::parse(manifest(1, &[("uplay_r1_loader.dll", b"beta dll")]).as_bytes()).unwrap();
+        let hashed = |sha: &str| hooks_config::game_files::Hashed {
+            name: "Blacklist_DX11_game.exe".into(),
+            size: 1,
+            sha256: sha.into(),
+        };
+        let clean = hooks_config::game_files::Files {
+            hashed: vec![hashed(&sha256_hex(b"the original exe"))],
+            others: vec!["uplay_r1_loader.dll".into()],
+        };
+        assert!(check_files(&m, &clean).is_empty(), "{:?}", check_files(&m, &clean));
+        let modded = hooks_config::game_files::Files {
+            hashed: vec![hashed(&sha256_hex(b"a patched exe"))],
+            others: vec!["dxgi.dll".into(), "scripts/mod.asi".into()],
+        };
+        let problems = check_files(&m, &modded);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(!problems[0].movable && problems[0].why.contains("repair the game"));
+        assert!(problems[1].movable && problems[1].name == "dxgi.dll");
+
+        // Moved aside while beta mode is on, and back with it.
+        let system = dir("aside");
+        let key = identity::Identity::generate();
+        std::fs::write(system.join("dxgi.dll"), b"reshade").unwrap();
+        install(&system, &ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"beta dll")]).unwrap()).unwrap();
+        assert_eq!(move_aside(&system, &["dxgi.dll".into()]).unwrap(), vec!["dxgi.dll".to_string()]);
+        assert!(!system.join("dxgi.dll").exists() && system.join(ASIDE).join("dxgi.dll").exists());
+        restore(&system).unwrap();
+        assert_eq!(std::fs::read(system.join("dxgi.dll")).unwrap(), b"reshade");
+        let _ = std::fs::remove_dir_all(system);
+    }
+}

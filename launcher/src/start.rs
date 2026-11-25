@@ -35,6 +35,11 @@ pub fn start(game: &mut Game, notices: &mut Notices, mode: PlayMode, name_not_al
     if setup::game::game_running() {
         return Err(Refused::Error("Splinter Cell: Blacklist is already running.".into()));
     }
+    // Beta mode (0.5.7): its test server only, and the game's original files (beta.rs).
+    let server = game.cfg.current_profile().map(|p| p.server.clone()).unwrap_or_default();
+    if let Some((why, _)) = crate::beta::before_play(&game.dir, &server) {
+        return Err(Refused::Error(why));
+    }
     if name_not_allowed {
         return Err(Refused::Error(
             "Your name breaks this network's rules. Choose another first: Settings › Servers and accounts › Rename.".into(),

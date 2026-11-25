@@ -4,6 +4,7 @@
 
 pub mod activity;
 pub mod autostart;
+pub mod beta;
 pub mod chat;
 pub mod checks;
 pub mod connect;

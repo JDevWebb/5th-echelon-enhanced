@@ -68,7 +68,10 @@ pub fn gather(game_dir: &Path, cfg: &Config, bundled: Option<&[u8]>) -> (Facts, 
     };
     // The client is part of the launcher's release: another version (an older one, as servers
     // refuse those) is replaced at once. It stays as it is while the game has it open.
-    if let (Some(install::ClientState::Different), Some(dll)) = (facts.client, bundled) {
+    // In beta mode the beta's own client is in place (beta.rs): left as it is.
+    if crate::beta::client_in_place(game_dir) {
+        facts.client = Some(install::ClientState::Installed);
+    } else if let (Some(install::ClientState::Different), Some(dll)) = (facts.client, bundled) {
         if install::install(game_dir, dll).is_ok() {
             facts.client = Some(install::ClientState::Installed);
         }
@@ -697,7 +700,7 @@ pub fn run_setup(plan: &Plan, bundled: Option<&[u8]>, log: &Log) -> Result<Done,
     log.stages(&STAGES);
     log.stage(1);
 
-    if let Some(dll) = bundled {
+    if let Some(dll) = bundled.filter(|_| !crate::beta::client_in_place(dir)) {
         if install::client_state(dir, dll) != install::ClientState::Installed {
             say(log, "Installing the 5th Echelon client…");
             if setup::game::game_running() {
@@ -1033,6 +1036,9 @@ pub fn fix_save(game_dir: &Path) -> Result<String, String> {
 /// Installs (or updates) the client.
 pub fn install_client(game_dir: &Path, bundled: Option<&[u8]>) -> Result<String, String> {
     let dll = bundled.ok_or("This build doesn't carry the client.")?;
+    if crate::beta::client_in_place(game_dir) {
+        return Err("Beta mode is on, with the beta's own client: choose Back to normal play first.".into());
+    }
     install::install(game_dir, dll).map_err(|e| e.to_string())?;
     Ok("5th Echelon is installed.".into())
 }
