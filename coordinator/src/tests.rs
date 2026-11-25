@@ -6639,3 +6639,114 @@ async fn players_ask_to_join_a_beta_and_admins_let_them_in_in_turn() {
         assert!(events.contains(&want), "{want}: {v}");
     }
 }
+
+/// 0.5.7's beta builds (BP4): a build is published with the beta key's signature over its
+/// manifest, each higher than the last; an active member gets the current one, nobody else;
+/// download links need the betas' bucket; a retired build isn't handed out.
+#[tokio::test]
+async fn beta_builds_are_signed_and_go_to_active_members_only() {
+    let t = start("beta-builds").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let beta_key = identity::Identity::generate();
+    beta::add_beta_key(beta_key.global_id());
+    let (oni, kai) = (identity::Identity::generate(), identity::Identity::generate());
+    t.changes(&a, json!([link(&oni, "server-a", "Oni"), link(&kai, "server-a", "Kai")])).await;
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await.0, StatusCode::OK);
+    let manifest = |programme: &str, build: u64| {
+        json!({ "programme": programme, "build": build, "version": format!("ded-0.1.{build}"), "domain": "beta.example.org",
+                "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": "ab".repeat(32), "size": 1000, "kind": "dll" }] })
+        .to_string()
+    };
+    let publish = |m: String, signer: &identity::Identity| json!({ "signature": signer.sign(&identity::beta_manifest_message(m.as_bytes())), "manifest": m });
+
+    // Another key's signature, another programme's manifest, or one that doesn't read: refused.
+    let stranger = identity::Identity::generate();
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(manifest("ded", 1), &stranger)))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(manifest("other", 1), &beta_key)))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish("{}".into(), &beta_key))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, v) = admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(manifest("ded", 2), &beta_key))).await;
+    assert_eq!((status, v["build"].as_i64()), (StatusCode::OK, Some(2)), "{v}");
+    // Not higher than the last: refused (no downgrades).
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(manifest("ded", 2), &beta_key)))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(manifest("ded", 1), &beta_key)))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let act = |who: &identity::Identity, action: &str, value: i64| {
+        let time = identity::now();
+        let v = if action == "files" { value.to_string() } else { String::new() };
+        json!({ "identity": who.global_id(), "time": time, "value": value,
+                "signature": who.sign(&identity::beta_action_message("coordinator.test", time, "ded", action, &v)) })
+    };
+    // Oni is a member, Kai isn't.
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "ded", &answers)) });
+    assert_eq!(t.call("POST", "/v1/beta/ded/request", None, Some(ask)).await.0, StatusCode::OK);
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/requests?state=pending", &cookie, None).await;
+    let id = v["requests"][0]["id"].as_i64().unwrap();
+    assert_eq!(
+        admin_call(&r, "POST", &format!("/api/beta/requests/{id}"), &cookie, Some(json!({ "approve": true })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (status, v) = t.call("POST", "/v1/beta/ded/build", None, Some(act(&oni, "build", 0))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let m = v["manifest"].as_str().unwrap();
+    assert_eq!(m, manifest("ded", 2), "the manifest exactly as signed");
+    assert!(identity::beta_signed(&[&beta_key.global_id()], m.as_bytes(), v["signature"].as_str().unwrap()));
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/build", None, Some(act(&kai, "build", 0))).await.0,
+        StatusCode::NOT_FOUND,
+        "not a member"
+    );
+    // No bucket on this coordinator: no links (and nothing logged).
+    let (status, v) = t.call("POST", "/v1/beta/ded/files", None, Some(act(&oni, "files", 2))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert!(v["error"].as_str().unwrap_or_default().contains("aren't set up"), "{v}");
+    // Signed for another build than asked: refused.
+    let mut moved = act(&oni, "files", 2);
+    moved["value"] = json!(3);
+    assert_eq!(t.call("POST", "/v1/beta/ded/files", None, Some(moved)).await.0, StatusCode::FORBIDDEN);
+
+    // Retired: no build handed out; back again: it is.
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds/2", &cookie, Some(json!({ "retired": true }))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act(&oni, "build", 0))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/builds/2", &cookie, Some(json!({ "retired": false }))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act(&oni, "build", 0))).await.0, StatusCode::OK);
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/builds", &cookie, None).await;
+    assert_eq!((v["builds"][0]["build"].as_i64(), v["builds"][0]["files"].as_i64()), (Some(2), Some(1)), "{v}");
+}

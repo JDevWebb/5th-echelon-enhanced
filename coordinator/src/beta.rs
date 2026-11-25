@@ -11,7 +11,11 @@
 //! * `POST /v1/beta/<programme>/<action>` `{identity, time, value, signature}`: `withdraw` (a
 //!   pending or waiting request), `leave`, `accept` (a place offered), `away` (until `value`,
 //!   Unix seconds; 0 clears it). Signed over [`identity::beta_action_message`].
-//! * Admins: the Beta page (`admin/beta.rs`).
+//! * `POST /v1/beta/<programme>/build` (signed as an action): the current build's manifest and
+//!   signature, for an active member; `files` (its `value` the build): download links for its
+//!   files, [`LINK_FOR`] seconds each, from the betas' private bucket, each one logged (BP4).
+//! * Admins: the Beta page (`admin/beta.rs`), and publishing builds there (a manifest signed with
+//!   the beta key, `scripts/sign-release.sh --beta`).
 //! * A programme's server (its test domain) gets its active members' identities with each pulse
 //!   answer ([`Coordinator::beta_pulse`]), and lets only them in.
 //!
@@ -135,7 +139,176 @@ impl Programme {
     }
 }
 
+/// How long a download link works (BP4).
+pub const LINK_FOR: u32 = 600;
+/// Download links handed out are kept this long (BP9).
+pub const DOWNLOADS_KEPT: i64 = 90 * 86_400;
+
+/// Public beta keys taken besides [`identity::BETA_KEYS`]: the tests' own.
+static EXTRA_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes `key` as a beta key too (tests).
+#[cfg(test)]
+pub fn add_beta_key(key: String) {
+    EXTRA_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
+}
+
+/// Whether a beta key signed `manifest`.
+fn beta_key_signed(manifest: &[u8], signature: &str) -> bool {
+    let extra = EXTRA_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let keys: Vec<&str> = identity::BETA_KEYS.iter().copied().chain(extra.iter().map(String::as_str)).collect();
+    identity::beta_signed(&keys, manifest, signature)
+}
+
+/// The private bucket of the betas' files (`FE_BETA_R2_*`), if the coordinator has one: each
+/// build's files at `<programme>/<build>/<path>`. Without one, no download links.
+fn files_store() -> Option<&'static objstore::Store> {
+    static STORE: std::sync::OnceLock<Option<objstore::Store>> = std::sync::OnceLock::new();
+    STORE
+        .get_or_init(|| match objstore::Store::from_env("FE_BETA_R2") {
+            Some(Ok(s)) => Some(s),
+            Some(Err(e)) => {
+                tracing::warn!("FE_BETA_R2: {e}; no beta downloads");
+                None
+            }
+            None => None,
+        })
+        .as_ref()
+}
+
+/// Where a build's file is in the betas' bucket.
+pub fn file_key(programme: &str, build: u64, path: &str) -> String {
+    format!("{programme}/{build}/{path}")
+}
+
 impl Coordinator {
+    /// Publishes a beta build (admins): its manifest exactly as signed, which must read, be this
+    /// programme's, carry a beta key's signature, and be a higher build than any before.
+    pub(crate) async fn beta_publish(&self, programme: &str, manifest: &str, signature: &str, by: &str, now: i64) -> sqlx::Result<Result<u64, String>> {
+        let m = match hooks_config::beta::parse(manifest.as_bytes()) {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(format!("The manifest isn't one: {e}."))),
+        };
+        if m.programme != programme {
+            return Ok(Err(format!("The manifest is for {}, not {programme}.", m.programme)));
+        }
+        if !beta_key_signed(manifest.as_bytes(), signature) {
+            return Ok(Err("The manifest doesn't carry a beta key's signature (scripts/sign-release.sh --beta).".into()));
+        }
+        let highest: Option<i64> = sqlx::query_scalar("SELECT MAX(build) FROM beta_builds WHERE programme = ?")
+            .bind(programme)
+            .fetch_one(&self.pool)
+            .await?;
+        let build = i64::try_from(m.build).unwrap_or(i64::MAX);
+        if highest.is_some_and(|h| build <= h) {
+            return Ok(Err(format!("Build {build} isn't higher than build {} before it.", highest.unwrap_or(0))));
+        }
+        sqlx::query("INSERT INTO beta_builds (programme, build, version, manifest, signature, published_by, published_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(programme)
+            .bind(build)
+            .bind(&m.version)
+            .bind(manifest)
+            .bind(signature.trim())
+            .bind(by)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(Ok(m.build))
+    }
+
+    /// Retires a build, or brings it back. `Ok(false)`: no such build.
+    pub(crate) async fn beta_retire(&self, programme: &str, build: i64, retired: bool, now: i64) -> sqlx::Result<bool> {
+        let done = sqlx::query("UPDATE beta_builds SET retired_at = ? WHERE programme = ? AND build = ?")
+            .bind(retired.then_some(now))
+            .bind(programme)
+            .bind(build)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// A programme's builds, newest first, with how many links each was downloaded through.
+    pub(crate) async fn beta_builds(&self, programme: &str) -> sqlx::Result<Value> {
+        let rows: Vec<(i64, String, String, i64, Option<i64>, String, i64, i64)> = sqlx::query_as(
+            "SELECT b.build, b.version, b.published_by, b.published_at, b.retired_at, b.manifest,
+                (SELECT COUNT(*) FROM beta_downloads d WHERE d.programme = b.programme AND d.build = b.build),
+                (SELECT COUNT(DISTINCT identity) FROM beta_downloads d WHERE d.programme = b.programme AND d.build = b.build)
+             FROM beta_builds b WHERE b.programme = ? ORDER BY b.build DESC",
+        )
+        .bind(programme)
+        .fetch_all(&self.pool)
+        .await?;
+        let builds: Vec<Value> = rows
+            .into_iter()
+            .map(|(build, version, by, at, retired_at, manifest, links, members)| {
+                let m = hooks_config::beta::parse(manifest.as_bytes()).ok();
+                json!({ "build": build, "version": version, "published_by": by, "published_at": at, "retired_at": retired_at,
+                        "files": m.as_ref().map_or(0, |m| m.files.len()), "notes": m.map(|m| m.notes).unwrap_or_default(),
+                        "links": links, "members": members })
+            })
+            .collect();
+        Ok(json!({ "builds": builds }))
+    }
+
+    /// Whether `identity` is an active member of `programme`.
+    async fn beta_active(&self, programme: &str, identity: &str) -> sqlx::Result<bool> {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM beta_members WHERE programme = ? AND identity = ? AND state = 'active'")
+            .bind(programme)
+            .bind(identity)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// The current build for an active member (`POST /v1/beta/<programme>/build`): its manifest
+    /// and signature, for the launcher to check and install. `Err` with why there's none.
+    pub(crate) async fn beta_build_for(&self, programme: &str, identity: &str) -> sqlx::Result<Result<Value, &'static str>> {
+        if !self.beta_active(programme, identity).await? {
+            return Ok(Err("You aren't an active member of this beta."));
+        }
+        let current: Option<(i64, String, String)> =
+            sqlx::query_as("SELECT build, manifest, signature FROM beta_builds WHERE programme = ? AND retired_at IS NULL ORDER BY build DESC LIMIT 1")
+                .bind(programme)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(current
+            .map(|(build, manifest, signature)| json!({ "build": build, "manifest": manifest, "signature": signature }))
+            .ok_or("This beta has no build yet."))
+    }
+
+    /// Download links for an active member's files of `build` (`POST /v1/beta/<programme>/files`),
+    /// each logged. `Err` with why not.
+    pub(crate) async fn beta_files_for(&self, programme: &str, identity: &str, build: i64, now: i64) -> sqlx::Result<Result<Value, &'static str>> {
+        if !self.beta_active(programme, identity).await? {
+            return Ok(Err("You aren't an active member of this beta."));
+        }
+        let manifest: Option<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND build = ? AND retired_at IS NULL")
+            .bind(programme)
+            .bind(build)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(m) = manifest.and_then(|m| hooks_config::beta::parse(m.as_bytes()).ok()) else {
+            return Ok(Err("That build isn't handed out."));
+        };
+        let Some(store) = files_store() else {
+            return Ok(Err("Beta downloads aren't set up on this network yet."));
+        };
+        let mut links = Vec::new();
+        for f in &m.files {
+            let key = file_key(programme, m.build, &f.path);
+            links.push(json!({ "path": f.path, "url": store.presigned_get(&key, LINK_FOR, now), "sha256": f.sha256, "size": f.size }));
+            sqlx::query("INSERT INTO beta_downloads (programme, build, identity, path, at) VALUES (?, ?, ?, ?, ?)")
+                .bind(programme)
+                .bind(build)
+                .bind(identity)
+                .bind(&f.path)
+                .bind(now)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(Ok(json!({ "build": build, "expires_in": LINK_FOR, "files": links })))
+    }
+
     /// A player's view (`GET /v1/beta`): each programme open to requests or that they've asked
     /// to join, with their request and membership.
     pub(crate) async fn beta_for(&self, identity: &str, now: i64) -> sqlx::Result<Value> {
@@ -517,6 +690,11 @@ impl Coordinator {
         .bind(ANSWERS_KEPT)
         .execute(&self.pool)
         .await?;
+        sqlx::query("DELETE FROM beta_downloads WHERE at + ? <= ?")
+            .bind(DOWNLOADS_KEPT)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
         let programmes: Vec<String> = sqlx::query_scalar("SELECT id FROM beta_programmes").fetch_all(&self.pool).await?;
         for p in programmes {
             self.fill_beta_places(&p, now).await?;

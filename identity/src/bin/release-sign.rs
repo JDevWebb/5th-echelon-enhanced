@@ -7,11 +7,15 @@
 //! release-sign verify <public key> <SHA256SUMS> <version>
 //! release-sign sign-image <key file> <IMAGE> <version>   writes IMAGE.sig next to it
 //! release-sign verify-image <public key> <IMAGE> <version>
+//! release-sign sign-beta <key file> <manifest.json>    writes manifest.json.sig next to it
+//! release-sign verify-beta <public key> <manifest.json>
 //! ```
 //!
 //! The signature covers the version (the tag without its `v`, e.g. `0.4.0`)
 //! and `SHA256SUMS` ([`identity::release_message`]); an image's, the version and the
-//! `IMAGE` file naming the server image's digest ([`identity::image_message`]).
+//! `IMAGE` file naming the server image's digest ([`identity::image_message`]); a beta
+//! manifest's, its exact bytes ([`identity::beta_manifest_message`], 0.5.7: with the beta key,
+//! a key of its own, `scripts/sign-beta.sh`).
 //!
 //! Keep the key file off any machine that builds or publishes releases
 //! automatically; see `scripts/sign-release.sh`.
@@ -98,6 +102,25 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("Signed {file} as release {version} with {}", id.global_id());
             Ok(())
         }
+        // A beta build's manifest (0.5.7, BP4), signed with the beta key over its exact bytes.
+        [cmd, key, file] if cmd == "sign-beta" => {
+            let id = read_key(Path::new(key))?;
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let sig = id.sign(&identity::beta_manifest_message(&bytes));
+            std::fs::write(sig_path(Path::new(file)), format!("{sig}\n")).map_err(|e| e.to_string())?;
+            println!("Signed {file} as a beta manifest with {}", id.global_id());
+            Ok(())
+        }
+        [cmd, public, file] if cmd == "verify-beta" => {
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let sig = std::fs::read_to_string(sig_path(Path::new(file))).map_err(|e| e.to_string())?;
+            if identity::beta_signed(&[public.as_str()], &bytes, &sig) {
+                println!("Good signature");
+                Ok(())
+            } else {
+                Err("BAD signature".into())
+            }
+        }
         [cmd, public, sums, version] if cmd == "verify" || cmd == "verify-image" => {
             check_version(version)?;
             let text = std::fs::read_to_string(sums).map_err(|e| format!("{sums}: {e}"))?;
@@ -111,7 +134,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         _ => Err(
-            "usage: release-sign keygen <key file> | sign <key file> <SHA256SUMS> <version> | verify <public key> <SHA256SUMS> <version> | sign-image <key file> <IMAGE> <version> | verify-image <public key> <IMAGE> <version>".into(),
+            "usage: release-sign keygen <key file> | sign <key file> <SHA256SUMS> <version> | verify <public key> <SHA256SUMS> <version> | sign-image <key file> <IMAGE> <version> | verify-image <public key> <IMAGE> <version> | sign-beta <key file> <manifest.json> | verify-beta <public key> <manifest.json>".into(),
         ),
     }
 }

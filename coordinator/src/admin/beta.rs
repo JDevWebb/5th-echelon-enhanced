@@ -11,6 +11,10 @@
 //! * `GET /api/beta/<programme>/members`: its members.
 //! * `POST /api/beta/<programme>/members/<identity>` `{state, reason}`: `active`, `paused` or
 //!   `removed` (with a reason the player sees).
+//! * `GET /api/beta/<programme>/builds`: its builds, with their downloads (BP4).
+//! * `POST /api/beta/<programme>/builds` `{manifest, signature}`: publishes one (signed with the
+//!   beta key; a higher build than any before).
+//! * `POST /api/beta/<programme>/builds/<build>` `{retired}`: retires one, or hands it out again.
 
 use axum::extract::Path;
 use axum::extract::Query;
@@ -43,6 +47,68 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/requests", get(requests))
         .route("/beta/{programme}/members", get(members))
         .route("/beta/{programme}/members/{identity}", post(set_member))
+        .route("/beta/{programme}/builds", get(builds).post(publish))
+        .route("/beta/{programme}/builds/{build}", post(retire))
+}
+
+async fn builds(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_builds(&programme).await.map_or_else(internal, ok)
+}
+
+#[derive(Deserialize)]
+struct Publish {
+    /// The manifest exactly as signed.
+    manifest: String,
+    signature: String,
+}
+
+/// Publishes a build: the manifest exactly as `scripts/sign-release.sh --beta` signed it, and the
+/// signature. Its files go in the betas' bucket beforehand, at `<programme>/<build>/<path>`.
+async fn publish(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Json(p): Json<Publish>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.beta_publish(&programme, &p.manifest, &p.signature, &s.username, identity::now()).await {
+        Ok(Ok(build)) => {
+            c.audit(&s.username, Some(&client), "beta: build published", &format!("{programme} build {build}")).await;
+            c.publish(Event::Beta);
+            ok(json!({ "build": build }))
+        }
+        Ok(Err(why)) => fail(StatusCode::BAD_REQUEST, &why),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Retire {
+    retired: bool,
+}
+
+async fn retire(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((programme, build)): Path<(String, i64)>,
+    Json(r): Json<Retire>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.beta_retire(&programme, build, r.retired, identity::now()).await {
+        Ok(true) => {
+            let what = if r.retired { "beta: build retired" } else { "beta: build handed out again" };
+            c.audit(&s.username, Some(&client), what, &format!("{programme} build {build}")).await;
+            c.publish(Event::Beta);
+            ok(json!({ "retired": r.retired }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such build."),
+        Err(e) => internal(e),
+    }
 }
 
 async fn overview(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap) -> Response {

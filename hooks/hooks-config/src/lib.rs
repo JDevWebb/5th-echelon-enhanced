@@ -10,6 +10,7 @@ use tracing::info;
 use tracing::instrument;
 use url::Url;
 
+pub mod beta;
 pub mod clock;
 pub mod crash_log;
 pub mod diagnostics;

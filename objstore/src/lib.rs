@@ -112,6 +112,15 @@ impl Store {
         }
     }
 
+    /// A link anyone holding it can GET `key` with for `expires` seconds from `now` (Unix seconds),
+    /// signed in its query (AWS Signature Version 4, presigned): the 0.5.7 beta's downloads, handed
+    /// to one member at a time, so the store's key never leaves the coordinator.
+    pub fn presigned_get(&self, key: &str, expires: u32, now: i64) -> String {
+        let path = format!("/{}/{}", self.bucket, encode_path(key));
+        let query = presign(self.host(), &path, &self.key_id, &self.secret, &self.region, &amz_date(now), expires);
+        format!("{}{path}?{query}", self.endpoint)
+    }
+
     /// The object at `key`; None when there's none.
     pub async fn get(&self, client: &reqwest::Client, key: &str) -> Result<Option<Vec<u8>>, String> {
         let sha = hex(&sha2::Sha256::digest(b""));
@@ -126,6 +135,38 @@ impl Store {
             s => Err(format!("{s} from the store")),
         }
     }
+}
+
+/// The query of a presigned GET of `path` at `host`: the signing parameters and the signature.
+fn presign(host: &str, path: &str, key_id: &str, secret: &str, region: &str, amz_date: &str, expires: u32) -> String {
+    let date = &amz_date[..8];
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let credential = format!("{key_id}/{scope}");
+    // Sorted by name, each value encoded as a query value ('/' too).
+    let query = format!(
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={amz_date}&X-Amz-Expires={expires}&X-Amz-SignedHeaders=host",
+        encode_value(&credential)
+    );
+    let canonical = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex(&sha2::Sha256::digest(canonical.as_bytes())));
+    let mut k = mac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    for part in [region, "s3", "aws4_request"] {
+        k = mac(&k, part.as_bytes());
+    }
+    format!("{query}&X-Amz-Signature={}", hex(&mac(&k, to_sign.as_bytes())))
+}
+
+/// A query value, percent-encoded (all but the unreserved characters).
+fn encode_value(v: &str) -> String {
+    v.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -184,6 +225,36 @@ pub fn civil(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+
+    /// AWS's own example of a presigned URL (the S3 docs, "Authenticating Requests: Using Query
+    /// Parameters"): GET test.txt in examplebucket, us-east-1, 24 hours from 20130524T000000Z.
+    #[test]
+    fn presigned_urls_sign_as_aws_does() {
+        let query = presign(
+            "examplebucket.s3.amazonaws.com",
+            "/test.txt",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1",
+            "20130524T000000Z",
+            86400,
+        );
+        assert!(
+            query.starts_with("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&"),
+            "{query}"
+        );
+        assert!(
+            query.ends_with("&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+            "{query}"
+        );
+        let store = Store::new("https://acct.r2.cloudflarestorage.com", "5ee-beta", "id", "secret").unwrap();
+        let url = store.presigned_get("dedicated/3/src/SYSTEM/uplay_r1_loader.dll", 600, 1_795_600_000);
+        assert!(
+            url.starts_with("https://acct.r2.cloudflarestorage.com/5ee-beta/dedicated/3/src/SYSTEM/uplay_r1_loader.dll?X-Amz-Algorithm="),
+            "{url}"
+        );
+        assert!(url.contains("&X-Amz-Expires=600&") && !url.contains("secret"), "{url}");
+    }
     use super::*;
 
     #[test]

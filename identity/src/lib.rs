@@ -229,6 +229,25 @@ pub fn release_signed(version: &str, sums: &str, signature: &str) -> bool {
     RELEASE_KEYS.iter().any(|key| verify(key, &message, signature.trim()))
 }
 
+/// The public halves of the beta keys (0.5.7's beta programme, BP4): a beta build is installed
+/// by the launcher only when one of them signed its manifest. Separate from the release keys,
+/// and for this purpose only: a release key's signature never installs a beta build, and a
+/// beta key's never updates the launcher ([`beta_manifest_message`] and [`release_message`]
+/// differ). The private key stays offline, as the release key does (`scripts/sign-release.sh
+/// --beta`). Empty until the first beta key is made: no beta build installs before then.
+pub const BETA_KEYS: &[&str] = &[];
+
+/// What the beta key signs: a beta build's manifest, exactly as published (its bytes).
+pub fn beta_manifest_message(manifest: &[u8]) -> String {
+    format!("5th-echelon/beta-manifest/v1\n{}", base32_encode(&sha256(manifest)))
+}
+
+/// Whether one of `keys` (normally [`BETA_KEYS`]) signed `manifest` as a beta build.
+pub fn beta_signed(keys: &[&str], manifest: &[u8], signature: &str) -> bool {
+    let message = beta_manifest_message(manifest);
+    keys.iter().any(|key| verify(key, &message, signature.trim()))
+}
+
 fn sha256(data: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(data).into()
@@ -338,6 +357,22 @@ pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_beta_signature_is_for_beta_manifests_only() {
+        let key = Identity::generate();
+        let public = key.global_id();
+        let manifest = br#"{"programme":"dedicated","build":1}"#;
+        let signature = key.sign(&beta_manifest_message(manifest));
+        assert!(beta_signed(&[&public], manifest, &signature));
+        assert!(!beta_signed(&[&public], br#"{"programme":"dedicated","build":2}"#, &signature), "another manifest");
+        assert!(!beta_signed(&[], manifest, &signature), "no beta key yet: nothing installs");
+        assert!(!beta_signed(&[&Identity::generate().global_id()], manifest, &signature), "another key");
+        // A release signature over the same bytes isn't a beta one, nor the other way round.
+        let release = key.sign(&release_message("0.5.7", std::str::from_utf8(manifest).unwrap()));
+        assert!(!beta_signed(&[&public], manifest, &release));
+        assert!(!verify(&public, &release_message("0.5.7", std::str::from_utf8(manifest).unwrap()), &signature));
+    }
     #[test]
     fn a_suggestion_signature_covers_its_text() {
         let me = Identity::generate();

@@ -2624,7 +2624,11 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
     let message = if action == "request" {
         identity::beta_request_message(host.as_str(), sent.time, &programme, &sent.answers)
     } else {
-        let value = if action == "away" { sent.value.to_string() } else { String::new() };
+        let value = if matches!(action.as_str(), "away" | "files") {
+            sent.value.to_string()
+        } else {
+            String::new()
+        };
         identity::beta_action_message(host.as_str(), sent.time, &programme, &action, &value)
     };
     if !beta::valid_id(&programme) || !identity::is_global_id(&sent.identity) || !identity::fresh(sent.time, now) || !identity::verify(&sent.identity, &message, &sent.signature) {
@@ -2654,6 +2658,19 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
                 ok(json!({ "id": id }))
             }
             Ok(Err(why)) => fail(StatusCode::CONFLICT, why),
+            Err(e) => internal(e),
+        };
+    }
+    // A member's builds (BP4): the current one's manifest, and download links for a build.
+    if action == "build" || action == "files" {
+        let answer = if action == "build" {
+            c.beta_build_for(&programme, &sent.identity).await
+        } else {
+            c.beta_files_for(&programme, &sent.identity, sent.value, now).await
+        };
+        return match answer {
+            Ok(Ok(v)) => ok(v),
+            Ok(Err(why)) => fail(StatusCode::NOT_FOUND, why),
             Err(e) => internal(e),
         };
     }
