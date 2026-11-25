@@ -439,6 +439,7 @@ impl Coordinator {
         self.prune_content().await?;
         self.prune_support().await?;
         self.prune_chat().await?;
+        self.beta_daily(now).await?;
         self.expire_actions().await
     }
 

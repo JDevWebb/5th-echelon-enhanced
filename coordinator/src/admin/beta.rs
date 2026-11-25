@@ -1,0 +1,175 @@
+//! The admin UI's Beta page (0.5.7, `crate::beta`, BP2): programmes, the requests to join them,
+//! and their members. Every change goes to the audit log.
+//!
+//! * `GET /api/beta`: the programmes, each with its counts.
+//! * `POST /api/beta/programmes` `{id, name, description, state, capacity, server_id}`: creates or
+//!   changes one (an id stays once made).
+//! * `GET /api/beta/<programme>/requests?state=`: its requests (all, or in one state), oldest
+//!   first, with the form's answers.
+//! * `POST /api/beta/requests/<id>` `{approve, reason}`: approves (a member now, or in line when
+//!   the programme is full) or declines (the reason is shown to the player) a pending request.
+//! * `GET /api/beta/<programme>/members`: its members.
+//! * `POST /api/beta/<programme>/members/<identity>` `{state, reason}`: `active`, `paused` or
+//!   `removed` (with a reason the player sees).
+
+use axum::extract::Path;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::get;
+use axum::routing::post;
+use axum::Extension;
+use axum::Json;
+use axum::Router;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::fail;
+use super::internal;
+use super::live::Event;
+use super::ok;
+use super::Client;
+use super::Shared;
+use crate::beta;
+use crate::reports::printable;
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/beta", get(overview))
+        .route("/beta/programmes", post(save_programme))
+        .route("/beta/requests/{id}", post(decide))
+        .route("/beta/{programme}/requests", get(requests))
+        .route("/beta/{programme}/members", get(members))
+        .route("/beta/{programme}/members/{identity}", post(set_member))
+}
+
+async fn overview(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_overview().await.map_or_else(internal, ok)
+}
+
+async fn save_programme(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Json(p): Json<beta::Programme>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(why) = p.check() {
+        return fail(StatusCode::BAD_REQUEST, why);
+    }
+    if let Some(server) = p.server_id.as_deref().filter(|s| !s.is_empty()) {
+        match c.server_known(server).await {
+            Ok(true) => {}
+            Ok(false) => return fail(StatusCode::BAD_REQUEST, "No member server has that id."),
+            Err(e) => return internal(e),
+        }
+    }
+    match c.beta_save_programme(&p, &s.username, identity::now()).await {
+        Ok(()) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: programme saved",
+                &format!("{} ({}, {} places, server {})", p.id, p.state, p.capacity, p.server_id.as_deref().unwrap_or("none")),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "saved": p.id }))
+        }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestsQuery {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+async fn requests(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Query(q): Query<RequestsQuery>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_requests(&programme, q.state.as_deref().filter(|s| !s.is_empty())).await.map_or_else(internal, ok)
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    approve: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn decide(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(id): Path<i64>, Json(d): Json<Decision>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !printable(&d.reason, 500, true) {
+        return fail(StatusCode::BAD_REQUEST, "A reason of at most 500 characters.");
+    }
+    if !d.approve && d.reason.trim().is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "Say why it's declined: the player sees the reason.");
+    }
+    match c.beta_decide(id, d.approve, &d.reason, &s.username, identity::now()).await {
+        Ok(Some((programme, name, state))) => {
+            let what = if d.approve { "beta: request approved" } else { "beta: request declined" };
+            c.audit(&s.username, Some(&client), what, &format!("{name} for {programme} ({state})")).await;
+            c.publish(Event::Beta);
+            ok(json!({ "state": state }))
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such request waiting for an answer."),
+        Err(e) => internal(e),
+    }
+}
+
+async fn members(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_members(&programme).await.map_or_else(internal, ok)
+}
+
+#[derive(Deserialize)]
+struct MemberChange {
+    state: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn set_member(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((programme, identity)): Path<(String, String)>,
+    Json(m): Json<MemberChange>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !matches!(m.state.as_str(), "active" | "paused" | "removed") {
+        return fail(StatusCode::BAD_REQUEST, "A member is made active, paused or removed.");
+    }
+    if !printable(&m.reason, 500, true) || (m.state != "active" && m.reason.trim().is_empty()) {
+        return fail(StatusCode::BAD_REQUEST, "Say why (at most 500 characters): the player sees the reason.");
+    }
+    match c.beta_set_member(&programme, &identity, &m.state, &m.reason, identity::now()).await {
+        Ok(true) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                &format!("beta: member {}", m.state),
+                &format!("{} in {programme}: {}", identity::short(&identity), m.reason.trim()),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "state": m.state }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such member."),
+        Err(e) => internal(e),
+    }
+}

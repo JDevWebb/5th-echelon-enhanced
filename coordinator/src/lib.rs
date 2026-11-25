@@ -41,6 +41,7 @@
 
 pub mod admin;
 pub mod alerts;
+pub mod beta;
 pub mod chat;
 pub mod clients;
 pub mod content;
@@ -578,6 +579,8 @@ pub struct Coordinator {
     suggestion_posts: Limit,
     /// Players' support messages: per player and per address (see [`support`]).
     support_posts: Limit,
+    /// Beta requests and actions a player may send an hour (beta.rs).
+    beta_posts: Limit,
     support_address_posts: Limit,
     /// Support files each address sent today (the day, and bytes as sent), and when a refusal
     /// was last said in the log (once an hour each).
@@ -724,6 +727,7 @@ impl Coordinator {
             content_posts: Limit::per(content::PER_HOUR, Duration::from_secs(3600)),
             suggestion_posts: Limit::per(roadmap::PER_ADDRESS_A_DAY, Duration::from_secs(86_400)),
             support_posts: Limit::per(support::PER_PLAYER_AN_HOUR, Duration::from_secs(3600)),
+            beta_posts: Limit::per(beta::PER_PLAYER_AN_HOUR, Duration::from_secs(3600)),
             support_address_posts: Limit::per(support::PER_ADDRESS_AN_HOUR, Duration::from_secs(3600)),
             support_address_bytes: std::sync::Mutex::default(),
             support_refusals_said: Limit::per(1, Duration::from_secs(3600)),
@@ -1005,6 +1009,8 @@ impl Coordinator {
             .route("/v1/reports/mine", get(my_reports))
             .route("/v1/support", post(support_send).layer(DefaultBodyLimit::max(support::MAX_BODY)))
             .route("/v1/support/mine", get(my_support))
+            .route("/v1/beta", get(my_beta))
+            .route("/v1/beta/{programme}/{action}", post(beta_post))
             .route("/v1/changes", post(changes))
             .route("/v1/relations/{global_id}", get(relations))
             .route("/v1/names/claim", post(claim_name))
@@ -1612,6 +1618,12 @@ async fn heartbeat(State(c): State<Shared>, headers: HeaderMap, body: axum::body
             Ok(None) => {}
             Err(e) => return internal(e),
         }
+    }
+    // A beta's test server: its active members, the only players it lets in (0.5.7, beta.rs).
+    match c.beta_pulse(&server, &listing.online, identity::now()).await {
+        Ok(Some(beta)) => answer["beta"] = beta,
+        Ok(None) => {}
+        Err(e) => return internal(e),
     }
     // Its accounts that may play while a window closes it (0.5.2).
     match c.maintenance_testers(&server).await {
@@ -2565,6 +2577,94 @@ async fn my_support(State(c): State<Shared>, ConnectInfo(peer): ConnectInfo<std:
         return fail(StatusCode::FORBIDDEN, "the signature doesn't match");
     }
     c.support_of(&q.identity, q.read == "1").await.map_or_else(internal, ok)
+}
+
+/// A player's betas (0.5.7, beta.rs): the programmes open to requests or that they're in, with
+/// their request and membership. Signed, as their reports are.
+async fn my_beta(State(c): State<Shared>, ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>, headers: HeaderMap, Query(q): Query<Signed>) -> Answer {
+    if !c.reads.check(&limit_key(client_ip(peer, &headers))) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many requests");
+    }
+    let Some(host) = c.signed_for(&headers) else {
+        return fail(StatusCode::FORBIDDEN, "the signature doesn't match");
+    };
+    let now = identity::now();
+    if !identity::is_global_id(&q.identity) || !identity::fresh(q.time, now) || !identity::verify(&q.identity, &identity::beta_read_message(host.as_str(), q.time), &q.signature) {
+        return fail(StatusCode::FORBIDDEN, "the signature doesn't match");
+    }
+    c.beta_for(&q.identity, now).await.map_or_else(internal, ok)
+}
+
+/// A player's request to join a beta, or one of their own actions on it (beta.rs).
+#[derive(Deserialize)]
+struct BetaPost {
+    identity: String,
+    time: i64,
+    /// `request`: the form's answers, as JSON text (signed as sent).
+    #[serde(default)]
+    answers: String,
+    /// `away`: until when (Unix seconds; 0 clears it).
+    #[serde(default)]
+    value: i64,
+    signature: String,
+}
+
+async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme, action)): Path<(String, String)>, body: axum::body::Bytes) -> Answer {
+    if body.len() > beta::MAX_BODY {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "too large");
+    }
+    let sent: BetaPost = match parse(&body) {
+        Ok(s) => s,
+        Err(a) => return a,
+    };
+    let Some(host) = c.signed_for(&headers) else {
+        return fail(StatusCode::FORBIDDEN, "the signature doesn't match");
+    };
+    let now = identity::now();
+    let message = if action == "request" {
+        identity::beta_request_message(host.as_str(), sent.time, &programme, &sent.answers)
+    } else {
+        let value = if action == "away" { sent.value.to_string() } else { String::new() };
+        identity::beta_action_message(host.as_str(), sent.time, &programme, &action, &value)
+    };
+    if !beta::valid_id(&programme) || !identity::is_global_id(&sent.identity) || !identity::fresh(sent.time, now) || !identity::verify(&sent.identity, &message, &sent.signature) {
+        return fail(StatusCode::FORBIDDEN, "the signature doesn't match");
+    }
+    if !c.beta_posts.check(&sent.identity) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "That's a lot in an hour; try again later.");
+    }
+    // A player of the network: an identity linked to an account on a member server, by the
+    // name they linked by.
+    let name = match c.linked_name(&sent.identity).await {
+        Ok(Some(name)) => name,
+        Ok(None) => return fail(StatusCode::FORBIDDEN, "Betas are for players of the network: connect to one of its servers first."),
+        Err(e) => return internal(e),
+    };
+    if action == "request" {
+        let answers: beta::Answers = match serde_json::from_str(&sent.answers) {
+            Ok(a) => a,
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "The form's answers can't be read."),
+        };
+        if let Err(why) = answers.check() {
+            return fail(StatusCode::BAD_REQUEST, why);
+        }
+        return match c.beta_request(&programme, &sent.identity, &name, &sent.answers, now).await {
+            Ok(Ok(id)) => {
+                c.publish(admin::live::Event::Beta);
+                ok(json!({ "id": id }))
+            }
+            Ok(Err(why)) => fail(StatusCode::CONFLICT, why),
+            Err(e) => internal(e),
+        };
+    }
+    match c.beta_action(&programme, &sent.identity, &action, sent.value, now).await {
+        Ok(Ok(())) => {
+            c.publish(admin::live::Event::Beta);
+            ok(json!({ "done": action }))
+        }
+        Ok(Err(why)) => fail(StatusCode::CONFLICT, why),
+        Err(e) => internal(e),
+    }
 }
 
 /// A player's own reports, with the admins' replies (signed: only they read them). On any

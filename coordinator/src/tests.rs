@@ -6431,3 +6431,211 @@ async fn a_matchs_events_make_its_row_and_results() {
     );
     assert_eq!(admin_call(&r, "GET", "/api/matches", "", None).await.0, StatusCode::UNAUTHORIZED);
 }
+
+/// 0.5.7's beta programme (beta.rs): players ask to join from the launcher (signed, linked
+/// players only), admins approve or decline, a full programme keeps a waiting list whose
+/// first is offered a freed place, the programme's server gets its active members with each
+/// pulse, and quiet members are warned, then paused.
+#[tokio::test]
+async fn players_ask_to_join_a_beta_and_admins_let_them_in_in_turn() {
+    let t = start("beta").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let (oni, kai, mia) = (identity::Identity::generate(), identity::Identity::generate(), identity::Identity::generate());
+    t.changes(&a, json!([link(&oni, "server-a", "Oni"), link(&kai, "server-a", "Kai"), link(&mia, "server-a", "Mia")]))
+        .await;
+    let form = |why: &str| json!({ "why": why, "dx": "dx11", "os": "windows", "region": "Oceania", "times": ["evening"], "terms": true }).to_string();
+    let ask = |who: &identity::Identity, signer: &identity::Identity, programme: &str, answers: String| {
+        let time = identity::now();
+        json!({ "identity": who.global_id(), "time": time, "answers": answers,
+                "signature": signer.sign(&identity::beta_request_message("coordinator.test", time, programme, &answers)) })
+    };
+    let act = |who: &identity::Identity, programme: &str, action: &str, value: i64| {
+        let time = identity::now();
+        let v = if action == "away" { value.to_string() } else { String::new() };
+        json!({ "identity": who.global_id(), "time": time, "value": value,
+                "signature": who.sign(&identity::beta_action_message("coordinator.test", time, programme, action, &v)) })
+    };
+    let mine = |who: &identity::Identity| {
+        let time = identity::now();
+        format!(
+            "/v1/beta?identity={}&time={time}&signature={}",
+            who.global_id(),
+            who.sign(&identity::beta_read_message("coordinator.test", time))
+        )
+    };
+    let beat = || t.call("POST", "/v1/heartbeat", Some(&a), Some(json!({ "name": "server-a", "host": "server-a", "listed": true })));
+
+    // No programme yet: nothing to join.
+    let (status, v) = t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&oni, &oni, "dedicated", form("hi")))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    // An admin makes one: 1 place, its server server-a, open.
+    let programme =
+        json!({ "id": "dedicated", "name": "Dedicated host", "description": "Live tests of the dedicated host.", "state": "open", "capacity": 1, "server_id": "server-a" });
+    let mut unknown = programme.clone();
+    unknown["server_id"] = json!("nope");
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(unknown)).await.0,
+        StatusCode::BAD_REQUEST,
+        "no such server"
+    );
+    let (status, v) = admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // Signed by someone else, for other answers, or by a stranger: refused.
+    let stranger = identity::Identity::generate();
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&oni, &kai, "dedicated", form("hi")))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut moved = ask(&oni, &oni, "dedicated", form("hi"));
+    moved["answers"] = json!(form("other words"));
+    assert_eq!(t.call("POST", "/v1/beta/dedicated/request", None, Some(moved)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&stranger, &stranger, "dedicated", form("hi"))))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // A form without the terms: refused, with why.
+    let no_terms = json!({ "why": "hi", "dx": "dx11", "os": "windows", "terms": false }).to_string();
+    let (status, v) = t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&oni, &oni, "dedicated", no_terms))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+
+    // Three ask; asking twice is refused.
+    for who in [&oni, &kai, &mia] {
+        let (status, v) = t
+            .call("POST", "/v1/beta/dedicated/request", None, Some(ask(who, who, "dedicated", form("I play nightly"))))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&oni, &oni, "dedicated", form("again"))))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let (_, v) = t.call("GET", &mine(&oni), None, None).await;
+    assert_eq!(v["programmes"][0]["request"]["state"].as_str(), Some("pending"), "{v}");
+
+    // The admins see them, with the answers, and the overview counts them.
+    let (_, v) = admin_call(&r, "GET", "/api/beta/dedicated/requests?state=pending", &cookie, None).await;
+    let requests = v["requests"].as_array().unwrap().clone();
+    assert_eq!(requests.len(), 3, "{v}");
+    assert_eq!(requests[0]["answers"]["why"].as_str(), Some("I play nightly"));
+    let id = |name: &str| requests.iter().find(|q| q["name"] == name).unwrap()["id"].as_i64().unwrap();
+    let (_, v) = admin_call(&r, "GET", "/api/beta", &cookie, None).await;
+    assert_eq!(v["programmes"][0]["pending"].as_i64(), Some(3), "{v}");
+
+    // A decline needs a reason; Oni is approved (the one place), Kai waits in line, Mia is declined.
+    assert_eq!(
+        admin_call(&r, "POST", &format!("/api/beta/requests/{}", id("Mia")), &cookie, Some(json!({ "approve": false })))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, v) = admin_call(&r, "POST", &format!("/api/beta/requests/{}", id("Oni")), &cookie, Some(json!({ "approve": true }))).await;
+    assert_eq!(v["state"].as_str(), Some("approved"), "{v}");
+    let (_, v) = admin_call(&r, "POST", &format!("/api/beta/requests/{}", id("Kai")), &cookie, Some(json!({ "approve": true }))).await;
+    assert_eq!(v["state"].as_str(), Some("waiting"), "{v}");
+    let (_, v) = admin_call(
+        &r,
+        "POST",
+        &format!("/api/beta/requests/{}", id("Mia")),
+        &cookie,
+        Some(json!({ "approve": false, "reason": "Full for now" })),
+    )
+    .await;
+    assert_eq!(v["state"].as_str(), Some("declined"), "{v}");
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert_eq!(
+        (v["programmes"][0]["request"]["state"].as_str(), v["programmes"][0]["request"]["place"].as_i64()),
+        (Some("waiting"), Some(1)),
+        "{v}"
+    );
+    let (_, v) = t.call("GET", &mine(&mia), None, None).await;
+    assert_eq!(v["programmes"][0]["request"]["reason"].as_str(), Some("Full for now"), "{v}");
+    assert!(v["programmes"][0]["request"]["ask_again_at"].as_i64().is_some(), "{v}");
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&mia, &mia, "dedicated", form("please"))))
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "30 days after a decline"
+    );
+
+    // The programme's server gets its active member, Oni, with each pulse.
+    let (status, v) = beat().await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["beta"], json!({ "programme": "dedicated", "members": [oni.global_id()] }), "{v}");
+
+    // Oni leaves: the place is offered to Kai, who accepts.
+    let (status, v) = t.call("POST", "/v1/beta/dedicated/leave", None, Some(act(&oni, "dedicated", "leave", 0))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert_eq!(v["programmes"][0]["request"]["state"].as_str(), Some("offered"), "{v}");
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/accept", None, Some(act(&oni, "dedicated", "accept", 0))).await.0,
+        StatusCode::CONFLICT,
+        "nothing offered to Oni"
+    );
+    let (status, v) = t.call("POST", "/v1/beta/dedicated/accept", None, Some(act(&kai, "dedicated", "accept", 0))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (_, v) = beat().await;
+    assert_eq!(v["beta"]["members"], json!([kai.global_id()]), "{v}");
+
+    // Removed by an admin (a reason needed, shown to the player): out of the server's list.
+    let remove = format!("/api/beta/dedicated/members/{}", kai.global_id());
+    assert_eq!(
+        admin_call(&r, "POST", &remove, &cookie, Some(json!({ "state": "removed" }))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin_call(&r, "POST", &remove, &cookie, Some(json!({ "state": "removed", "reason": "Shared the build" })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, v) = beat().await;
+    assert_eq!(v["beta"]["members"], json!([]), "{v}");
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert_eq!(
+        (v["programmes"][0]["member"]["state"].as_str(), v["programmes"][0]["member"]["reason"].as_str()),
+        (Some("removed"), Some("Shared the build")),
+        "{v}"
+    );
+    assert_eq!(
+        t.call("POST", "/v1/beta/dedicated/request", None, Some(ask(&kai, &kai, "dedicated", form("again"))))
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "removed"
+    );
+
+    // Back as a member (an admin), then quiet: warned after 30 days, paused 7 days later; an
+    // away date holds the rule off.
+    assert_eq!(admin_call(&r, "POST", &remove, &cookie, Some(json!({ "state": "active" }))).await.0, StatusCode::OK);
+    let now = identity::now();
+    t.c.beta_daily(now + beta::QUIET_FOR + 1).await.unwrap();
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert!(v["programmes"][0]["member"]["pause_at"].as_i64().is_some(), "warned: {v}");
+    t.c.beta_daily(now + beta::QUIET_FOR + beta::WARNED_FOR + 2).await.unwrap();
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert_eq!(v["programmes"][0]["member"]["state"].as_str(), Some("paused"), "{v}");
+    assert_eq!(admin_call(&r, "POST", &remove, &cookie, Some(json!({ "state": "active" }))).await.0, StatusCode::OK);
+    let (status, v) = t
+        .call("POST", "/v1/beta/dedicated/away", None, Some(act(&kai, "dedicated", "away", now + 60 * 86_400)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    t.c.beta_daily(now + beta::QUIET_FOR + 1).await.unwrap();
+    let (_, v) = t.call("GET", &mine(&kai), None, None).await;
+    assert!(v["programmes"][0]["member"]["pause_at"].is_null(), "away: not warned: {v}");
+
+    // Every decision is in the audit log.
+    let (_, v) = admin_call(&r, "GET", "/api/audit", &cookie, None).await;
+    let events: Vec<&str> = v["events"].as_array().unwrap().iter().filter_map(|x| x["event"].as_str()).collect();
+    for want in ["beta: programme saved", "beta: request approved", "beta: request declined", "beta: member removed"] {
+        assert!(events.contains(&want), "{want}: {v}");
+    }
+}

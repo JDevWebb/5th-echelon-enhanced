@@ -159,6 +159,27 @@ pub fn support_read_message(host: &str, time: i64) -> String {
     format!("5th-echelon/support-read/v1\n{}\n{time}", host_key(host))
 }
 
+/// What a player signs to read their beta state (`GET /v1/beta`) at the coordinator at `host`
+/// (0.5.7's beta programme).
+pub fn beta_read_message(host: &str, time: i64) -> String {
+    format!("5th-echelon/beta-read/v1\n{}\n{time}", host_key(host))
+}
+
+/// What a player signs to ask to join beta `programme` (`POST /v1/beta/<programme>/request`):
+/// when, and a hash of the form's answers exactly as sent (their JSON text), so the signature
+/// can't be moved to other answers, another programme or another coordinator.
+pub fn beta_request_message(host: &str, time: i64, programme: &str, answers: &str) -> String {
+    let answers = base32_encode(&sha256(answers.as_bytes()));
+    format!("5th-echelon/beta-request/v1\n{}\n{time}\n{programme}\n{answers}", host_key(host))
+}
+
+/// What a player signs for one of their own beta actions (`POST /v1/beta/<programme>/<action>`:
+/// `withdraw`, `leave`, `accept`, `away`): when, which programme, which action, and its value
+/// (the away date, or empty).
+pub fn beta_action_message(host: &str, time: i64, programme: &str, action: &str, value: &str) -> String {
+    format!("5th-echelon/beta-action/v1\n{}\n{time}\n{programme}\n{action}\n{value}", host_key(host))
+}
+
 /// The SHA-256 of `data`, for [`support_message`]'s files.
 pub fn digest(data: &[u8]) -> [u8; 32] {
     sha256(data)

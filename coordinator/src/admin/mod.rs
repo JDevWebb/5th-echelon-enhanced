@@ -24,6 +24,7 @@
 //! Caddy); otherwise the connection's, located with DB-IP.
 
 pub mod auth;
+mod beta;
 mod crashes;
 mod inbox;
 mod leaderboards;
@@ -273,6 +274,7 @@ pub fn router(c: Shared) -> Router {
         .route("/live", get(live::live))
         .merge(planning::routes())
         .merge(players::routes())
+        .merge(beta::routes())
         .merge(reports::routes())
         .merge(support::routes())
         .merge(moderation::routes())

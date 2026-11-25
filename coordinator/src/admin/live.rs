@@ -78,6 +78,8 @@ pub enum Event {
     Support,
     /// A chat message was reported, or an admin dealt with one (or with a mute, or the rules).
     Moderation,
+    /// A beta request came or was answered, or a member changed (beta.rs).
+    Beta,
 }
 
 /// The live points kept per server: half an hour of them.
@@ -459,6 +461,12 @@ async fn serve(c: Arc<Coordinator>, mut socket: WebSocket, headers: HeaderMap, c
                 Ok(Event::Moderation) => {
                     dirty = true;
                     if !send(&mut socket, json!({ "type": "moderation" })).await {
+                        return;
+                    }
+                }
+                Ok(Event::Beta) => {
+                    dirty = true;
+                    if !send(&mut socket, json!({ "type": "beta" })).await {
                         return;
                     }
                 }
