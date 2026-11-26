@@ -7149,3 +7149,38 @@ async fn beta_feedback_and_each_builds_logs_and_crashes() {
     let (_, v) = admin_call(&r, "GET", "/api/beta/ded/builds", &cookie, None).await;
     assert_eq!((v["builds"][0]["logs"].as_i64(), v["builds"][0]["crashes"].as_i64()), (Some(1), Some(1)), "{v}");
 }
+
+/// 0.5.7's BP18: a programme's switches, checked, go to its test server with each heartbeat
+/// answer; a server that isn't a beta's gets none.
+#[tokio::test]
+async fn beta_switches_go_to_the_test_server_only() {
+    let t = start("beta-switches").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let b = t.join("server-b").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await.0, StatusCode::OK);
+    for bad in [json!({ "Bad Name": "x" }), json!({ "x": [1] }), json!("not an object")] {
+        assert_eq!(
+            admin_call(&r, "POST", "/api/beta/ded/switches", &cookie, Some(json!({ "switches": bad }))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, v) = admin_call(
+        &r,
+        "POST",
+        "/api/beta/ded/switches",
+        &cookie,
+        Some(json!({ "switches": { "referee": "on", "timeout_s": 30, "strict": true } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let beat = |id: &'static str| json!({ "name": id, "host": id, "listed": true });
+    let (_, v) = t.call("POST", "/v1/heartbeat", Some(&a), Some(beat("server-a"))).await;
+    assert_eq!(v["beta"]["switches"], json!({ "referee": "on", "timeout_s": "30", "strict": "true" }), "{v}");
+    let (_, v) = t.call("POST", "/v1/heartbeat", Some(&b), Some(beat("server-b"))).await;
+    assert!(v["beta"].is_null(), "{v}");
+    let (_, v) = admin_call(&r, "GET", "/api/beta", &cookie, None).await;
+    assert_eq!(v["programmes"][0]["switches"]["referee"], "on");
+}

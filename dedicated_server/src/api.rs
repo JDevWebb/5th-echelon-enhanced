@@ -2610,6 +2610,26 @@ impl Misc for MyMisc {
 
     /// Match hours and stone of up to 16 players by account name (R2): for the names the game
     /// shows. Unknown names are left out.
+    /// A beta's switches for the room starting (BP18), for the dedicated host: noted with the
+    /// room (a session event), so its matches show which switches it ran with.
+    async fn beta_switches(&self, request: Request<misc::BetaSwitchesRequest>) -> Result<Response<misc::BetaSwitchesResponse>, Status> {
+        let user_id = caller(&request)?;
+        let room = request.into_inner().room;
+        let Some((programme, switches)) = crate::beta::gate().switches() else {
+            return Ok(Response::new(misc::BetaSwitchesResponse::default()));
+        };
+        crate::session_events::note(
+            crate::session_events::Who::Id(user_id),
+            "beta_switches",
+            serde_json::json!({ "room": room, "programme": programme, "switches": switches }),
+        );
+        Ok(Response::new(misc::BetaSwitchesResponse {
+            beta: true,
+            programme,
+            switches: switches.into_iter().collect(),
+        }))
+    }
+
     async fn player_hours(&self, request: Request<misc::PlayerHoursRequest>) -> Result<Response<misc::PlayerHoursResponse>, Status> {
         let user_id = caller(&request)?;
         if !crate::rate_limit::polls().check(user_id) {

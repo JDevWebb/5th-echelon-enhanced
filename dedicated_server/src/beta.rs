@@ -31,6 +31,9 @@ struct Kept {
     /// The beta's own files (relative to the game's SYSTEM folder).
     #[serde(default)]
     beta_files: Vec<String>,
+    /// Switches for the host's behaviour (BP18), name -> value.
+    #[serde(default)]
+    switches: std::collections::BTreeMap<String, String>,
 }
 
 pub struct Gate {
@@ -95,6 +98,13 @@ impl Gate {
                 .filter_map(|f| f.as_str().filter(|f| f.len() <= 200).map(String::from))
                 .take(64)
                 .collect(),
+            switches: beta["switches"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.chars().take(32).collect(), v.as_str()?.chars().take(100).collect())))
+                .take(32)
+                .collect(),
         };
         let mut k = self.kept();
         if *k != new {
@@ -109,6 +119,12 @@ impl Gate {
     /// The beta this server is the test server of.
     pub fn programme(&self) -> Option<String> {
         self.kept().programme.clone()
+    }
+
+    /// The beta and its switches (BP18), when this is a beta's test server.
+    pub fn switches(&self) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+        let k = self.kept();
+        k.programme.clone().map(|p| (p, k.switches.clone()))
     }
 
     /// Whether the player with identity `id` (none: an account without one) may play here: an
@@ -195,6 +211,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_betas_server_keeps_its_switches() {
+        let gate = Gate::new(std::env::temp_dir().join(format!("fe-switches-{}.json", std::process::id())));
+        assert_eq!(gate.switches(), None, "not a beta's server: none");
+        gate.note(&json!({ "beta": { "programme": "ded", "members": [], "switches": { "referee": "on", "timeout_s": "30", "bad": 5 } } }));
+        let (programme, s) = gate.switches().unwrap();
+        assert_eq!(programme, "ded");
+        assert_eq!(
+            (s.get("referee").map(String::as_str), s.get("timeout_s").map(String::as_str), s.get("bad")),
+            (Some("on"), Some("30"), None)
+        );
+        gate.note(&json!({}));
+        assert_eq!(gate.switches(), None, "no longer a beta's server: none");
+    }
 
     #[test]
     fn a_betas_server_lets_in_its_members_only() {

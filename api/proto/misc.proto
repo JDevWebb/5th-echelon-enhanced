@@ -37,6 +37,9 @@ service Misc {
     // Match hours and stone of up to 16 players by account name, for the names the game shows
     // (lists, scoreboard, HUD). Unknown names are left out.
     rpc PlayerHours(PlayerHoursRequest) returns (PlayerHoursResponse);
+    // A beta's test server only (0.5.7's BP18): the switches for the host's behaviour, read by
+    // the dedicated host at each room's start. Noted with the room, so its matches show them.
+    rpc BetaSwitches(BetaSwitchesRequest) returns (BetaSwitchesResponse);
     // Reports a player they're playing or just played with to the network's admins, with the
     // match and the server's log of it (F5). Limited as feedback is, and once a player a while.
     rpc ReportPlayer(ReportPlayerRequest) returns (ReportResponse);
@@ -196,6 +199,17 @@ message PlayerHours {
     string name = 1;    // as stored (the account's own spelling)
     uint32 hours = 2;   // whole hours in matches, rounded down
     string stone = 3;   // "Quartz" .. "Diamond"
+}
+
+message BetaSwitchesRequest {
+    // The room starting (the game session's id).
+    uint32 room = 1;
+}
+message BetaSwitchesResponse {
+    // False on a server that isn't a beta's test server: no switches.
+    bool beta = 1;
+    string programme = 2;
+    map<string, string> switches = 3;
 }
 
 message MatchPlayersRequest {}

@@ -139,6 +139,36 @@ impl Programme {
     }
 }
 
+/// The most switches a programme has (BP18), and their names' and values' lengths.
+pub const MAX_SWITCHES: usize = 32;
+
+/// Checks switches as an admin sent them (BP18): an object of names (`a-z`, digits, `_`, at
+/// most 32) to strings (at most 100 printable characters); numbers and true/false are taken as
+/// their text. The checked object, or why not.
+pub fn check_switches(v: &Value) -> Result<serde_json::Map<String, Value>, &'static str> {
+    let Some(o) = v.as_object() else { return Err("Switches are names and values.") };
+    if o.len() > MAX_SWITCHES {
+        return Err("At most 32 switches.");
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in o {
+        if !(1..=32).contains(&k.len()) || !k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
+            return Err("A switch's name is up to 32 lowercase letters, digits and _.");
+        }
+        let text = match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return Err("A switch's value is text, a number, or true or false."),
+        };
+        if !crate::reports::printable(&text, 100, false) {
+            return Err("A switch's value is at most 100 printable characters.");
+        }
+        out.insert(k.clone(), json!(text));
+    }
+    Ok(out)
+}
+
 /// The longest feedback (BP7).
 pub const MAX_FEEDBACK: usize = 2000;
 
@@ -535,6 +565,16 @@ impl Coordinator {
             json!({ "found": true, "identity": identity, "name": name.unwrap_or_default(), "state": state.unwrap_or_default(),
                    "build": build, "path": path, "handed_out": made_at }),
         )
+    }
+
+    /// Sets a programme's switches (BP18). False: no such programme.
+    pub(crate) async fn beta_set_switches(&self, programme: &str, switches: &serde_json::Map<String, Value>) -> sqlx::Result<bool> {
+        let done = sqlx::query("UPDATE beta_programmes SET switches = ? WHERE id = ?")
+            .bind(Value::Object(switches.clone()).to_string())
+            .bind(programme)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// A member's feedback on `build` (BP7). `Err` with why it isn't taken.
@@ -985,11 +1025,12 @@ impl Coordinator {
     /// may sign in there), and the members online on it are noted as seen (BP19's activity).
     /// `None` for any other server.
     pub(crate) async fn beta_pulse(&self, server: &str, online: &[String], now: i64) -> sqlx::Result<Option<Value>> {
-        let programme: Option<(String, String)> = sqlx::query_as("SELECT id, state FROM beta_programmes WHERE server_id = ? AND state != 'ended' LIMIT 1")
+        let programme: Option<(String, String, String)> = sqlx::query_as("SELECT id, state, switches FROM beta_programmes WHERE server_id = ? AND state != 'ended' LIMIT 1")
             .bind(server)
             .fetch_optional(&self.pool)
             .await?;
-        let Some((programme, _)) = programme else { return Ok(None) };
+        let Some((programme, _, switches)) = programme else { return Ok(None) };
+        let switches: Value = serde_json::from_str(&switches).unwrap_or_else(|_| json!({}));
         for identity in online.iter().take(10_000) {
             sqlx::query("UPDATE beta_members SET last_seen = ?, warned_at = NULL WHERE programme = ? AND identity = ? AND state = 'active'")
                 .bind(now)
@@ -1012,7 +1053,7 @@ impl Coordinator {
         let game_files: Vec<Value> = m.iter().flat_map(|m| &m.game_files).map(|g| json!({ "name": g.name, "sha256": g.sha256 })).collect();
         let beta_files: Vec<&str> = m.iter().flat_map(|m| &m.files).filter_map(|f| f.path.strip_prefix(hooks_config::beta::SYSTEM)).collect();
         Ok(Some(
-            json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files }),
+            json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files, "switches": switches }),
         ))
     }
 
@@ -1071,8 +1112,8 @@ impl Coordinator {
 
     /// The admin's overview: each programme with its counts.
     pub(crate) async fn beta_overview(&self) -> sqlx::Result<Value> {
-        let rows: Vec<(String, String, String, String, i64, Option<String>, i64, i64, i64, i64)> = sqlx::query_as(
-            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id,
+        let rows: Vec<(String, String, String, String, i64, Option<String>, String, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id, p.switches,
                 (SELECT COUNT(*) FROM beta_members m WHERE m.programme = p.id AND m.state = 'active'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'pending'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'waiting'),
@@ -1086,8 +1127,9 @@ impl Coordinator {
             .await?;
         let programmes: Vec<Value> = rows
             .into_iter()
-            .map(|(id, name, description, state, capacity, server_id, active, pending, waiting, offered)| {
+            .map(|(id, name, description, state, capacity, server_id, switches, active, pending, waiting, offered)| {
                 json!({ "id": id, "name": name, "description": description, "state": state, "capacity": capacity, "server_id": server_id,
+                        "switches": serde_json::from_str::<Value>(&switches).unwrap_or_else(|_| json!({})),
                         "active": active, "pending": pending, "waiting": waiting, "offered": offered,
                         "feedback": feedback.iter().find(|(p, _)| *p == id).map_or(0, |f| f.1) })
             })

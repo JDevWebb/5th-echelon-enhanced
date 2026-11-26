@@ -40,6 +40,15 @@
         <span class="small muted">{{ saved }}</span>
       </div>
     </form>
+    <form v-if="pid !== NEW" class="settings" @submit.prevent="saveSwitches">
+      <label class="wide">Switches for the test server's host, one <span class="mono">name = value</span> a line (read at each room's start; noted with its matches)
+        <textarea v-model="switchText" rows="3" placeholder="referee = on&#10;timeout_s = 30" />
+      </label>
+      <div class="row">
+        <button class="small" type="submit" :disabled="busy">Save switches</button>
+        <span class="small muted">{{ switchesSaved }}</span>
+      </div>
+    </form>
   </section>
 
   <div v-if="pid && pid !== NEW" class="grid split">
@@ -222,6 +231,8 @@ const error = ref('');
 const saved = ref('');
 const form = reactive({ id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
 const builds = ref([]);
+const switchText = ref('');
+const switchesSaved = ref('');
 const feedback = ref(null);
 const ffilter = ref('open');
 const answers = reactive({});
@@ -242,6 +253,8 @@ function pick(id) {
   pid.value = id;
   saved.value = '';
   const p = programmes.value.find(x => x.id === id);
+  switchText.value = Object.entries(p?.switches || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+  switchesSaved.value = '';
   Object.assign(form, p ? { id: p.id, name: p.name, description: p.description, state: p.state, capacity: p.capacity, server_id: p.server_id || '' } : { id: '', name: '', description: '', state: 'closed', capacity: 20, server_id: '' });
   loadLists();
 }
@@ -284,6 +297,17 @@ const save = () =>
     await api('POST', '/beta/programmes', { ...form, server_id: form.server_id || null });
     saved.value = 'Saved.';
     if (pid.value === NEW) pid.value = form.id;
+  });
+// BP18: `name = value` lines to the programme's switches.
+const saveSwitches = () =>
+  run(async () => {
+    const switches = {};
+    for (const line of switchText.value.split('\n')) {
+      const [k, ...rest] = line.split('=');
+      if (k && k.trim()) switches[k.trim()] = rest.join('=').trim();
+    }
+    await api('POST', `/beta/${encodeURIComponent(pid.value)}/switches`, { switches });
+    switchesSaved.value = 'Saved: the test server has them within a minute.';
   });
 const decide = (q, approve) =>
   run(async () => {

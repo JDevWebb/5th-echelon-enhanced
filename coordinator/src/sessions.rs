@@ -78,6 +78,7 @@ const KINDS: &[&str] = &[
     "oversized",
     "round_result",
     "profile",
+    "beta_switches",
 ];
 
 /// How long after a relay drop a player leaving their match counts as dropping out, and

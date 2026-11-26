@@ -16,6 +16,8 @@
 //!   beta key; a higher build than any before).
 //! * `POST /api/beta/<programme>/builds/<build>` `{retired}`: retires one, or hands it out again.
 //! * `POST /api/beta/<programme>/trace` `{mark}`: who a leaked file's mark names (BP23).
+//! * `POST /api/beta/<programme>/switches` `{switches: {name: value}}`: its test server's
+//!   switches (BP18).
 //! * `GET /api/beta/<programme>/feedback?state=`: members' feedback (BP7), newest first.
 //! * `POST /api/beta/feedback/<id>` `{state, answer}`: answers it (in the player's Support
 //!   conversation) or marks it open or resolved.
@@ -56,6 +58,40 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/trace", post(trace))
         .route("/beta/{programme}/feedback", get(feedback))
         .route("/beta/feedback/{id}", post(handle_feedback))
+        .route("/beta/{programme}/switches", post(set_switches))
+}
+
+/// Sets a programme's switches for its test server's host (BP18). Audited with what they are.
+async fn set_switches(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path(programme): Path<String>,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let switches = match beta::check_switches(&v["switches"]) {
+        Ok(sw) => sw,
+        Err(why) => return fail(StatusCode::BAD_REQUEST, why),
+    };
+    match c.beta_set_switches(&programme, &switches).await {
+        Ok(true) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: switches set",
+                &format!("{programme}: {}", serde_json::Value::Object(switches.clone())),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "switches": switches }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such beta."),
+        Err(e) => internal(e),
+    }
 }
 
 #[derive(Deserialize)]
