@@ -7663,3 +7663,101 @@ async fn release_candidates_play_live_for_their_testers_and_testers_are_credited
     assert_eq!(t.call("POST", "/v1/beta/rc/badge", None, Some(badge(0))).await.0, StatusCode::OK);
     assert!(t.c.beta_testers().await.is_empty());
 }
+
+/// Home (the admin redesign): each day's players, play time, new players, crashes and joins;
+/// the last day's fair-play signals and crash places; and the search box finds a player, their
+/// report and a crash place.
+#[tokio::test]
+async fn home_shows_the_network_day_by_day_and_search_finds_across_kinds() {
+    let t = start("admin-home").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let _a = t.join("server-a").await;
+    sqlx::query("INSERT INTO players (server_id, id, name, updated_at) VALUES ('server-a', 7, 'Oni', 0)")
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let now = identity::now();
+    let today = now - now.rem_euclid(86_400);
+    for (server, day, player, minutes) in [("server-a", today, "7", 30), ("server-a", today, "8", 10), ("server-a", today - 86_400, "7", 5)] {
+        sqlx::query("INSERT INTO daily_players (server_id, day, player, minutes) VALUES (?, ?, ?, ?)")
+            .bind(server)
+            .bind(day)
+            .bind(player)
+            .bind(minutes)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO first_seen (server_id, player, day) VALUES ('server-a', '8', ?)")
+        .bind(today)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let at = now - 60;
+    for (id, name, kind, detail) in [
+        (1, "Oni", "crash", r#"{"place":"Blacklist_DX11_game.exe+0x113582"}"#),
+        (2, "Oni", "join", r#"{"room_kind":"match"}"#),
+        (3, "Tank", "join", r#"{"room_kind":"match","via":"migration"}"#),
+        (4, "Tank", "join_failed", r#"{"room_kind":"match","code":"0xb08a1a05"}"#),
+        (5, "Tank", "join_failed", r#"{"room_kind":"match","code":"0xcf964066"}"#),
+        (6, "Oni", "fair_play", r#"{"check":"weapon"}"#),
+        (7, "Tank", "fair_play", r#"{"check":"weapon"}"#),
+        (8, "Kai", "signin_refused", r#"{"reason":"outdated"}"#),
+    ] {
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, ?, ?, ?)")
+            .bind(id)
+            .bind(at)
+            .bind(at)
+            .bind(name)
+            .bind(kind)
+            .bind(detail)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let (status, v) = admin_call(&r, "GET", "/api/home?days=2", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let days = v["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(
+        (days[0]["day"].as_i64(), days[0]["players"].as_i64(), days[0]["minutes"].as_i64()),
+        (Some(today - 86_400), Some(1), Some(5))
+    );
+    let d = &days[1];
+    assert_eq!(
+        (d["players"].as_i64(), d["minutes"].as_i64(), d["new_players"].as_i64()),
+        (Some(2), Some(40), Some(1)),
+        "{d}"
+    );
+    assert_eq!((d["crashes"].as_i64(), d["crash_players"].as_i64()), (Some(1), Some(1)), "{d}");
+    // A host migration's join and the game's own refusal (full) aren't counted.
+    assert_eq!((d["joined"].as_i64(), d["join_failed"].as_i64()), (Some(1), Some(1)), "{d}");
+    assert_eq!(v["fair_play"], json!([{ "check": "weapon", "count": 2, "players": 2 }]));
+    assert_eq!(v["crash_places"][0]["place"], "Blacklist_DX11_game.exe+0x113582");
+    assert_eq!((v["outdated"]["refused"].as_i64(), v["outdated"]["not_back"].as_i64()), (Some(1), Some(1)));
+
+    // The search box: the player, a report by them, a crash place (by its place or the player).
+    sqlx::query(
+        "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log)
+         VALUES ('r1', 'server-a', ?, ?, 7, 'Oni', '[\"lag\"]', '[]', '{}', '{}', 'nobody could spawn', '')",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(&t.c.pool)
+    .await
+    .unwrap();
+    // The player's page has the reports they sent.
+    let (_, v) = admin_call(&r, "GET", "/api/players/server-a/7", &cookie, None).await;
+    assert_eq!(v["reports_sent"][0]["id"], "r1", "{v}");
+    let (status, v) = admin_call(&r, "GET", "/api/search?q=oni", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["players"][0]["name"], "Oni", "{v}");
+    assert_eq!(v["reports"][0]["id"], "r1");
+    assert_eq!(v["crashes"][0]["place"], "Blacklist_DX11_game.exe+0x113582");
+    let (_, v) = admin_call(&r, "GET", "/api/search?q=0x113582", &cookie, None).await;
+    assert_eq!(v["crashes"].as_array().map(Vec::len), Some(1), "{v}");
+    assert!(v["players"].as_array().unwrap().is_empty());
+    let (_, v) = admin_call(&r, "GET", "/api/search?q=%25", &cookie, None).await;
+    assert!(v["reports"].as_array().unwrap().is_empty(), "% is itself, not everything: {v}");
+}

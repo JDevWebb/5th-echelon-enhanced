@@ -26,6 +26,7 @@
 pub mod auth;
 mod beta;
 mod crashes;
+mod home;
 mod inbox;
 mod leaderboards;
 pub mod live;
@@ -282,6 +283,7 @@ pub fn router(c: Shared) -> Router {
         .merge(crashes::routes())
         .merge(matches::routes())
         .merge(inbox::routes())
+        .merge(home::routes())
         .merge(recordings::routes())
         .merge(leaderboards::routes());
     Router::new()

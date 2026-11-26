@@ -1,0 +1,268 @@
+//! The admin UI's Home and its search (0.5.7's admin redesign).
+//!
+//! * `GET /api/home?days=N` (1 to 30, default 10): the network day by day (players, play time,
+//!   new players, crashes and the players they hit, joins into matches that worked or failed),
+//!   the last 24 hours' fair-play signals by check and crash places, and the launchers refused
+//!   as outdated that haven't signed in since. Kept a minute: Home is opened often, and the
+//!   coordinator shares its machine with a game server. The live numbers (who's online, the
+//!   servers, what's waiting) come from `/api/live` as before.
+//! * `GET /api/search?q=`: players (as the Players page finds them), reports, support
+//!   conversations and crash places matching `q`, a few of each, for the search box (Ctrl+K).
+
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
+
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::Response;
+use axum::routing::get;
+use axum::Extension;
+use axum::Router;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+
+use super::internal;
+use super::ok;
+use super::Client;
+use super::Shared;
+use crate::players;
+use crate::Coordinator;
+
+/// How long Home's numbers are kept before they're read again.
+const KEPT_FOR: Duration = Duration::from_secs(60);
+/// The most days Home shows.
+const MOST_DAYS: i64 = 30;
+/// Results of each kind the search gives.
+const FOUND: usize = 5;
+/// The most characters searched for.
+const LONGEST_QUERY: usize = 64;
+
+pub(super) fn routes() -> Router<Shared> {
+    Router::new().route("/home", get(home)).route("/search", get(search))
+}
+
+#[derive(Deserialize)]
+struct HomeQuery {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+async fn home(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Query(q): Query<HomeQuery>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    let days = q.days.unwrap_or(10).clamp(1, MOST_DAYS);
+    static KEPT: Mutex<Option<(Instant, i64, Value)>> = Mutex::new(None);
+    if let Some((_, _, v)) = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, d, _)| *d == days && at.elapsed() < KEPT_FOR)
+    {
+        return ok(v.clone());
+    }
+    match c.home(days, identity::now()).await {
+        Ok(v) => {
+            *KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), days, v.clone()));
+            ok(v)
+        }
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+async fn search(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Query(q): Query<SearchQuery>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    let text: String = q.q.trim().chars().take(LONGEST_QUERY).collect();
+    if text.is_empty() {
+        return ok(json!({ "players": [], "reports": [], "support": [], "crashes": [] }));
+    }
+    c.admin_search(&text).await.map_or_else(internal, ok)
+}
+
+/// `%text%` for LIKE, its wildcards taken as themselves (with `ESCAPE '\'`).
+fn like(text: &str) -> String {
+    format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
+}
+
+impl Coordinator {
+    /// Home's numbers for the last `days` days to `now` (see the module's notes).
+    pub(crate) async fn home(&self, days: i64, now: i64) -> sqlx::Result<Value> {
+        let today = now - now.rem_euclid(86_400);
+        let since = today - (days - 1) * 86_400;
+        let day_of = |at: i64| at - at.rem_euclid(86_400);
+
+        // Players and play time each day (all servers; one person on two servers counts twice,
+        // as the Players page counts accounts), and new players.
+        let played: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT day, COUNT(DISTINCT player), COALESCE(SUM(minutes), 0) FROM daily_players WHERE day >= ? GROUP BY day ORDER BY day")
+                .bind(since)
+                .fetch_all(&self.pool)
+                .await?;
+        let new: Vec<(i64, i64)> = sqlx::query_as("SELECT day, COUNT(*) FROM first_seen WHERE day >= ? GROUP BY day")
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await?;
+        // Crashes, and the players they hit.
+        let crashes: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT at - (at % 86400) AS d, COALESCE(SUM(count), 0), COUNT(DISTINCT COALESCE(name, server_id || ':' || player))
+               FROM session_events WHERE kind = 'crash' AND at >= ? GROUP BY d",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        // Joins into matches: the ones that got in (not a host migration's) and the ones that
+        // failed to connect (CONNECTION_FAILED, the add-on's "never got in"; not the game's own
+        // room), as scripts/join-stats.sh counts them.
+        let joins: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT at - (at % 86400) AS d,
+                    SUM(kind = 'join'), SUM(kind = 'join_failed')
+               FROM session_events
+              WHERE at >= ? AND kind IN ('join', 'join_failed') AND json_extract(detail, '$.room_kind') = 'match'
+                AND ((kind = 'join' AND COALESCE(json_extract(detail, '$.via'), '') <> 'migration')
+                  OR (kind = 'join_failed' AND json_extract(detail, '$.code') IN ('0xb08a1a05', '0x00000000')
+                      AND COALESCE(json_extract(detail, '$.own'), 0) = 0))
+              GROUP BY d",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        let series: Vec<Value> = (0..days)
+            .map(|i| {
+                let day = since + i * 86_400;
+                let (players, minutes) = played.iter().find(|(d, ..)| *d == day).map_or((0, 0), |(_, p, m)| (*p, *m));
+                let new_players = new.iter().find(|(d, _)| *d == day).map_or(0, |(_, n)| *n);
+                let (crash_count, crash_players) = crashes.iter().find(|(d, ..)| *d == day).map_or((0, 0), |(_, c, p)| (*c, *p));
+                let (joined, failed) = joins.iter().find(|(d, ..)| *d == day).map_or((0, 0), |(_, j, f)| (*j, *f));
+                json!({
+                    "day": day, "players": players, "minutes": minutes, "new_players": new_players,
+                    "crashes": crash_count, "crash_players": crash_players, "joined": joined, "join_failed": failed,
+                })
+            })
+            .collect();
+
+        // The last 24 hours.
+        let day_ago = now - 86_400;
+        let fair_play: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT COALESCE(json_extract(detail, '$.check'), '?') AS c, COALESCE(SUM(count), 0), COUNT(DISTINCT name)
+               FROM session_events WHERE kind = 'fair_play' AND at >= ? GROUP BY c ORDER BY 2 DESC",
+        )
+        .bind(day_ago)
+        .fetch_all(&self.pool)
+        .await?;
+        let crash_places: Vec<(String, i64, i64, String)> = sqlx::query_as(
+            "SELECT COALESCE(json_extract(detail, '$.place'), '?') AS p, COALESCE(SUM(count), 0), COUNT(DISTINCT name),
+                    COALESCE(group_concat(DISTINCT name), '')
+               FROM session_events WHERE kind = 'crash' AND at >= ? GROUP BY p ORDER BY 2 DESC LIMIT 5",
+        )
+        .bind(day_ago)
+        .fetch_all(&self.pool)
+        .await?;
+        // Launchers and games refused as outdated, and of those, the ones not signed in since.
+        let (outdated, still_out): (i64, i64) = sqlx::query_as(
+            "WITH r AS (SELECT name, MAX(last_at) AS last FROM session_events
+                         WHERE kind = 'signin_refused' AND json_extract(detail, '$.reason') = 'outdated' AND at >= ?1 AND name IS NOT NULL
+                         GROUP BY name)
+             SELECT COUNT(*), COALESCE(SUM(NOT EXISTS (SELECT 1 FROM session_events s
+                                                        WHERE s.kind = 'signin' AND s.at > r.last AND s.at >= ?1 AND s.name = r.name)), 0)
+               FROM r",
+        )
+        .bind(day_ago)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(json!({
+            "now": now,
+            "today": day_of(now),
+            "days": series,
+            "fair_play": fair_play.into_iter().map(|(check, n, players)| json!({ "check": check, "count": n, "players": players })).collect::<Vec<_>>(),
+            "crash_places": crash_places
+                .into_iter()
+                .map(|(place, n, players, names)| json!({
+                    "place": place, "count": n, "players": players,
+                    "names": names.split(',').filter(|n| !n.is_empty()).take(3).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+            "outdated": { "refused": outdated, "not_back": still_out },
+        }))
+    }
+
+    /// The search box's results for `text` (see the module's notes).
+    pub(crate) async fn admin_search(&self, text: &str) -> sqlx::Result<Value> {
+        let found = self
+            .player_list(&players::ListQuery {
+                q: text.to_string(),
+                server: String::new(),
+                online: String::new(),
+                banned: String::new(),
+                sort: String::new(),
+                page: 0,
+            })
+            .await?;
+        let players: Vec<Value> = found["players"].as_array().into_iter().flatten().take(FOUND).cloned().collect();
+        let pattern = like(text);
+        let reports: Vec<(String, i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, created_at, player_name, comment, status, problems FROM player_reports
+              WHERE player_name LIKE ?1 ESCAPE '\\' OR comment LIKE ?1 ESCAPE '\\' OR id = ?2
+              ORDER BY created_at DESC LIMIT ?3",
+        )
+        .bind(&pattern)
+        .bind(text)
+        .bind(i64::try_from(FOUND).unwrap_or(5))
+        .fetch_all(&self.pool)
+        .await?;
+        let support: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT identity, name, status, updated_at FROM support_threads
+              WHERE name LIKE ?1 ESCAPE '\\' OR identity = ?2
+                 OR identity IN (SELECT identity FROM support_messages WHERE body LIKE ?1 ESCAPE '\\' ORDER BY id DESC LIMIT 50)
+              ORDER BY updated_at DESC LIMIT ?3",
+        )
+        .bind(&pattern)
+        .bind(text)
+        .bind(i64::try_from(FOUND).unwrap_or(5))
+        .fetch_all(&self.pool)
+        .await?;
+        // Crash places of the last 30 days whose place or player matches.
+        let crashes: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT COALESCE(json_extract(detail, '$.place'), '?') AS p, COALESCE(SUM(count), 0), COUNT(DISTINCT name), MAX(at)
+               FROM session_events
+              WHERE kind = 'crash' AND at >= ?2
+                AND (json_extract(detail, '$.place') LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\')
+              GROUP BY p ORDER BY 4 DESC LIMIT ?3",
+        )
+        .bind(&pattern)
+        .bind(identity::now() - 30 * 86_400)
+        .bind(i64::try_from(FOUND).unwrap_or(5))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(json!({
+            "players": players,
+            "reports": reports
+                .into_iter()
+                .map(|(id, at, name, comment, status, problems)| json!({
+                    "id": id, "at": at, "name": name, "status": status,
+                    "comment": comment.chars().take(140).collect::<String>(),
+                    "problems": serde_json::from_str::<Value>(&problems).unwrap_or(Value::Null),
+                }))
+                .collect::<Vec<_>>(),
+            "support": support
+                .into_iter()
+                .map(|(identity, name, status, at)| json!({ "identity": identity, "name": name, "status": status, "at": at }))
+                .collect::<Vec<_>>(),
+            "crashes": crashes
+                .into_iter()
+                .map(|(place, n, players, last)| json!({ "place": place, "count": n, "players": players, "last": last }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+}

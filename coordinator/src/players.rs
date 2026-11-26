@@ -817,12 +817,36 @@ impl Coordinator {
             "fair_play": self.fair_play_reports(server, id, now).await?,
             // May play while a maintenance window closes their server (0.5.2).
             "tester": self.is_maintenance_tester(server, id).await?,
+            // The reports they sent us, newest first (the admin redesign: their page has them).
+            "reports_sent": self.reports_sent(server, id).await?,
             "mutes": mutes.into_iter().map(|(room, until, by, reason, at)| json!({ "room": room, "until": until, "by": by, "reason": reason, "at": at })).collect::<Vec<_>>(),
             "actions": actions.into_iter().map(|(aid, kind, args, by, at, status, message, done)| json!({
                 "id": aid, "kind": kind, "args": serde_json::from_str::<Value>(&args).unwrap_or_default(), "created_by": by,
                 "created_at": at, "status": status, "message": message, "done_at": done,
             })).collect::<Vec<_>>(),
         })))
+    }
+
+    /// The reports `server`'s player `id` sent, the latest 20: what they said and where it is.
+    async fn reports_sent(&self, server: &str, id: i64) -> sqlx::Result<Vec<Value>> {
+        let rows: Vec<(String, i64, Option<String>, String, String, String)> = sqlx::query_as(
+            "SELECT id, created_at, rating, problems, comment, status FROM player_reports
+              WHERE server_id = ? AND player_id = ? ORDER BY created_at DESC LIMIT 20",
+        )
+        .bind(server)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(rid, at, rating, problems, comment, status)| {
+                json!({
+                    "id": rid, "at": at, "rating": rating, "status": status,
+                    "problems": serde_json::from_str::<Value>(&problems).unwrap_or(Value::Null),
+                    "comment": comment.chars().take(200).collect::<String>(),
+                })
+            })
+            .collect())
     }
 
     /// The add-on's own fair-play reports for a player (their `fair_play` session events of the
