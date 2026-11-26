@@ -1,7 +1,7 @@
 //! The launcher keeping itself up to date (the egui launcher's, through the shared updater):
 //! a newer release looked for at start and every 4 hours (not in a development build), offered
 //! in a banner, and installed when the player says (the launcher replaces itself and restarts).
-//! A server refusing this launcher as outdated looks at once, and offers it again after Later.
+//! A server refusing this launcher as outdated looks at once and installs it (once a run).
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -122,14 +122,31 @@ fn check(app: &tauri::AppHandle, shown: Option<(launcher::activity::Handle, bool
     changed(app);
 }
 
-/// A server refused this launcher as outdated: look at once, and offer it again after Later.
+/// A server refused this launcher as outdated: look at once and install it, as the checklist's
+/// Update does. Once a run, and not while the game runs or another tool manages the install:
+/// then the banner offers it (again after Later). The banner alone kept a fifth of the players
+/// it refused out for the day after 0.5.6 came out (16 of 73: the coordinator, 26 Nov).
 pub fn outdated(app: &tauri::AppHandle) {
+    static INSTALLED_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if updater::is_dev_build() {
         return;
     }
     app.state::<Update>().lock().later = false;
+    let managed = app.state::<Launcher>().lock().game.as_ref().is_some_and(|g| g.managed.is_some());
+    let install = !managed && !setup::game::game_running() && !INSTALLED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed);
     let app = app.clone();
-    std::thread::spawn(move || check(&app, None));
+    std::thread::spawn(move || {
+        if install {
+            let activity = app
+                .state::<Launcher>()
+                .lock()
+                .notices
+                .start_with(notifier(&app), "This server needs a newer launcher: updating");
+            check(&app, Some((activity, true)));
+        } else {
+            check(&app, None);
+        }
+    });
 }
 
 /// The banner: a newer release, unless the player said Later or another tool manages the
