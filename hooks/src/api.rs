@@ -31,6 +31,7 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::instrument;
+use tracing::warn;
 
 static TOKEN: Mutex<Option<MetadataValue<Ascii>>> = Mutex::new(None);
 /// One sign-in again at a time: every thread whose call the server refused would otherwise
@@ -630,6 +631,12 @@ async fn login_async(username: &str, password: &str) -> Result<(), Error> {
         return Err(e);
     }
     let mut client = connect!(UsersClient);
+    // The game's files, hashed (D0): waited for, as a sign-in without them stands for the game
+    // (a beta's server refuses a game that didn't say them).
+    let files = crate::file_check::ready(crate::file_check::WAIT).await;
+    if files.is_none() {
+        warn!("Signing in without the game's files: not read yet");
+    }
 
     let request = tonic::Request::new(LoginRequest {
         username: String::from(username),
@@ -654,8 +661,8 @@ async fn login_async(username: &str, password: &str) -> Result<(), Error> {
         nat_key: crate::hooks::nat::session_key().public_key().to_vec(),
         graphics: crate::overlay::Engine::detect().map(crate::overlay::Engine::name).unwrap_or_default().into(),
         nat_off: crate::hooks::nat::is_off(),
-        // The game's files, once hashed (D0, report only); a sign-in before then goes without.
-        files: crate::file_check::files()
+        // The game's files, hashed (D0).
+        files: files
             .map(|f| {
                 f.hashed
                     .iter()
@@ -667,7 +674,7 @@ async fn login_async(username: &str, password: &str) -> Result<(), Error> {
                     .collect()
             })
             .unwrap_or_default(),
-        other_files: crate::file_check::files().map(|f| f.others.clone()).unwrap_or_default(),
+        other_files: files.map(|f| f.others.clone()).unwrap_or_default(),
         // The launcher's pings to the relays (G3: the matchmaking server's estimate of how far
         // apart two players are).
         relay_pings: crate::hooks::nat::relay_pings()
