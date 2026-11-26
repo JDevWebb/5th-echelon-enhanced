@@ -237,38 +237,37 @@ fn read_all(f: &Found) -> BTreeMap<String, u32> {
     out
 }
 
-/// FN: weapons whose own archetype turns a switch on (the game's, not a cheat's): by the
-/// weapon's class name, the switches it has on by design. Filled from the gamebox's `firing`
-/// test command and the notes' weapon names (0.5.6's FN: `m_bUnlimitedAmmo on 1 weapon` was a
-/// third of all players in SvM).
-const STOCK_SWITCHES: &[(&str, &[&str])] = &[];
-
-/// The class name of the weapon a firing component belongs to (its outer's class), if readable.
-fn weapon_class(component: usize) -> Option<String> {
+/// The weapon a firing component belongs to (its outer), when it's one a character holds in
+/// this match ([`crate::pawns::live_weapons`]). 0.5.6's notes named the rest: `Package`,
+/// `ByteProperty`, `None`, `LocID_…`, meshes. Those were components whose outer isn't a weapon
+/// in play (the archetypes' templates in their packages, and whatever else is of the class),
+/// and `kind_name` read a weapon's fields on them (FN, 26 Nov: a note for half of all players).
+fn held_weapon(component: usize, held: &[usize]) -> Option<usize> {
     let outer = read_u32(component + 0x18).filter(|o| *o != 0)? as usize;
-    crate::round_state::kind_name(outer)
+    held.contains(&outer).then_some(outer)
 }
 
-/// Whether `weapon` (a class name) has `switch` on by design ([`STOCK_SWITCHES`]).
-fn stock(weapon: &str, switch: &str) -> bool {
-    STOCK_SWITCHES.iter().any(|(w, on)| w.eq_ignore_ascii_case(weapon) && on.contains(&switch))
-}
-
-/// W2: the live weapons with a switch on (stock ones left out), by switch: the weapons' classes.
+/// W2: the switches on the firing components of weapons characters hold, alive, by switch:
+/// the weapons' archetype names.
 fn switches_on(f: &Found) -> BTreeMap<&'static str, Vec<String>> {
     let mut on: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let Some((class, switches)) = &f.firing else { return on };
+    let held = crate::pawns::live_weapons();
+    if held.is_empty() {
+        return on;
+    }
     crate::round_state::each_object(|o| {
-        if !crate::round_state::of_class(o, *class) {
+        if !crate::round_state::of_class(o, *class) || !crate::round_state::alive(o) {
             return;
         }
-        let mut weapon: Option<String> = None;
-        for (name, offset, mask) in switches {
+        let Some(weapon) = held_weapon(o, &held) else { return };
+        let mut name: Option<String> = None;
+        for (switch, offset, mask) in switches {
             if read_u32(o + usize::from(*offset)).is_some_and(|w| w & mask != 0) {
-                let w = weapon.get_or_insert_with(|| weapon_class(o).unwrap_or_else(|| String::from("?"))).clone();
-                if !stock(&w, name) {
-                    on.entry(*name).or_default().push(w);
-                }
+                let n = name
+                    .get_or_insert_with(|| crate::round_state::kind_name(weapon).unwrap_or_else(|| String::from("?")))
+                    .clone();
+                on.entry(*switch).or_default().push(n);
             }
         }
     });
@@ -285,9 +284,9 @@ fn said(switch: &str, weapons: &[String]) -> String {
     format!("{switch} on {n} weapon{} ({})", if n == 1 { "" } else { "s" }, names.join(", "))
 }
 
-/// W2, each minute in a match: a live weapon with a cheat switch on is told the server once a
-/// match (`fair_play`, check `weapon`). Report only: a stock weapon or gadget that turns one on
-/// would show here first.
+/// W2, each minute in a match: a weapon a character holds with a cheat switch on is told the
+/// server once a match (`fair_play`, check `weapon`). Report only: a stock weapon or gadget that
+/// turns one on would show here first, by its archetype's name.
 pub fn check_switches(under_way: bool) {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !under_way {
@@ -422,6 +421,5 @@ mod tests {
             said("m_bUnlimitedAmmo", &["EWeaponB".into(), "EWeaponA".into(), "EWeaponB".into()]),
             "m_bUnlimitedAmmo on 3 weapons (EWeaponA, EWeaponB)"
         );
-        assert!(!stock("EWeaponA", "m_bUnlimitedAmmo"), "nothing stock until the gamebox names it");
     }
 }
