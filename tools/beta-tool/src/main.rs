@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! beta-tool manifest <folder> --programme <id> --build <n> --version <label> --domain <host>
-//!     [--notes <text>] [--game-files <game SYSTEM folder>] [--setting Name=value ...] [--no-slot]
+//!     [--notes <text>] [--game-files <game SYSTEM folder>] [--known-hashes <file>]
+//!     [--setting Name=value ...] [--no-slot]
 //!     [--out manifest.json]
 //! beta-tool upload <folder> <manifest.json>
 //! ```
@@ -13,7 +14,8 @@
 //! slot zeroed. A `dedicated` build must have exactly one slot, unless `--no-slot` says it's
 //! meant to go unmarked. `--game-files` hashes the original game files the add-on's own file
 //! check hashes (`hooks_config::game_files`), from a game folder: the hashes only, never the
-//! files. `--setting` adds a signed setting the launcher writes in beta mode (`true`/`false`,
+//! files. `--known-hashes` adds other stores' builds of those files (`name sha256` lines).
+//! `--setting` adds a signed setting the launcher writes in beta mode (`true`/`false`,
 //! numbers, text, or a comma list in `[...]`). The manifest is written for `scripts/sign-beta.sh`.
 //!
 //! **upload:** checks every file in `<folder>` against the signed manifest (size and hash, slot
@@ -68,6 +70,8 @@ struct ManifestArgs {
     domain: String,
     notes: String,
     game_files: Option<PathBuf>,
+    /// `name sha256` lines: more original hashes of a game file (another store's build).
+    known_hashes: Option<PathBuf>,
     settings: Vec<(String, String)>,
     no_slot: bool,
     out: PathBuf,
@@ -84,6 +88,7 @@ fn parse_manifest_args(args: &[String]) -> Result<ManifestArgs, String> {
         domain: String::new(),
         notes: String::new(),
         game_files: None,
+        known_hashes: None,
         settings: Vec::new(),
         no_slot: false,
         out: PathBuf::from("manifest.json"),
@@ -97,6 +102,7 @@ fn parse_manifest_args(args: &[String]) -> Result<ManifestArgs, String> {
             "--domain" => a.domain = value()?,
             "--notes" => a.notes = value()?,
             "--game-files" => a.game_files = Some(PathBuf::from(value()?)),
+            "--known-hashes" => a.known_hashes = Some(PathBuf::from(value()?)),
             "--setting" => {
                 let v = value()?;
                 let (k, val) = v.split_once('=').ok_or("--setting is Name=value")?;
@@ -138,7 +144,7 @@ pub fn make_manifest(a: &ManifestArgs) -> Result<String, String> {
             "a dedicated build has exactly one mark slot (found {slots_found}); --no-slot if it's meant to go unmarked"
         ));
     }
-    let game_files: Vec<serde_json::Value> = match &a.game_files {
+    let mut game_files: Vec<serde_json::Value> = match &a.game_files {
         Some(system) => {
             let found = hooks_config::game_files::look(system);
             if found.hashed.is_empty() {
@@ -148,6 +154,22 @@ pub fn make_manifest(a: &ManifestArgs) -> Result<String, String> {
         }
         None => vec![],
     };
+    // Other stores' builds of the same files (each name's hashes are all taken): `name sha256`
+    // lines, `#` for a comment.
+    if let Some(path) = &a.known_hashes {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let (name, sha) = line.rsplit_once(char::is_whitespace).ok_or(format!("{}: {line:?} isn't `name sha256`", path.display()))?;
+            let (name, sha) = (name.trim(), sha.trim().to_ascii_lowercase());
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || !hooks_config::game_files::CORE.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                return Err(format!("{}: {line:?} isn't one of the game's checked files and a SHA-256", path.display()));
+            }
+            let entry = serde_json::json!({ "name": name, "sha256": sha });
+            if !game_files.contains(&entry) {
+                game_files.push(entry);
+            }
+        }
+    }
     let settings: serde_json::Map<String, serde_json::Value> = a.settings.iter().map(|(k, v)| (k.clone(), setting_value(v))).collect();
     let mut m = serde_json::json!({
         "programme": a.programme, "build": a.build, "version": a.version, "domain": a.domain,
@@ -258,6 +280,7 @@ mod tests {
             domain: "beta.example.org".into(),
             notes: String::new(),
             game_files: None,
+            known_hashes: None,
             settings: vec![("DedicatedRooms".into(), "true".into()), ("Ids".into(), "[1234, 1235]".into())],
             no_slot: false,
             out: PathBuf::new(),
