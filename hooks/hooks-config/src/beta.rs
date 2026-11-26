@@ -571,7 +571,13 @@ mod tests {
         dll.extend_from_slice(SLOT_MARKER);
         dll.extend_from_slice(&[0; 64]);
         dll.extend_from_slice(&[2; 30]);
-        assert_eq!(find_slots(&dll), vec![Slot { offset: 116, len: 64 }]);
+        assert_eq!(find_slots(&dll), vec![Slot { offset: 116, len: 64 }], "the slot starts after the 16-byte marker at 100");
+        // A member's mark goes at marker + 16, and the marker stays: the copy's slot is found again.
+        let mark = Mark { build: 1, tag: Mark::tag_of("A"), nonce: [3; 12], mac: [4; 32] };
+        let marked = with_mark(&dll, find_slots(&dll)[0], &mark).unwrap();
+        assert_eq!(&marked[100..116], SLOT_MARKER);
+        assert_eq!(Mark::read(&marked[116..180]), Some(mark));
+        assert_eq!(find_slots(&marked), find_slots(&dll));
         assert!(find_slots(&[0u8; 50]).is_empty());
         let mut two = dll.clone();
         two.extend_from_slice(&dll);
