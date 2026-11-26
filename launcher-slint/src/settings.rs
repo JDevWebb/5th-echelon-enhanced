@@ -62,6 +62,8 @@ pub struct GameView {
     overlay: bool,
     overlay_key: String,
     overlay_keys: Vec<&'static str>,
+    /// In beta mode only: the key the overlay's bug report opens with (BP13; F9 unless chosen).
+    bug_key: Option<String>,
     auto_join_invite: bool,
     /// Start without Ubisoft Connect: on or off where offered; None where it isn't (yet).
     without_ubisoft_connect: Option<bool>,
@@ -215,6 +217,7 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             overlay: h.enable_overlay,
             overlay_key: h.overlay_key.clone(),
             overlay_keys: hooks_config::OVERLAY_KEYS.iter().map(|(n, _)| *n).collect(),
+            bug_key: launcher::beta::state(&g.dir).is_some().then(|| h.bug_key.clone()),
             auto_join_invite: h.auto_join_invite,
             without_ubisoft_connect: (offer == Some(true)).then_some(h.without_ubisoft_connect),
             ubisoft_connect_later: offer == Some(false),
@@ -407,6 +410,13 @@ pub fn set(app: tauri::AppHandle, state: tauri::State<Launcher>, key: String, va
                 return Err("Not a key the overlay opens with.".into());
             }
             game.update(notices, |c| c.hook_config.overlay_key = key);
+        }
+        "bug_key" => {
+            let key = s()?;
+            if !hooks_config::OVERLAY_KEYS.iter().any(|(n, _)| *n == key) {
+                return Err("Not a key the bug report opens with.".into());
+            }
+            game.update(notices, |c| c.hook_config.bug_key = key);
         }
         "without_ubisoft_connect" => {
             let on = b()?;

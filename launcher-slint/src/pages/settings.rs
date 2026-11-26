@@ -214,6 +214,7 @@ impl Screen for SettingsPage {
         let value: Option<Value> = match id {
             "renderer" => pick(vec!["dx11".into(), "dx9".into()]).map(Value::String),
             "overlay_key" => pick(arr(&g, "overlay_keys").iter().filter_map(|k| k.as_str().map(String::from)).collect()).map(Value::String),
+            "bug_key" => pick(arr(&g, "overlay_keys").iter().filter_map(|k| k.as_str().map(String::from)).collect()).map(Value::String),
             "log_level" => pick(arr(&g, "log_levels").iter().filter_map(|k| k.as_str().map(String::from)).collect()).map(Value::String),
             "nat" => pick(NAT.iter().map(|(i, _)| i.to_string()).collect()).map(Value::String),
             "adapter" => {
@@ -562,6 +563,12 @@ impl SettingsPage {
                 "On most laptops, and some keyboards, hold Fn and press {key}. If nothing happens, pick another key here."
             ))
         });
+        // In beta mode: the bug report's key (BP13), one of the overlay's keys but not the one
+        // that opens it (that one opens the panel, where the Beta tab has the report too).
+        if let Some(bug_key) = g.get("bug_key").and_then(Value::as_str) {
+            r.add(choice("bug_key", "Bug report opened with (beta mode)", &keys, bug_key).enabled(overlay));
+            r.add_if(overlay && bug_key == key, || note(format!("{key} opens the overlay: pick another key for the bug report.")));
+        }
         r.add(switch("auto_join_invite", "Join invites automatically", bo(g, "auto_join_invite")));
         if let Some(on) = g.get("without_ubisoft_connect").and_then(Value::as_bool) {
             r.add(
