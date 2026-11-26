@@ -8,7 +8,9 @@
 //!   (kept as `uplay_r1_loader.orig.dll`: a crack's emulator or stripped copy differs), and
 //!   the script and data packages. A few hundred MB, never the whole install.
 //! * Other files that can change the game ([`is_other`]: loose `.ini` overrides, extra DLLs,
-//!   ASI mods and packages) are told by name only.
+//!   ASI mods and packages) are told by name only, but for the game's own (its hundreds of map
+//!   packages in UMDs/), known by name and size ([`crate::stock_files::STOCK`], 0.5.7: a beta's
+//!   server refuses any other file, so each real install was refused for its own packages).
 //! * Hashed once: [`CACHE`] keeps each file's size, modified time and hash, so a later look
 //!   only reads the folder.
 //!
@@ -40,6 +42,18 @@ pub const CORE: &[&str] = &[
     "UMDs/lobby.ass",
     "UMDs/menu.umd",
     "UMDs/menu.ass",
+    // The game's other programs and DLLs in SYSTEM (0.5.7): small, and where a DLL proxy or an
+    // ASI loader goes in (bink2w32.dll, dbghelp.dll).
+    "bink2w32.dll",
+    "dbghelp.dll",
+    "gpudatabase.dll",
+    "SC6Win8.dll",
+    "systemdetection.dll",
+    "FirewallInstall.exe",
+    "FirewallInstallHelper.dll",
+    "GameuxInstallHelper.dll",
+    "GDFInstall.exe",
+    "gu.exe",
 ];
 
 /// The cache, in the game's SYSTEM folder.
@@ -122,9 +136,10 @@ pub fn look(system: &Path) -> Files {
                 .flatten()
                 .flatten()
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .map(move |e| format!("{sub}{}", e.file_name().to_string_lossy()))
+                .map(move |e| (format!("{sub}{}", e.file_name().to_string_lossy()), e.metadata().map_or(u64::MAX, |m| m.len())))
         })
-        .filter(|name| is_other(name))
+        .filter(|(name, size)| is_other(name) && !is_stock(name, *size))
+        .map(|(name, _)| name)
         .collect();
     others.sort_by_key(|n| n.to_ascii_lowercase());
     others.truncate(MOST_OTHERS);
@@ -144,6 +159,18 @@ pub fn is_other(name: &str) -> bool {
         || (lower.starts_with("manifest_") && lower.ends_with(".ini"))
         || (lower.starts_with("loc-") && lower.ends_with(".umd"));
     changes_the_game && !known
+}
+
+/// Whether `name` (under SYSTEM) at `size` is one of the game's own files, as the original
+/// install has it ([`crate::stock_files::STOCK`]). A changed one (another size) isn't.
+pub fn is_stock(name: &str, size: u64) -> bool {
+    let stock = crate::stock_files::STOCK;
+    stock.binary_search_by(|(n, _)| cmp_name(n, name)).is_ok_and(|i| stock[i].1 == size)
+}
+
+/// Names as the table is sorted: case-insensitively (Windows' file names).
+fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 /// The SHA-256 of the file at `path`, as hex.
@@ -211,6 +238,35 @@ mod tests {
         );
         assert_eq!(files.others, vec!["dinput8.dll", "PEC.ini", "UMDs/extra.umd"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The game's own packages aren't named: only one that isn't the game's, or one of its own
+    /// changed (another size).
+    #[test]
+    fn the_games_own_packages_arent_others() {
+        let dir = folder("stock");
+        let mut packages = crate::stock_files::STOCK.iter().filter(|(n, _)| n.starts_with("UMDs/") && is_other(n));
+        let (stock, size) = *packages.next().unwrap();
+        let (changed, changed_size) = *packages.next().unwrap();
+        std::fs::write(dir.join(stock), vec![0u8; size as usize]).unwrap();
+        std::fs::write(dir.join(changed), vec![0u8; changed_size as usize + 1]).unwrap();
+        std::fs::write(dir.join("UMDs/my_mod.umd"), b"x").unwrap();
+        let files = look(&dir);
+        assert!(!files.others.iter().any(|o| o == stock), "{:?}", files.others);
+        assert!(files.others.iter().any(|o| o == changed), "{:?}", files.others);
+        assert!(files.others.iter().any(|o| o == "UMDs/my_mod.umd"), "{:?}", files.others);
+        assert!(is_stock(&stock.to_ascii_uppercase(), size), "Windows' names: any case");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The table is sorted as it's searched, and leaves out what's hashed.
+    #[test]
+    fn the_stock_table_is_sorted_and_apart_from_the_hashed() {
+        let stock = crate::stock_files::STOCK;
+        assert!(stock.len() > 900, "the original install's packages");
+        assert!(stock.windows(2).all(|w| cmp_name(w[0].0, w[1].0).is_lt()));
+        assert!(stock.iter().all(|(n, _)| !CORE.iter().any(|c| c.eq_ignore_ascii_case(n))));
+        assert!(CORE.len() <= 32, "the server keeps 32 hashed files");
     }
 
     /// A file unchanged since it was hashed is taken from the cache, without reading it; one

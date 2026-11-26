@@ -21,6 +21,7 @@ pub mod last_run;
 pub mod navigation;
 pub mod new_match_request;
 pub mod redact;
+pub mod stock_files;
 
 #[cfg(target_os = "windows")]
 mod saves;

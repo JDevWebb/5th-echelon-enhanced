@@ -193,7 +193,7 @@ pub(crate) type GameFiles = (Vec<(String, String)>, Vec<String>);
 static FILES: Mutex<Option<HashMap<u32, GameFiles>>> = Mutex::new(None);
 
 /// The most hashed files, and other files' names, kept for one account.
-const MOST_FILES: usize = 20;
+const MOST_FILES: usize = 32;
 const MOST_OTHER_FILES: usize = 16;
 
 /// Notes the game's files its add-on hashed (`files`) and named (`others`): only well-formed
