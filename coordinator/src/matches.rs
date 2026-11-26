@@ -324,18 +324,23 @@ impl Coordinator {
             let end = ended_at.unwrap_or(last_at);
             // Recordings: a player's sent within 15 minutes of the match's end (the events'
             // live ones: recording events stay out of the archive).
-            let recordings: i64 = sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT json_extract(e.detail, '$.id')) FROM session_events e
-                  WHERE e.server_id = ?1 AND e.kind = 'recording' AND e.at BETWEEN ?2 AND ?3
-                    AND e.player IN (SELECT player FROM played_players WHERE server_id = ?1 AND room = ?4 AND since = ?5)",
+            let recording_list: Vec<(i64, String, Option<String>, Option<f64>)> = sqlx::query_as(
+                "SELECT e.player, json_extract(e.detail, '$.id') AS rid,
+                        (SELECT pp.name FROM played_players pp WHERE pp.server_id = ?1 AND pp.room = ?4 AND pp.since = ?5 AND pp.player = e.player),
+                        json_extract(e.detail, '$.seconds')
+                   FROM session_events e
+                  WHERE e.server_id = ?1 AND e.kind = 'recording' AND e.at BETWEEN ?2 AND ?3 AND rid IS NOT NULL
+                    AND e.player IN (SELECT player FROM played_players WHERE server_id = ?1 AND room = ?4 AND since = ?5)
+                  GROUP BY rid ORDER BY MIN(e.at)",
             )
             .bind(&server)
             .bind(first_at)
             .bind(end + 900)
             .bind(room)
             .bind(since)
-            .fetch_one(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
+            let recordings = i64::try_from(recording_list.len()).unwrap_or(i64::MAX);
             if q.recordings && recordings == 0 {
                 continue;
             }
@@ -350,6 +355,8 @@ impl Coordinator {
                 "mode": mode, "game_mode": game_mode, "map": map, "host_name": host_name, "private": private, "under_way": under_way,
                 "players": players.iter().map(|(id, name, how)| json!({ "player": id, "name": name, "how": how })).collect::<Vec<_>>(),
                 "recordings": recordings, "results": results,
+                // Each recording, to open the whole match's replay (the Replays page).
+                "recording_list": recording_list.iter().map(|(player, id, name, seconds)| json!({ "player": player, "id": id, "name": name, "seconds": seconds })).collect::<Vec<_>>(),
             }));
         }
         let next = out.last().and_then(|m| m["since"].as_i64()).filter(|_| out.len() as i64 >= PAGE);

@@ -1,5 +1,5 @@
 <template>
-  <PageTop title="Matches" sub="Every match the servers told of, newest first, kept for good. Open one to see what happened, its results and its recordings (kept 30 days).">
+  <PageTop title="Matches" sub="Every match the servers told of, newest first, kept for good. Open one to see what happened, its results and its recordings (kept until an admin deletes them).">
     <template v-if="data" #stats>
       <Stat :value="fmt.n(list.length)" label="Matches" :sub="data.next ? 'this page' : 'in the range'" />
       <Stat :value="fmt.n(list.filter(m => m.recordings).length)" label="With recordings" />

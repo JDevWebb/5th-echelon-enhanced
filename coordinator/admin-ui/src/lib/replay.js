@@ -149,8 +149,14 @@ export function index(records) {
  * the samples each way, and a little room (a stray sample past it is drawn at the edge, and
  * doesn't shrink everyone else to a corner). Null with no samples. */
 function area(frames, margin = 300) {
+  // Samples more than 3,000 units above or below the middle height left out: a character held
+  // far under the map (a spawn's limbo) isn't where the match is played.
+  const heights = [];
+  for (const f of frames) for (const p of f.pawns) heights.push(p.at[2]);
+  heights.sort((m, n) => m - n);
+  const middle = heights.length ? heights[heights.length >> 1] : 0;
   const axes = [[], [], []];
-  for (const f of frames) for (const p of f.pawns) for (let k = 0; k < 3; k++) axes[k].push(p.at[k]);
+  for (const f of frames) for (const p of f.pawns) if (Math.abs(p.at[2] - middle) <= 3000) for (let k = 0; k < 3; k++) axes[k].push(p.at[k]);
   if (!axes[0].length) return null;
   const [x, y, z] = axes.map(a => {
     a.sort((m, n) => m - n);
@@ -369,4 +375,43 @@ export function merge(recordings, owners = []) {
     [...source].map(([key, s]) => [ids.get(key), { recorder: owners[s.rec] || recordings[s.rec].header.recorder, own: s.own, conflict: s.conflict, apart: apart.get(key) ?? null }]),
   );
   return { header, records: out, sources, left };
+}
+
+/** The floors characters were on: the heights in `frames`, in clusters more than 200 units
+ * apart (heights with under 0.5% of the samples, and clusters with under 3%, left out), at
+ * most five, upper first, each
+ * `{ key, label, z0, z1 }`; none when there's one floor. */
+export function floorsOf(frames) {
+  const counts = new Map();
+  let total = 0;
+  for (const f of frames) for (const c of f.pawns) { const b = Math.round(c.at[2] / 50); counts.set(b, (counts.get(b) || 0) + 1); total++; }
+  // Heights with a share of the samples only: a stray one between two floors doesn't join them.
+  const groups = [];
+  const enough = Math.max(2, total * 0.005);
+  for (const k of [...counts.keys()].filter(b => counts.get(b) >= enough).sort((a, b) => a - b)) {
+    const g = groups.at(-1);
+    if (g && k - g.hi <= 4) { g.hi = k; g.n += counts.get(k); } else groups.push({ lo: k, hi: k, n: counts.get(k) });
+  }
+  // Within 1,500 units of the busiest: a character held far under the map (a spawn's limbo,
+  // −10,000 in the lab's recordings) isn't a floor.
+  const big = groups.filter(g => g.n >= total * 0.03).sort((a, b) => b.n - a.n);
+  const mid = big.length ? (big[0].lo + big[0].hi) / 2 : 0;
+  const kept = big.filter(g => Math.abs((g.lo + g.hi) / 2 - mid) <= 30).slice(0, 5).sort((a, b) => b.lo - a.lo);
+  if (kept.length < 2) return [];
+  const names = kept.length === 2 ? ['Upper', 'Lower'] : kept.length === 3 ? ['Upper', 'Middle', 'Lower'] : kept.map((_, i) => `Floor ${kept.length - i}`);
+  return kept.map((g, i) => ({ key: String(i), label: names[i], z0: g.lo * 50 - 100, z1: g.hi * 50 + 100 }));
+}
+
+/** The rounds in a recording's events: from each "started" state to the state after it (the
+ * last one to the end), each `{ from, to, n }`. */
+export function roundsOf(events, duration) {
+  const out = [];
+  let open = null;
+  for (const e of events.filter(x => x.kind === 'round').sort((a, b) => a.t - b.t)) {
+    const started = /_Started$/i.test(e.state || '');
+    if (started && !open) open = { from: e.t };
+    else if (!started && open) { out.push({ from: open.from, to: e.t, n: out.length + 1 }); open = null; }
+  }
+  if (open) out.push({ from: open.from, to: duration, n: out.length + 1 });
+  return out;
 }

@@ -6989,6 +6989,15 @@ async fn matches_and_players_are_deleted_on_purpose_and_reviewed() {
         }
     };
 
+    // The Replays page: each match with its recordings, to open the whole match.
+    let (_, v) = admin_call(&r, "GET", &format!("/api/matches?from={}&recordings=true", old - 10), &cookie, None).await;
+    let m = v["matches"].as_array().unwrap().iter().find(|m| m["room"] == 1).cloned().unwrap_or_default();
+    assert_eq!(
+        (m["recordings"].as_i64(), m["recording_list"][0]["id"].as_str(), m["recording_list"][0]["player"].as_i64()),
+        (Some(1), Some("rec1"), Some(7)),
+        "{v}"
+    );
+
     // The review lists both, and is due (never done).
     let (status, v) = admin_call(&r, "GET", "/api/retention/review", &cookie, None).await;
     assert_eq!((status, v["due"].as_bool(), v["older"].as_i64()), (StatusCode::OK, Some(true), Some(2)), "{v}");

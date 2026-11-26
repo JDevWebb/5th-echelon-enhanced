@@ -29,7 +29,7 @@ export const SECTIONS = [
   { id: 'home', label: 'Home', icon: ICON.home, pages: [['home', 'Home']] },
   { id: 'triage', label: 'Triage', icon: ICON.inbox, pages: [['inbox', 'Everything waiting'], ['support', 'Support'], ['reports', 'Player reports'], ['moderation', 'Chat and names']] },
   { id: 'players', label: 'Players', icon: ICON.players, pages: [['players', 'Players']] },
-  { id: 'matches', label: 'Matches and replays', icon: ICON.matches, pages: [['live', 'Live now'], ['matches', 'Matches'], ['sessions', 'Sessions'], ['review', 'Data review'], ['replay', 'Replays']] },
+  { id: 'matches', label: 'Matches and replays', icon: ICON.matches, pages: [['live', 'Live now'], ['matches', 'Matches'], ['sessions', 'Sessions'], ['review', 'Data review'], ['replays', 'Replays']] },
   { id: 'health', label: 'Game health', icon: ICON.health, pages: [['health', 'Summary'], ['crashes', 'Crashes']] },
   { id: 'network', label: 'Network', icon: ICON.network, pages: [['overview', 'Overview'], ['servers', 'Servers'], ['network', 'Traffic'], ['bandwidth', 'Bandwidth'], ['activity', 'Activity']] },
   { id: 'releases', label: 'Releases and beta', icon: ICON.updates, pages: [['updates', 'Releases'], ['beta', 'Beta'], ['roadmap', 'Roadmap']] },
@@ -37,10 +37,10 @@ export const SECTIONS = [
 ];
 /** Pages only a coordinator keeping a roadmap has (the community network's): Support and Roadmap. */
 export const ROADMAP_PAGES = ['support', 'roadmap'];
-/** A page's path, by its id: the first part of its path, but for Replays (its file opener). */
-export const pagePath = id => (id === 'replay' ? '/replay/files' : `/${id}`);
+/** A page's path, by its id: the first part of its path. */
+export const pagePath = id => `/${id}`;
 /** Detail pages, by the first part of their path: the page whose tab they light. */
-const DETAIL = { match: 'matches', triage: 'inbox' };
+const DETAIL = { match: 'matches', replay: 'replays', triage: 'inbox' };
 /** The section and page the path's first part `page` belongs to. */
 export function placeOf(page) {
   const id = DETAIL[page] || page || 'home';
@@ -65,6 +65,7 @@ export const router = createRouter({
     { path: '/matches', component: () => import('./views/Matches.vue') },
     { path: '/review', component: () => import('./views/Review.vue') },
     { path: '/sessions', component: () => import('./views/Sessions.vue') },
+    { path: '/replays', component: () => import('./views/Replays.vue') },
     { path: '/replay/files', component: () => import('./views/Replay.vue') },
     { path: '/replay/:server/:player/:id', component: () => import('./views/Replay.vue'), props: true },
     { path: '/players', component: () => import('./views/Players.vue') },
