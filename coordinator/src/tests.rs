@@ -7648,6 +7648,9 @@ async fn release_candidates_play_live_for_their_testers_and_testers_are_credited
     };
     assert_eq!(t.call("POST", "/v1/beta/rc/badge", None, Some(badge(1))).await.0, StatusCode::OK);
     assert!(t.c.beta_testers().await.contains(&oni.global_id()));
+    // Every server hears who wears it with its pulse: its overlays show it on friend lists too.
+    let (_, v) = t.call("POST", "/v1/pulse", Some(&a), Some(json!({ "players": { "online": 1 }, "counters": {} }))).await;
+    assert_eq!(v["testers"], json!([oni.global_id()]), "{v}");
     // The credits: Oni played and agreed to be named.
     sqlx::query("UPDATE beta_members SET last_seen = ? WHERE identity = ?")
         .bind(identity::now())

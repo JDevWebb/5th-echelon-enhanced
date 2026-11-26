@@ -82,6 +82,8 @@ pub struct Player {
     /// Set when they share a name with a friend of ours from another server
     /// but aren't that friend: the server that friend is on.
     pub lookalike: Option<String>,
+    /// A beta tester who chose to show it (BP22): the TESTER tag by their name.
+    pub tester: bool,
 }
 
 /// What the server says about itself (`/api/info`).
@@ -1067,6 +1069,7 @@ fn player(p: friends::Player) -> Player {
         identity: clip(&p.identity, MAX_NAME),
         name_status,
         lookalike: None,
+        tester: p.tester,
     }
 }
 
@@ -1366,6 +1369,7 @@ mod tests {
             identity: String::new(),
             name_status: NameStatus::Unlinked,
             lookalike: None,
+            tester: false,
         }
     }
 
@@ -1400,6 +1404,7 @@ mod tests {
             relation: 0,
             identity: String::new(),
             name: 0,
+            tester: false,
             activity: Some(friends::Activity {
                 mode: "svm".into(),
                 room: "match".into(),

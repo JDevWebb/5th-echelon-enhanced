@@ -1721,11 +1721,16 @@ async fn pulse(State(c): State<Shared>, headers: HeaderMap, body: axum::body::By
     // The network's rules, for its servers to check names (always) and messages (with chat) by,
     // the coordinator checking again: the words and names its admins allowed, its own extra words.
     let (allow, extra, discord_invites) = c.chat_settings().await;
+    // Who wears the TESTER tag (BP22), by identity: the overlay shows it on friend lists and
+    // in Find players too, not only in chat.
+    let mut testers: Vec<String> = c.beta_testers().await.into_iter().collect();
+    testers.sort();
     ok(json!({
         "actions": actions,
         "support": support,
         "rules": { "allow": allow, "extra": extra, "discord_invites": discord_invites },
         "chat": c.has_chat(),
+        "testers": testers,
     }))
 }
 

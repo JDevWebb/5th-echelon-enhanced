@@ -881,6 +881,7 @@ pub async fn run(logger: Logger, storage: Arc<Storage>, cfg: FederationConfig, l
                         carry_out_actions(&logger, &storage, &client, &answer, &mut actions_done).await;
                         crate::support::from_pulse(&answer);
                         crate::chat::from_pulse(&answer, &logger);
+                        crate::beta::testers_from_pulse(&answer);
                         PULSE_EVERY
                     }
                     // An older coordinator: not every ten seconds, then.

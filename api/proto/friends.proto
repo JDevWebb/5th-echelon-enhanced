@@ -137,6 +137,8 @@ message Player {
     // Short form of the player's identity (e.g. "K7QF-2M9D"); empty when not linked.
     string identity = 6;
     NameStatus name = 7;
+    // A beta tester who chose to show it (0.5.7's BP22): the TESTER tag by their name.
+    bool tester = 8;
 }
 
 message RelationshipsRequest {}

@@ -348,6 +348,7 @@ impl MyFriends {
         let status = name_status(&person);
         let mut p = friends::Player {
             identity: person.global_id.as_deref().map(identity::short).unwrap_or_default(),
+            tester: person.global_id.as_deref().is_some_and(crate::beta::wears_tag),
             id: person.ubi_id,
             username: person.username,
             is_online: person.is_online || self.debug_config.mark_all_as_online,

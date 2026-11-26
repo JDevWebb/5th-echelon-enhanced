@@ -283,6 +283,28 @@ impl Gate {
     }
 }
 
+/// The identities wearing the TESTER tag (BP22), as the coordinator's last pulse answer named
+/// them; none from an older coordinator.
+static TESTERS: std::sync::LazyLock<std::sync::RwLock<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Takes a pulse's answer: who wears the TESTER tag.
+pub fn testers_from_pulse(answer: &Value) {
+    let testers: HashSet<String> = answer["testers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(MAX_MEMBERS)
+        .map(str::to_string)
+        .collect();
+    *TESTERS.write().unwrap_or_else(std::sync::PoisonError::into_inner) = testers;
+}
+
+/// Whether the player with this identity wears the TESTER tag.
+pub fn wears_tag(global_id: &str) -> bool {
+    TESTERS.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(global_id)
+}
+
 /// What a player kept out is told.
 pub fn message(programme: &str) -> String {
     format!("This is a test server for the {programme} beta: only its testers can play here. Ask to join it in the launcher's Settings › Beta testing.")
@@ -347,6 +369,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn the_tester_tag_is_worn_as_the_last_pulse_says() {
+        testers_from_pulse(&json!({ "testers": ["AAAA", "BBBB", 7] }));
+        assert!(wears_tag("AAAA") && wears_tag("BBBB") && !wears_tag("CCCC"));
+        // An older coordinator says nobody.
+        testers_from_pulse(&json!({ "actions": [] }));
+        assert!(!wears_tag("AAAA"));
+    }
 
     #[test]
     fn only_listed_bot_accounts_are_bots() {

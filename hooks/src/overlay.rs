@@ -1695,6 +1695,12 @@ impl MyRenderLoop {
     /// [`Self::row`] with the detail line in `detail_color` (a warning).
     #[allow(clippy::too_many_arguments)]
     fn row_colored(&self, ui: &Ui, dot: Option<[f32; 4]>, title: &str, detail: &str, detail_color: [f32; 4], action_w: f32, action: impl FnOnce()) {
+        self.row_tagged(ui, dot, title, None, detail, detail_color, action_w, action);
+    }
+
+    /// [`Self::row_colored`] with a tag after the title (a player's TESTER tag).
+    #[allow(clippy::too_many_arguments)]
+    fn row_tagged(&self, ui: &Ui, dot: Option<[f32; 4]>, title: &str, tag: Option<&str>, detail: &str, detail_color: [f32; 4], action_w: f32, action: impl FnOnce()) {
         let avail = self.avail_w(ui);
         let start = ui.cursor_screen_pos();
         let local = ui.cursor_pos();
@@ -1719,6 +1725,10 @@ impl MyRenderLoop {
         };
         ui.set_cursor_pos([local[0] + text_x, local[1] + self.s(10.0)]);
         self.with_font(ui, |f| f.strong, || ui.text(title));
+        if let Some(tag) = tag {
+            ui.same_line();
+            self.tag(ui, tag, pal().accent, true);
+        }
         ui.set_cursor_pos([local[0] + text_x, local[1] + self.s(12.0) + line]);
         ui.text_colored(detail_color, detail);
         if action_w > 0.0 {
@@ -1788,7 +1798,7 @@ impl MyRenderLoop {
             (None, community::NameStatus::Conflict) => (format!("{detail}  ·  another player has this name on other servers"), pal().bad),
             _ => (detail.to_string(), pal().muted),
         };
-        self.row_colored(ui, Some(dot), &p.name, &detail, color, w, || {
+        self.row_tagged(ui, Some(dot), &p.name, p.tester.then_some("TESTER"), &detail, color, w, || {
             for (n, (label, action)) in labels.iter().enumerate() {
                 if n > 0 {
                     ui.same_line_with_spacing(0.0, gap);
