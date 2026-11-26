@@ -7184,3 +7184,143 @@ async fn beta_switches_go_to_the_test_server_only() {
     let (_, v) = admin_call(&r, "GET", "/api/beta", &cookie, None).await;
     assert_eq!(v["programmes"][0]["switches"]["referee"], "on");
 }
+
+/// 0.5.7's BP13, BP15, BP16: known issues and the checklist (admins and lead testers), members'
+/// answers, the overlay's bug reports and after-match answers filed from the test server's events.
+#[tokio::test]
+async fn beta_known_issues_checklist_bug_reports_and_ratings() {
+    let t = start("beta-testing").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let beta_key = identity::Identity::generate();
+    beta::add_beta_key(beta_key.global_id());
+    let (oni, kai) = (identity::Identity::generate(), identity::Identity::generate());
+    t.changes(&a, json!([link(&oni, "server-a", "Oni"), link(&kai, "server-a", "Kai")])).await;
+    for (id, name, who) in [(7, "Oni", &oni), (8, "Kai", &kai)] {
+        sqlx::query("INSERT INTO players (server_id, id, name, identity, updated_at) VALUES ('server-a', ?, ?, ?, 0)")
+            .bind(id)
+            .bind(name)
+            .bind(who.global_id())
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await;
+    let m = json!({ "programme": "ded", "build": 2, "version": "ded-0.1.2", "domain": "beta.example.org",
+                    "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": "ab".repeat(32), "size": 1000, "kind": "dll" }] })
+    .to_string();
+    let publish = json!({ "signature": beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), "manifest": m });
+    admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish)).await;
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "ded", &answers)) });
+    t.call("POST", "/v1/beta/ded/request", None, Some(ask)).await;
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/requests?state=pending", &cookie, None).await;
+    let rid = v["requests"][0]["id"].as_i64().unwrap();
+    admin_call(&r, "POST", &format!("/api/beta/requests/{rid}"), &cookie, Some(json!({ "approve": true }))).await;
+
+    // An admin adds a known issue and an item to test; Oni sees them, and answers the item.
+    let (status, v) = admin_call(
+        &r,
+        "POST",
+        "/api/beta/ded/issues",
+        &cookie,
+        Some(json!({ "build": 2, "title": "Lobby freezes", "workaround": "Leave and rejoin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let issue = v["id"].as_i64().unwrap();
+    let (_, v) = admin_call(&r, "POST", "/api/beta/ded/checklist", &cookie, Some(json!({ "build": 2, "item": "Host leaves mid-round" }))).await;
+    let item = v["id"].as_i64().unwrap();
+    let signed = |who: &identity::Identity, action: &str, value: i64, text: &str| {
+        let time = identity::now();
+        json!({ "identity": who.global_id(), "time": time, "value": value, "text": text,
+                "signature": who.sign(&identity::beta_payload_message("coordinator.test", time, "ded", action, value, text)) })
+    };
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/check", None, Some(signed(&oni, "check", item, "broken"))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/check", None, Some(signed(&oni, "check", item, "sort of"))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/check", None, Some(signed(&kai, "check", item, "works"))).await.0,
+        StatusCode::BAD_REQUEST,
+        "not a member"
+    );
+    let time = identity::now();
+    let url = format!(
+        "/v1/beta?identity={}&time={time}&signature={}",
+        oni.global_id(),
+        oni.sign(&identity::beta_read_message("coordinator.test", time))
+    );
+    let (_, v) = t.call("GET", &url, None, None).await;
+    let testing = &v["programmes"][0]["testing"];
+    assert_eq!((testing["build"].as_i64(), testing["lead"].as_bool()), (Some(2), Some(false)), "{v}");
+    assert_eq!(testing["issues"][0]["title"], "Lobby freezes");
+    assert_eq!(testing["checklist"][0]["mine"], "broken");
+
+    // Not a lead: Oni can't add issues; made one, can.
+    let new_issue = json!({ "build": 2, "title": "Scoreboard empty" }).to_string();
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/issue", None, Some(signed(&oni, "issue", 0, &new_issue))).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let path = format!("/api/beta/ded/members/{}/lead", oni.global_id());
+    assert_eq!(admin_call(&r, "POST", &path, &cookie, Some(json!({ "lead": true }))).await.0, StatusCode::OK);
+    let (status, v) = t.call("POST", "/v1/beta/ded/issue", None, Some(signed(&oni, "issue", 0, &new_issue))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // The test server's events: a bug report and a rating from Oni, a bug from Kai (not a member).
+    let now = identity::now();
+    let events = json!({ "events": [
+        { "id": 1, "at": now - 30, "player": 7, "name": "Oni", "kind": "beta_bug",
+          "detail": { "build": 2, "room": 44, "round": 2, "text": "Hit didn't count", "category": "hits", "severity": "high", "replay_at": 312.5, "dx": "dx11", "files_ok": true } },
+        { "id": 2, "at": now - 20, "player": 7, "name": "Oni", "kind": "beta_rating", "detail": { "build": 2, "room": 44, "lag": "some", "hits": "mostly", "broke": "no" } },
+        { "id": 3, "at": now - 19, "player": 7, "name": "Oni", "kind": "beta_rating", "detail": { "build": 2, "room": 44, "lag": "bad" } },
+        { "id": 4, "at": now - 10, "player": 8, "name": "Kai", "kind": "beta_bug", "detail": { "build": 2, "room": 44, "text": "not a tester" } },
+    ] });
+    assert_eq!(t.call("POST", "/v1/events", Some(&a), Some(events)).await.0, StatusCode::OK);
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/feedback", &cookie, None).await;
+    let bugs: Vec<&Value> = v["feedback"].as_array().unwrap().iter().filter(|f| f["kind"] == "bug").collect();
+    assert_eq!(bugs.len(), 1, "Kai's isn't taken: {v}");
+    assert_eq!(
+        (bugs[0]["category"].as_str(), bugs[0]["room"].as_i64(), bugs[0]["replay_at"].as_f64()),
+        (Some("hits"), Some(44), Some(312.5))
+    );
+    // Linked to the known issue: Oni sees it.
+    let fid = bugs[0]["id"].as_i64().unwrap();
+    assert_eq!(
+        admin_call(&r, "POST", &format!("/api/beta/feedback/{fid}"), &cookie, Some(json!({ "issue": issue })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let time = identity::now();
+    let url = format!(
+        "/v1/beta?identity={}&time={time}&signature={}",
+        oni.global_id(),
+        oni.sign(&identity::beta_read_message("coordinator.test", time))
+    );
+    let (_, v) = t.call("GET", &url, None, None).await;
+    assert_eq!(v["programmes"][0]["testing"]["linked"][0]["issue"], "Lobby freezes", "{v}");
+    // The Beta page: coverage, and one rating for the match (the first).
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/testing", &cookie, None).await;
+    assert_eq!(v["checklist"][0]["broken"].as_i64(), Some(1), "{v}");
+    assert_eq!((v["ratings"][0]["answers"].as_i64(), v["ratings"][0]["lag"]["some"].as_i64()), (Some(1), Some(1)), "{v}");
+    assert_eq!(v["issues"].as_array().unwrap().len(), 2);
+    // The test server's answer carries the build's open issues and checklist (the overlay's tab).
+    let (_, v) = t
+        .call("POST", "/v1/heartbeat", Some(&a), Some(json!({ "name": "server-a", "host": "server-a", "listed": true })))
+        .await;
+    assert_eq!(
+        (v["beta"]["build"].as_i64(), v["beta"]["checklist"][0]["item"].as_str()),
+        (Some(2), Some("Host leaves mid-round")),
+        "{v}"
+    );
+}

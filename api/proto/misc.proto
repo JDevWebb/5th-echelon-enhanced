@@ -40,6 +40,11 @@ service Misc {
     // A beta's test server only (0.5.7's BP18): the switches for the host's behaviour, read by
     // the dedicated host at each room's start. Noted with the room, so its matches show them.
     rpc BetaSwitches(BetaSwitchesRequest) returns (BetaSwitchesResponse);
+    // A beta's test server only, for its members' overlay (0.5.7's BP13, BP15, BP16): the
+    // current build's known issues and what to test, and a bug report or the quick answers
+    // after a match (to the beta's admins).
+    rpc BetaInfo(BetaInfoRequest) returns (BetaInfoResponse);
+    rpc BetaReport(BetaReportRequest) returns (BetaReportResponse);
     // Reports a player they're playing or just played with to the network's admins, with the
     // match and the server's log of it (F5). Limited as feedback is, and once a player a while.
     rpc ReportPlayer(ReportPlayerRequest) returns (ReportResponse);
@@ -200,6 +205,40 @@ message PlayerHours {
     uint32 hours = 2;   // whole hours in matches, rounded down
     string stone = 3;   // "Quartz" .. "Diamond"
 }
+
+message BetaInfoRequest {}
+message BetaInfoResponse {
+    bool beta = 1;
+    string programme = 2;
+    uint64 build = 3;
+    repeated BetaIssue issues = 4;
+    repeated string checklist = 5;
+}
+message BetaIssue {
+    string title = 1;
+    string workaround = 2;
+}
+message BetaReportRequest {
+    // "bug" (the report key's form) or "rating" (the three taps after a match).
+    string kind = 1;
+    // The build in place (the game folder's beta-state.json), and the room and round.
+    uint64 build = 2;
+    uint32 room = 3;
+    uint32 round = 4;
+    // A bug: what happened (one line), what it is (crash, hits, movement, ui, match_flow,
+    // other) and how bad (low, medium, high, blocker); the recording's time (seconds into the
+    // add-on's .fer), and the game's DirectX ("dx9", "dx11").
+    string text = 5;
+    string category = 6;
+    string severity = 7;
+    double replay_at = 8;
+    string dx = 9;
+    // A rating: lag (none, some, bad), hits counted (yes, mostly, no), anything broke (no, yes).
+    string lag = 10;
+    string hits = 11;
+    string broke = 12;
+}
+message BetaReportResponse {}
 
 message BetaSwitchesRequest {
     // The room starting (the game session's id).

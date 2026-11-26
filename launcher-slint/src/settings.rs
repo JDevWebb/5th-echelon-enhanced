@@ -898,6 +898,23 @@ pub fn beta_feedback(app: &tauri::AppHandle, programme: String, text: String) {
     });
 }
 
+/// A member's answer to a checklist item, or a lead tester's new known issue or item (BP16), in
+/// the background.
+pub fn beta_payload(app: &tauri::AppHandle, programme: String, action: &'static str, value: i64, text: String) {
+    let title = match action {
+        "check" => "Saving your answer",
+        "issue" => "Adding the known issue",
+        _ => "Adding the item",
+    };
+    work(app, title, move || {
+        launcher::beta::send_payload(&programme, action, value, &text).map(|()| match action {
+            "check" => "Saved.".to_string(),
+            "issue" => "The known issue is added: testers see it now.".to_string(),
+            _ => "Added to what to test.".to_string(),
+        })
+    });
+}
+
 /// One of the player's own actions on `programme`, in the background.
 pub fn beta_act(app: &tauri::AppHandle, programme: String, action: &'static str) {
     let title = match action {

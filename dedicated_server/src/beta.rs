@@ -34,6 +34,14 @@ struct Kept {
     /// Switches for the host's behaviour (BP18), name -> value.
     #[serde(default)]
     switches: std::collections::BTreeMap<String, String>,
+    /// The current build, its known issues (title, workaround) and what to test (BP16): the
+    /// overlay's Beta tab.
+    #[serde(default)]
+    build: u64,
+    #[serde(default)]
+    issues: Vec<(String, String)>,
+    #[serde(default)]
+    checklist: Vec<String>,
 }
 
 pub struct Gate {
@@ -105,6 +113,26 @@ impl Gate {
                 .filter_map(|(k, v)| Some((k.chars().take(32).collect(), v.as_str()?.chars().take(100).collect())))
                 .take(32)
                 .collect(),
+            build: beta["build"].as_u64().unwrap_or(0),
+            issues: beta["issues"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| {
+                    Some((
+                        i["title"].as_str()?.chars().take(120).collect(),
+                        i["workaround"].as_str().unwrap_or_default().chars().take(500).collect(),
+                    ))
+                })
+                .take(50)
+                .collect(),
+            checklist: beta["checklist"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["item"].as_str().map(|s| s.chars().take(200).collect()))
+                .take(50)
+                .collect(),
         };
         let mut k = self.kept();
         if *k != new {
@@ -119,6 +147,13 @@ impl Gate {
     /// The beta this server is the test server of.
     pub fn programme(&self) -> Option<String> {
         self.kept().programme.clone()
+    }
+
+    /// What the overlay's Beta tab shows (BP16): the beta, its current build, the build's known
+    /// issues and checklist, when this is a beta's test server.
+    pub fn info(&self) -> Option<(String, u64, Vec<(String, String)>, Vec<String>)> {
+        let k = self.kept();
+        k.programme.clone().map(|p| (p, k.build, k.issues.clone(), k.checklist.clone()))
     }
 
     /// The beta and its switches (BP18), when this is a beta's test server.

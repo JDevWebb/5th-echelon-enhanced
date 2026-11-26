@@ -2630,6 +2630,59 @@ impl Misc for MyMisc {
         }))
     }
 
+    /// The overlay's Beta tab (BP16): the current build's known issues and what to test.
+    async fn beta_info(&self, request: Request<misc::BetaInfoRequest>) -> Result<Response<misc::BetaInfoResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let Some((programme, build, issues, checklist)) = crate::beta::gate().info() else {
+            return Ok(Response::new(misc::BetaInfoResponse::default()));
+        };
+        Ok(Response::new(misc::BetaInfoResponse {
+            beta: true,
+            programme,
+            build,
+            issues: issues.into_iter().map(|(title, workaround)| misc::BetaIssue { title, workaround }).collect(),
+            checklist,
+        }))
+    }
+
+    /// A member's bug report or after-match answers from the overlay (BP13, BP15): a session
+    /// event (`beta_bug`, `beta_rating`) the coordinator files in the beta's inbox. Only on a
+    /// beta's test server, from its members (they're the only ones signed in); 20 bug reports a
+    /// day and 30 ratings a day at most (the coordinator holds the same).
+    async fn beta_report(&self, request: Request<misc::BetaReportRequest>) -> Result<Response<misc::BetaReportResponse>, Status> {
+        let user_id = caller(&request)?;
+        if crate::beta::gate().programme().is_none() {
+            return Err(Status::failed_precondition("Not a beta's test server"));
+        }
+        let r = request.into_inner();
+        let (kind, most) = match r.kind.as_str() {
+            "bug" => ("beta_bug", 20),
+            "rating" => ("beta_rating", 30),
+            _ => return Err(Status::invalid_argument("A bug or a rating")),
+        };
+        let window = if kind == "beta_bug" { &BETA_BUGS } else { &BETA_RATINGS };
+        if !within(window, user_id, most, 86_400) {
+            return Err(Status::resource_exhausted("That's the most for today; thank you"));
+        }
+        if kind == "beta_bug" && r.text.trim().is_empty() {
+            return Err(Status::invalid_argument("Say what happened"));
+        }
+        let detail = if kind == "beta_bug" {
+            serde_json::json!({
+                "build": r.build, "room": r.room, "round": r.round, "text": printable(&r.text, 200), "category": printable(&r.category, 20),
+                "severity": printable(&r.severity, 20), "replay_at": r.replay_at.is_finite().then_some(r.replay_at), "dx": printable(&r.dx, 8),
+                "files_ok": crate::beta::files_ok(user_id).is_ok(),
+            })
+        } else {
+            serde_json::json!({ "build": r.build, "room": r.room, "lag": printable(&r.lag, 10), "hits": printable(&r.hits, 10), "broke": printable(&r.broke, 10) })
+        };
+        crate::session_events::note(crate::session_events::Who::Id(user_id), kind, detail);
+        Ok(Response::new(misc::BetaReportResponse {}))
+    }
+
     async fn player_hours(&self, request: Request<misc::PlayerHoursRequest>) -> Result<Response<misc::PlayerHoursResponse>, Status> {
         let user_id = caller(&request)?;
         if !crate::rate_limit::polls().check(user_id) {
@@ -3418,6 +3471,9 @@ type Window = std::sync::LazyLock<std::sync::Mutex<HashMap<u32, (std::time::Inst
 /// Crashes and crash-fix counts per player: when the window began, and how many in it.
 static CRASHES: Window = std::sync::LazyLock::new(Default::default);
 static CRASH_FIXES: Window = std::sync::LazyLock::new(Default::default);
+/// A beta's bug reports and after-match answers per member (BP13, BP15).
+static BETA_BUGS: Window = std::sync::LazyLock::new(Default::default);
+static BETA_RATINGS: Window = std::sync::LazyLock::new(Default::default);
 
 /// Whether one more from `user_id` fits in `most` per `secs` seconds (and counts it).
 fn within(window: &Window, user_id: u32, most: u32, secs: u64) -> bool {

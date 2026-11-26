@@ -348,6 +348,9 @@ async function show(got) {
       missing.value = [...missing.value, ...m.left.map(w => `${w}'s: too far in time from the others to be the same match`)];
     }
     if (rec.value.box) { zFrom.value = rec.value.box.z0; zTo.value = rec.value.box.z1; cut.value = rec.value.box.z1 + 150; }
+    // Opened at a moment (`?t=` seconds: a beta bug report's, BP13): a little before it.
+    const at = Number(route.query.t);
+    if (at > 0) t.value = Math.max(0, Math.min(at * 1000 - 2000, rec.value.duration || at * 1000));
     await nextTick();
     fit();
     draw();

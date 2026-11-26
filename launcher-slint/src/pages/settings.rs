@@ -48,6 +48,9 @@ pub struct SettingsPage {
     beta_form: Option<(String, ::setup::beta::Answers)>,
     /// Feedback being written, for a beta the player is a member of (BP7).
     beta_feedback: String,
+    /// A lead tester's new known issue (title) and checklist item being written (BP16).
+    beta_new_issue: String,
+    beta_new_item: String,
 }
 
 impl SettingsPage {
@@ -258,6 +261,8 @@ impl Screen for SettingsPage {
             }
             "directory" => self.directory = Some(text.into()),
             "beta:feedback" => self.beta_feedback = text.chars().take(::setup::beta::MAX_FEEDBACK).collect(),
+            "beta:new-issue" => self.beta_new_issue = text.chars().take(120).collect(),
+            "beta:new-item" => self.beta_new_item = text.chars().take(200).collect(),
             "beta:why" | "beta:contact" | "beta:region" => {
                 if let Some((_, a)) = self.beta_form.as_mut() {
                     match id {
@@ -327,6 +332,35 @@ impl Screen for SettingsPage {
                         "withdraw" => crate::settings::beta_act(app, programme, "withdraw"),
                         "leave" => crate::settings::beta_act(app, programme, "leave"),
                         "accept" => crate::settings::beta_act(app, programme, "accept"),
+                        // BP16: "check-<result>:<programme>:<item>", a lead's "add-issue" / "add-item".
+                        "check-works" | "check-broken" | "check-untried" => {
+                            if let Some((programme, item)) = programme.split_once(':') {
+                                let item = item.parse().unwrap_or(0);
+                                crate::settings::beta_payload(app, programme.to_string(), "check", item, action["check-".len()..].to_string());
+                            }
+                        }
+                        "add-issue" | "add-item" => {
+                            let build = self
+                                .beta
+                                .as_ref()
+                                .and_then(|b| b.as_ref().ok())
+                                .and_then(|s| s.programmes.iter().find(|p| p.id == programme))
+                                .and_then(|p| p.testing.as_ref())
+                                .map_or(0, |t| t.build);
+                            let (text, kind) = if action == "add-issue" {
+                                (std::mem::take(&mut self.beta_new_issue), "issue")
+                            } else {
+                                (std::mem::take(&mut self.beta_new_item), "item")
+                            };
+                            if !text.trim().is_empty() {
+                                let json = if kind == "issue" {
+                                    serde_json::json!({ "build": build, "title": text.trim() })
+                                } else {
+                                    serde_json::json!({ "build": build, "item": text.trim() })
+                                };
+                                crate::settings::beta_payload(app, programme, kind, 0, json.to_string());
+                            }
+                        }
                         "feedback-send" => {
                             let text = std::mem::take(&mut self.beta_feedback);
                             if text.trim().is_empty() {
@@ -1034,6 +1068,44 @@ impl SettingsPage {
                         row.push(super::b(format!("beta:leave:{}", p.id), "Leave this beta").kind("link"));
                     }
                     r.add_if(!row.is_empty(), || buttons(row));
+                    // BP16: the current build's known issues and what to test, answered here.
+                    if let Some(t) = p.testing.as_ref().filter(|_| p.active()) {
+                        if !t.issues.is_empty() {
+                            r.add(bold(format!("Known issues in build {}", t.build)));
+                            for i in &t.issues {
+                                r.add(text(if i.workaround.is_empty() { i.title.clone() } else { format!("{}: {}", i.title, i.workaround) }));
+                            }
+                        }
+                        if !t.checklist.is_empty() {
+                            r.add(bold("What to test"));
+                            for item in &t.checklist {
+                                let mine = item.mine.as_deref().unwrap_or("not answered");
+                                r.add(text(format!("{} ({mine})", item.item)));
+                                r.add(buttons(
+                                    [("works", "Works"), ("broken", "Broken"), ("untried", "Didn't try")]
+                                        .into_iter()
+                                        .map(|(id, label)| {
+                                            let b = super::b(format!("beta:check-{id}:{}:{}", p.id, item.id), label);
+                                            if item.mine.as_deref() == Some(id) {
+                                                b.kind("primary")
+                                            } else {
+                                                b
+                                            }
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                        }
+                        for l in &t.linked {
+                            r.add(note(format!("Your report \"{}\" is the known issue \"{}\" ({}).", l.text, l.issue, l.status)));
+                        }
+                        if t.lead {
+                            r.add(field("beta:new-issue", "Lead tester: a known issue to add", self.beta_new_issue.clone()));
+                            r.add(buttons(vec![super::b(format!("beta:add-issue:{}", p.id), "Add the known issue")]));
+                            r.add(field("beta:new-item", "Lead tester: something to test on this build", self.beta_new_item.clone()));
+                            r.add(buttons(vec![super::b(format!("beta:add-item:{}", p.id), "Add to what to test")]));
+                        }
+                    }
                     // A member's feedback (BP7): to the beta's admins, with the build in place.
                     if p.active() {
                         let build = crate::settings::beta_mode(app).filter(|s| s.programme == p.id).map(|s| s.build);

@@ -454,6 +454,14 @@ pub fn send_feedback(system: &Path, programme: &str, text: &str) -> Result<(), S
     crate::services::rt().block_on(post(path, body)).map(|_| ())
 }
 
+/// One of a member's actions carrying text (BP16): `check` (item `value`, `text` works, broken or
+/// untried), or a lead tester's `issue` / `item` (`text` its JSON).
+pub fn send_payload(programme: &str, action: &str, value: i64, text: &str) -> Result<(), String> {
+    let identity = crate::roadmap::load_identity()?;
+    let (path, body) = setup::beta::payload_body(setup::directory::community(), &identity, programme, action, value, text, identity::now());
+    crate::services::rt().block_on(post(path, body)).map(|_| ())
+}
+
 /// Fetches, checks and downloads `programme`'s current build, ready to put in `system`.
 pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
     let identity = crate::roadmap::load_identity()?;

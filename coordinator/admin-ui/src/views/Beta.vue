@@ -101,7 +101,7 @@
           <thead><tr><th>Player</th><th>State</th><th>Since</th><th>Last on the test server</th><th></th></tr></thead>
           <tbody>
             <tr v-for="m in members" :key="m.identity">
-              <td><b>{{ m.name }}</b><div class="small muted mono">{{ short(m.identity) }}</div></td>
+              <td><b>{{ m.name }}</b> <span v-if="m.lead" class="pill info">lead tester</span><div class="small muted mono">{{ short(m.identity) }}</div></td>
               <td>
                 <span class="pill" :class="MEMBER_TONE[m.state]">{{ m.state }}</span>
                 <div v-if="m.warned_at && m.state === 'active'" class="small warn">Warned: quiet</div>
@@ -118,6 +118,7 @@
                     <button class="small danger" type="button" :disabled="busy || !(reasons[m.identity] || '').trim()" @click="setMember(m, 'removed')">Remove</button>
                   </template>
                   <button v-else class="small" type="button" :disabled="busy" @click="setMember(m, 'active')">Make active</button>
+                  <button v-if="m.state === 'active'" class="small" type="button" :disabled="busy" :title="'Lead testers edit known issues and what to test from the launcher, and approve no one'" @click="setLead(m, !m.lead)">{{ m.lead ? 'Not lead' : 'Make lead' }}</button>
                 </div>
               </td>
             </tr>
@@ -147,8 +148,22 @@
               <span class="small muted" :title="fmt.when(f.at)">{{ fmt.ago(f.at) }}</span>
             </span>
           </div>
-          <p class="why">{{ f.text }}</p>
+          <p class="why"><span v-if="f.kind === 'bug'" class="pill warn">bug</span> {{ f.text }}</p>
+          <p v-if="f.kind === 'bug'" class="small muted">
+            {{ CATEGORY[f.category] || f.category || 'uncategorised' }}<template v-if="f.severity"> · {{ f.severity }}</template>
+            <template v-if="f.room"> · room {{ f.room }}<template v-if="f.round">, round {{ f.round }}</template></template>
+            <template v-if="f.dx"> · {{ f.dx === 'dx9' ? 'DirectX 9' : 'DirectX 11' }}</template>
+            <template v-if="f.files_ok === false"> · <span class="warn">files not original</span></template>
+            <template v-if="f.recording"> · <RouterLink :to="{ path: `/replay/${f.server}/${f.player}/${f.recording}`, query: f.replay_at ? { t: Math.round(f.replay_at) } : {} }">Open replay here</RouterLink></template>
+            <template v-else> · recording not in yet</template>
+          </p>
           <p v-if="f.handled_by" class="small muted">{{ f.state }} by {{ f.handled_by }} {{ fmt.ago(f.handled_at) }}</p>
+          <label v-if="testing?.issues?.length" class="small row tight">Known issue
+            <select :value="f.issue || 0" :disabled="busy" @change="linkIssue(f, Number($event.target.value))">
+              <option :value="0">None</option>
+              <option v-for="i in testing.issues" :key="i.id" :value="i.id">{{ i.title }}</option>
+            </select>
+          </label>
           <div class="row">
             <input v-model="answers[f.id]" class="grow" maxlength="2000" placeholder="Answer (goes to their Support conversation)" />
             <button class="primary small" type="button" :disabled="busy || !(answers[f.id] || '').trim()" @click="handle(f, '')">Answer</button>
@@ -177,6 +192,62 @@
         </table>
       </div>
       <p class="small muted">A crash counts on the build of that player's last log before it, else the build handed out then. Logs are under Reports (Automatic).</p>
+      <template v-if="testing?.ratings?.length">
+        <h3 class="small">After-match answers</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Build</th><th class="r">Answers</th><th>Lag</th><th>Hits counted</th><th>Something broke</th></tr></thead>
+            <tbody>
+              <tr v-for="x in testing.ratings" :key="x.build">
+                <td>{{ x.build }}</td><td class="r">{{ x.answers }}</td>
+                <td class="small">{{ tally(x.lag) }}</td><td class="small">{{ tally(x.hits) }}</td><td class="small">{{ tally(x.broke) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </section>
+  </div>
+
+  <div v-if="pid && pid !== NEW && testing" class="grid split">
+    <section class="panel">
+      <header><h2>Known issues</h2><span class="small muted">testers see the open ones in the launcher and the overlay</span></header>
+      <ul v-if="testing.issues.length" class="cards">
+        <li v-for="i in testing.issues" :key="i.id" class="card">
+          <div class="row between"><b>{{ i.title }}</b><span class="row tight"><span class="pill" :class="i.status === 'open' ? 'warn' : 'ok'">{{ i.status }}</span><span class="small muted">from build {{ i.build || 'any' }} · {{ i.reports }} report{{ i.reports === 1 ? '' : 's' }}</span></span></div>
+          <p v-if="i.workaround" class="small">{{ i.workaround }}</p>
+          <p class="small muted">by {{ i.by }} {{ fmt.ago(i.updated_at) }}</p>
+          <div class="row tight">
+            <button v-for="st in ['open', 'fixed', 'wontfix'].filter(s => s !== i.status)" :key="st" class="small" type="button" :disabled="busy" @click="saveIssue({ ...i, status: st })">Mark {{ st }}</button>
+          </div>
+        </li>
+      </ul>
+      <form class="settings" @submit.prevent="saveIssue({ ...newIssue })">
+        <label>Title <input v-model="newIssue.title" maxlength="120" required /></label>
+        <label>From build <input v-model.number="newIssue.build" type="number" min="0" /></label>
+        <label class="wide">Workaround <input v-model="newIssue.workaround" maxlength="500" /></label>
+        <div class="row"><button class="small" type="submit" :disabled="busy">Add the known issue</button></div>
+      </form>
+    </section>
+    <section class="panel">
+      <header><h2>What to test</h2><span class="small muted">each build's checklist and how far testers got</span></header>
+      <div v-if="testing.checklist.length" class="table-wrap">
+        <table>
+          <thead><tr><th>Build</th><th>Item</th><th class="r">Works</th><th class="r">Broken</th><th class="r">Not tried</th><th></th></tr></thead>
+          <tbody>
+            <tr v-for="c in testing.checklist" :key="c.id">
+              <td>{{ c.build }}</td><td>{{ c.item }}</td>
+              <td class="r">{{ c.works }}</td><td class="r"><span :class="c.broken ? 'warn' : ''">{{ c.broken }}</span></td><td class="r">{{ c.untried }}</td>
+              <td><button class="small" type="button" :disabled="busy" @click="saveItem({ id: c.id, build: c.build, remove: true })">Remove</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <form class="settings" @submit.prevent="saveItem({ ...newItem })">
+        <label>Build <input v-model.number="newItem.build" type="number" min="1" required /></label>
+        <label class="wide">What to test <input v-model="newItem.item" maxlength="200" required /></label>
+        <div class="row"><button class="small" type="submit" :disabled="busy">Add</button></div>
+      </form>
     </section>
   </div>
 
@@ -236,6 +307,11 @@ const switchesSaved = ref('');
 const feedback = ref(null);
 const ffilter = ref('open');
 const answers = reactive({});
+const testing = ref(null);
+const newIssue = reactive({ title: '', workaround: '', build: 0, status: 'open' });
+const newItem = reactive({ item: '', build: 1 });
+const CATEGORY = { crash: 'Crash', hits: 'Hits', movement: 'Movement', ui: 'Menus and HUD', match_flow: 'Match flow', other: 'Other' };
+const tally = o => Object.entries(o || {}).map(([k, n]) => `${k} ${n}`).join(', ') || '–';
 const FEEDBACK_FILTERS = [['open', 'New'], ['answered', 'Answered'], ['resolved', 'Resolved'], ['', 'All']];
 const traced = ref(null);
 const traceNote = ref('');
@@ -263,12 +339,15 @@ async function loadLists() {
   if (!pid.value || pid.value === NEW) return;
   const id = encodeURIComponent(pid.value);
   try {
-    const [r, m, b, f] = await Promise.all([
+    const [r, m, b, f, tst] = await Promise.all([
       api('GET', `/beta/${id}/requests?state=${rfilter.value}`),
       api('GET', `/beta/${id}/members`),
       api('GET', `/beta/${id}/builds`),
       api('GET', `/beta/${id}/feedback?state=${ffilter.value}`),
+      api('GET', `/beta/${id}/testing`),
     ]);
+    testing.value = tst;
+    if (b.builds[0] && !newItem.build) newItem.build = b.builds[0].build;
     requests.value = r.requests;
     members.value = m.members;
     builds.value = b.builds;
@@ -349,6 +428,19 @@ async function traceFile(ev) {
   }
 }
 
+const pidPath = () => encodeURIComponent(pid.value);
+const saveIssue = i =>
+  run(async () => {
+    await api('POST', `/beta/${pidPath()}/issues`, { id: i.id, build: Number(i.build) || 0, title: i.title, workaround: i.workaround || '', status: i.status || 'open' });
+    if (!i.id) Object.assign(newIssue, { title: '', workaround: '' });
+  });
+const saveItem = c =>
+  run(async () => {
+    await api('POST', `/beta/${pidPath()}/checklist`, c);
+    if (!c.id) newItem.item = '';
+  });
+const linkIssue = (f, issue) => run(() => api('POST', `/beta/feedback/${f.id}`, { issue }));
+const setLead = (m, lead) => run(() => api('POST', `/beta/${pidPath()}/members/${m.identity}/lead`, { lead }));
 const handle = (f, state) =>
   run(async () => {
     await api('POST', `/beta/feedback/${f.id}`, { state, answer: state ? '' : answers[f.id] || '' });

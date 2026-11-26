@@ -79,6 +79,8 @@ const KINDS: &[&str] = &[
     "round_result",
     "profile",
     "beta_switches",
+    "beta_bug",
+    "beta_rating",
 ];
 
 /// How long after a relay drop a player leaving their match counts as dropping out, and
@@ -292,6 +294,10 @@ impl Coordinator {
             let more = count - before.unwrap_or(0);
             if more > 0 || before.is_none() {
                 crate::matches::note(&mut tx, server, at, last_at, player, &name, kind, &parsed, more.max(0)).await?;
+            }
+            // A beta's bug reports and after-match answers (BP13, BP15): filed once each.
+            if before.is_none() && matches!(*kind, "beta_bug" | "beta_rating") {
+                crate::beta_tests::note_event(&mut tx, server, at, player, &name, kind, &parsed).await?;
             }
             kept += 1;
         }

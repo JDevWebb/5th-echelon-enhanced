@@ -607,21 +607,34 @@ impl Coordinator {
 
     /// A programme's feedback in `state` (or all), newest first.
     pub(crate) async fn beta_feedback_list(&self, programme: &str, state: Option<&str>) -> sqlx::Result<Value> {
-        let rows: Vec<(i64, String, String, i64, i64, String, String, Option<String>, Option<i64>)> = sqlx::query_as(
-            "SELECT id, identity, name, build, at, text, state, handled_by, handled_at FROM beta_feedback
-             WHERE programme = ? AND (? IS NULL OR state = ?) ORDER BY at DESC, id DESC LIMIT 500",
+        use sqlx::Row as _;
+        let rows = sqlx::query(
+            "SELECT id, identity, name, build, at, text, state, handled_by, handled_at, kind, category, severity, server_id, player, room, round, replay_at, dx, files_ok, issue_id
+             FROM beta_feedback WHERE programme = ? AND (? IS NULL OR state = ?) ORDER BY at DESC, id DESC LIMIT 500",
         )
         .bind(programme)
         .bind(state)
         .bind(state)
         .fetch_all(&self.pool)
         .await?;
-        let feedback: Vec<Value> = rows
-            .into_iter()
-            .map(|(id, identity, name, build, at, text, state, by, handled_at)| {
-                json!({ "id": id, "identity": identity, "name": name, "build": build, "at": at, "text": text, "state": state, "handled_by": by, "handled_at": handled_at })
-            })
-            .collect();
+        let mut feedback = Vec::new();
+        for r in rows {
+            let (kind, server, player, at): (String, Option<String>, Option<i64>, i64) = (r.try_get("kind")?, r.try_get("server_id")?, r.try_get("player")?, r.try_get("at")?);
+            // A bug report opens at its moment in the reporter's recording (BP13), once it's here.
+            let recording = match (&server, player) {
+                (Some(s), Some(p)) if kind == "bug" => self.beta_report_recording(s, p, at).await?,
+                _ => None,
+            };
+            feedback.push(json!({
+                "id": r.try_get::<i64, _>("id")?, "identity": r.try_get::<String, _>("identity")?, "name": r.try_get::<String, _>("name")?,
+                "build": r.try_get::<i64, _>("build")?, "at": at, "text": r.try_get::<String, _>("text")?, "state": r.try_get::<String, _>("state")?,
+                "handled_by": r.try_get::<Option<String>, _>("handled_by")?, "handled_at": r.try_get::<Option<i64>, _>("handled_at")?, "kind": kind,
+                "category": r.try_get::<String, _>("category")?, "severity": r.try_get::<String, _>("severity")?, "server": server, "player": player,
+                "room": r.try_get::<Option<i64>, _>("room")?, "round": r.try_get::<Option<i64>, _>("round")?, "replay_at": r.try_get::<Option<f64>, _>("replay_at")?,
+                "dx": r.try_get::<String, _>("dx")?, "files_ok": r.try_get::<Option<bool>, _>("files_ok")?, "issue": r.try_get::<Option<i64>, _>("issue_id")?,
+                "recording": recording,
+            }));
+        }
         Ok(json!({ "feedback": feedback }))
     }
 
@@ -753,14 +766,17 @@ impl Coordinator {
                     .bind(identity)
                     .fetch_optional(&self.pool)
                     .await?;
+            let active = member.as_ref().is_some_and(|m| m.0 == "active");
             let member = member.map_or(Value::Null, |(mstate, since, reason, warned_at, away_until)| {
                 // Warned of inactivity: the place goes then, unless they play.
                 let pause_at = warned_at.map(|w| w + WARNED_FOR);
                 json!({ "state": mstate, "since": since, "reason": reason, "pause_at": pause_at, "away_until": away_until })
             });
+            // An active member's testing (BP16): the current build's known issues and checklist.
+            let testing = if active { self.beta_testing_for(&id, identity).await? } else { Value::Null };
             out.push(json!({
                 "id": id, "name": name, "description": description, "state": state, "capacity": capacity,
-                "request": request, "member": member,
+                "request": request, "member": member, "testing": testing,
             }));
         }
         Ok(json!({ "programmes": out }))
@@ -1050,10 +1066,23 @@ impl Coordinator {
             .fetch_optional(&self.pool)
             .await?;
         let m = manifest.and_then(|m| hooks_config::beta::parse(m.as_bytes()).ok());
+        // The overlay's Beta tab (BP16): the current build's known issues and what to test.
+        let build = m.as_ref().map_or(0, |m| i64::try_from(m.build).unwrap_or(0));
+        let issues = self.beta_issues_for(&programme, build).await?;
+        let checklist: Vec<Value> = self
+            .beta_checklist_for(&programme, build, None)
+            .await?
+            .into_iter()
+            .map(|mut c| {
+                c.as_object_mut().map(|o| o.remove("mine"));
+                c
+            })
+            .collect();
         let game_files: Vec<Value> = m.iter().flat_map(|m| &m.game_files).map(|g| json!({ "name": g.name, "sha256": g.sha256 })).collect();
         let beta_files: Vec<&str> = m.iter().flat_map(|m| &m.files).filter_map(|f| f.path.strip_prefix(hooks_config::beta::SYSTEM)).collect();
         Ok(Some(
-            json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files, "switches": switches }),
+            json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files, "switches": switches,
+                    "build": m.as_ref().map(|m| m.build), "issues": issues, "checklist": checklist }),
         ))
     }
 
@@ -1160,8 +1189,8 @@ impl Coordinator {
 
     /// A programme's members, active first.
     pub(crate) async fn beta_members(&self, programme: &str) -> sqlx::Result<Value> {
-        let rows: Vec<(String, String, String, i64, i64, String, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
-            "SELECT identity, name, state, since, changed_at, reason, last_seen, warned_at, away_until FROM beta_members
+        let rows: Vec<(String, String, String, i64, i64, String, Option<i64>, Option<i64>, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT identity, name, state, since, changed_at, reason, last_seen, warned_at, away_until, lead FROM beta_members
              WHERE programme = ? ORDER BY state != 'active', name COLLATE NOCASE",
         )
         .bind(programme)
@@ -1169,9 +1198,9 @@ impl Coordinator {
         .await?;
         let members: Vec<Value> = rows
             .into_iter()
-            .map(|(identity, name, state, since, changed_at, reason, last_seen, warned_at, away_until)| {
+            .map(|(identity, name, state, since, changed_at, reason, last_seen, warned_at, away_until, lead)| {
                 json!({ "identity": identity, "name": name, "state": state, "since": since, "changed_at": changed_at, "reason": reason,
-                        "last_seen": last_seen, "warned_at": warned_at, "away_until": away_until })
+                        "last_seen": last_seen, "warned_at": warned_at, "away_until": away_until, "lead": lead != 0 })
             })
             .collect();
         Ok(json!({ "members": members }))

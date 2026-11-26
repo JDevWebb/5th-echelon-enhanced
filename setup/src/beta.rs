@@ -109,6 +109,20 @@ pub fn feedback_body(coordinator: &str, identity: &identity::Identity, programme
     (format!("{}/v1/beta/{programme}/feedback", base(coordinator)), body)
 }
 
+/// The body and path of a member's action carrying text (BP16): `check` (value: the item, text:
+/// works, broken or untried), or a lead tester's `issue` or `item` (text: its JSON).
+pub fn payload_body(coordinator: &str, identity: &identity::Identity, programme: &str, action: &str, value: i64, text: &str, time: i64) -> (String, serde_json::Value) {
+    let host = host_of(coordinator);
+    let body = serde_json::json!({
+        "identity": identity.global_id(),
+        "time": time,
+        "value": value,
+        "text": text,
+        "signature": identity.sign(&identity::beta_payload_message(&host, time, programme, action, value, text)),
+    });
+    (format!("{}/v1/beta/{programme}/{action}", base(coordinator)), body)
+}
+
 /// The longest feedback.
 pub const MAX_FEEDBACK: usize = 2000;
 
@@ -131,6 +145,49 @@ pub struct Programme {
     pub request: Option<Request>,
     #[serde(default)]
     pub member: Option<Member>,
+    /// An active member's testing (BP16): the current build's known issues and checklist.
+    #[serde(default)]
+    pub testing: Option<Testing>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Testing {
+    #[serde(default)]
+    pub build: i64,
+    #[serde(default)]
+    pub lead: bool,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
+    #[serde(default)]
+    pub checklist: Vec<Item>,
+    /// Their bug reports an admin linked to a known issue.
+    #[serde(default)]
+    pub linked: Vec<Linked>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Issue {
+    pub id: i64,
+    pub title: String,
+    #[serde(default)]
+    pub workaround: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Item {
+    pub id: i64,
+    pub item: String,
+    /// works, broken, untried, or none yet.
+    #[serde(default)]
+    pub mine: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Linked {
+    pub text: String,
+    pub issue: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

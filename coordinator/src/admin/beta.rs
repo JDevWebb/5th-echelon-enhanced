@@ -16,6 +16,10 @@
 //!   beta key; a higher build than any before).
 //! * `POST /api/beta/<programme>/builds/<build>` `{retired}`: retires one, or hands it out again.
 //! * `POST /api/beta/<programme>/trace` `{mark}`: who a leaked file's mark names (BP23).
+//! * `GET /api/beta/<programme>/testing`: known issues, checklists with coverage, after-match
+//!   answers per build (BP15, BP16); `POST /api/beta/<programme>/issues` `{id?, build, title,
+//!   workaround, status}` and `.../checklist` `{id?, build, item, remove}` edit them;
+//!   `POST .../members/<identity>/lead` `{lead}` makes a lead tester.
 //! * `POST /api/beta/<programme>/switches` `{switches: {name: value}}`: its test server's
 //!   switches (BP18).
 //! * `GET /api/beta/<programme>/feedback?state=`: members' feedback (BP7), newest first.
@@ -59,6 +63,103 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/feedback", get(feedback))
         .route("/beta/feedback/{id}", post(handle_feedback))
         .route("/beta/{programme}/switches", post(set_switches))
+        .route("/beta/{programme}/testing", get(testing))
+        .route("/beta/{programme}/issues", post(save_issue))
+        .route("/beta/{programme}/checklist", post(save_item))
+        .route("/beta/{programme}/members/{identity}/lead", post(set_lead))
+}
+
+/// The programme's known issues, checklists with coverage, and after-match answers (BP15, BP16).
+async fn testing(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_testing_view(&programme).await.map_or_else(internal, ok)
+}
+
+async fn save_issue(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path(programme): Path<String>,
+    Json(e): Json<crate::beta_tests::IssueEdit>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(why) = e.check() {
+        return fail(StatusCode::BAD_REQUEST, why);
+    }
+    match c.beta_issue_save(&programme, &e, &s.username, identity::now()).await {
+        Ok(Some(id)) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: known issue saved",
+                &format!("{programme}: {} ({})", e.title.trim(), e.status),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "id": id }))
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such issue."),
+        Err(e) => internal(e),
+    }
+}
+
+async fn save_item(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path(programme): Path<String>,
+    Json(e): Json<crate::beta_tests::ItemEdit>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(why) = e.check() {
+        return fail(StatusCode::BAD_REQUEST, why);
+    }
+    match c.beta_item_save(&programme, &e, &s.username, identity::now()).await {
+        Ok(Some(id)) => {
+            c.publish(Event::Beta);
+            ok(json!({ "id": id }))
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such item."),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Lead {
+    lead: bool,
+}
+
+/// Makes a member a lead tester (BP16: they edit known issues and checklists from the launcher),
+/// or not. Audited.
+async fn set_lead(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((programme, identity)): Path<(String, String)>,
+    Json(l): Json<Lead>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.beta_set_lead(&programme, &identity, l.lead).await {
+        Ok(true) => {
+            let what = if l.lead { "beta: lead tester made" } else { "beta: lead tester no longer" };
+            c.audit(&s.username, Some(&client), what, &format!("{} in {programme}", identity::short(&identity))).await;
+            c.publish(Event::Beta);
+            ok(json!({ "lead": l.lead }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such member."),
+        Err(e) => internal(e),
+    }
 }
 
 /// Sets a programme's switches for its test server's host (BP18). Audited with what they are.
@@ -118,6 +219,9 @@ struct HandleFeedback {
     /// An answer, sent to the player's Support conversation.
     #[serde(default)]
     answer: String,
+    /// BP16: links it to a known issue (`0` unlinks); left out, the link stays.
+    #[serde(default)]
+    issue: Option<i64>,
 }
 
 async fn handle_feedback(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(id): Path<i64>, Json(h): Json<HandleFeedback>) -> Response {
@@ -125,6 +229,16 @@ async fn handle_feedback(State(c): State<Shared>, Extension(client): Extension<C
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Some(issue) = h.issue {
+        return match c.beta_link_issue(id, (issue > 0).then_some(issue)).await {
+            Ok(true) => {
+                c.publish(Event::Beta);
+                ok(json!({ "issue": issue }))
+            }
+            Ok(false) => fail(StatusCode::NOT_FOUND, "No such feedback, or the issue is another beta's."),
+            Err(e) => internal(e),
+        };
+    }
     if h.answer.trim().is_empty() && !matches!(h.state.as_str(), "open" | "resolved") {
         return fail(StatusCode::BAD_REQUEST, "Answer it, or mark it open or resolved.");
     }

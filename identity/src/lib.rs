@@ -243,6 +243,13 @@ pub fn beta_feedback_message(host: &str, time: i64, programme: &str, build: i64,
     format!("5th-echelon/beta-feedback/v1\n{}\n{time}\n{programme}\n{build}\n{text}", host_key(host))
 }
 
+/// What a member signs for one of their beta actions that carries text (0.5.7's BP16: `check`,
+/// a checklist item's answer; a lead tester's `issue` and `item`, as JSON): the action, its
+/// value and the text as sent.
+pub fn beta_payload_message(host: &str, time: i64, programme: &str, action: &str, value: i64, text: &str) -> String {
+    format!("5th-echelon/beta-payload/v1\n{}\n{time}\n{programme}\n{action}\n{value}\n{text}", host_key(host))
+}
+
 /// What the beta key signs: a beta build's manifest, exactly as published (its bytes).
 pub fn beta_manifest_message(manifest: &[u8]) -> String {
     format!("5th-echelon/beta-manifest/v1\n{}", base32_encode(&sha256(manifest)))
