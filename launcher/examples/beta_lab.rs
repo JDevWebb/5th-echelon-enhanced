@@ -34,7 +34,7 @@ fn main() {
                 dx: "dx11".into(),
                 os: "linux".into(),
                 region: "Lab".into(),
-                times: vec!["evenings".into()],
+                times: vec!["evening".into()],
                 contact: String::new(),
                 terms: true,
                 credit: false,
