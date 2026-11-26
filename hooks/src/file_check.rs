@@ -28,11 +28,6 @@ pub async fn ready(wait: std::time::Duration) -> Option<&'static Files> {
     FILES.get()
 }
 
-/// The game's files, once read (`None` while they're still being hashed).
-pub fn files() -> Option<&'static Files> {
-    FILES.get()
-}
-
 /// Reads (or hashes) the files in `system`, the game's SYSTEM folder, in the background.
 pub fn start(system: PathBuf) {
     STARTED.store(true, std::sync::atomic::Ordering::Relaxed);

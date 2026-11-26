@@ -65,5 +65,12 @@ fn install(programme: &str, system: &Path) -> Result<String, String> {
         return Err("the game's files aren't the originals: not installed".into());
     }
     let s = launcher::beta::install(system, &ready)?;
-    Ok(format!("installed: build {} of {}, domain {}, phase {}, {} file(s)", s.build, s.programme, s.domain, s.phase, s.files.len()))
+    Ok(format!(
+        "installed: build {} of {}, domain {}, phase {}, {} file(s)",
+        s.build,
+        s.programme,
+        s.domain,
+        s.phase,
+        s.files.len()
+    ))
 }
