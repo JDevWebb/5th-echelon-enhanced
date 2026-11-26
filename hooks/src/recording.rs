@@ -142,6 +142,15 @@ fn is_teamkill(killer: &str, kt: i32, victim: &str, vt: i32) -> bool {
     kt >= 0 && kt == vt && !killer.is_empty() && !victim.is_empty() && !killer.eq_ignore_ascii_case(victim)
 }
 
+/// When the recording being made began, for a beta tester's bug report (BP13: where in the
+/// .fer the bug is). None while none is being made.
+static BEGAN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// How far into the recording being made the game is, in seconds (None: not recording).
+pub fn elapsed() -> Option<f64> {
+    BEGAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).map(|at| at.elapsed().as_secs_f64())
+}
+
 /// The match ended: its teamkills go with it.
 pub fn match_left() {
     *TEAMKILLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -215,6 +224,8 @@ impl Recorder {
         let mut writer = replay::Writer::new(BufWriter::new(file), &header).ok()?;
         let _ = writer.write(&Record::Round { t: 0, state: round.clone() });
         crate::net_capture::begin(&path, &self.me);
+        let began = Instant::now();
+        *BEGAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(began);
         info!(
             "Recording: the match on {} ({}) to {}",
             if map.is_empty() { "an unknown map" } else { &map },
@@ -224,7 +235,7 @@ impl Recorder {
         Some(Open {
             writer,
             path,
-            began: Instant::now(),
+            began,
             flushed: Instant::now(),
             ids: HashMap::new(),
             every_id: HashMap::new(),
@@ -244,6 +255,7 @@ impl Recorder {
 
     fn end(&mut self) {
         let Some(mut o) = self.open.take() else { return };
+        *BEGAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         crate::net_capture::end();
         let t = ms(o.began);
         for id in o.ids.values() {
@@ -342,6 +354,7 @@ impl pawns::Watcher for Recorder {
         if let Err(e) = record(o, tables, characters) {
             warn!("Recording: writing {} failed ({e}); not recording again this run", o.path.display());
             crate::net_capture::end();
+            *BEGAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.open = None;
             self.failed = true;
         }

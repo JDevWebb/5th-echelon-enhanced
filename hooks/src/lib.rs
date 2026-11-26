@@ -35,6 +35,7 @@ mod addresses;
 mod api;
 mod async_linker_fix;
 mod autoclimb;
+mod beta;
 mod bink;
 mod boot_videos;
 mod camera;

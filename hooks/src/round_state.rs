@@ -1011,6 +1011,8 @@ pub fn start() {
             if changed || again {
                 if changed {
                     info!("Match state: {state}{}", if under_way { " (under way)" } else { "" });
+                    // A beta tester's room and round, and the quick questions after a match.
+                    crate::beta::match_state(&state, under_way);
                     // Out of a match: mutes end with it (match_chat.rs).
                     if state == "none" {
                         crate::match_chat::match_left();

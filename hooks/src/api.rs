@@ -367,6 +367,24 @@ pub fn match_players() -> Result<Vec<server_api::misc::MatchPlayer>, Error> {
     }))
 }
 
+/// The beta this server is the test server of, if any (0.5.7's BP16): its build's known issues
+/// and what to test. A normal server answers with `beta` false.
+pub fn beta_info() -> Result<server_api::misc::BetaInfoResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.beta_info(tonic::Request::new(server_api::misc::BetaInfoRequest {})).await?.into_inner())
+    }))
+}
+
+/// A beta tester's bug report or a match's quick questions (0.5.7's BP13, BP15).
+pub fn beta_report(request: server_api::misc::BetaReportRequest) -> Result<(), Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        client.beta_report(tonic::Request::new(request.clone())).await?;
+        Ok(())
+    }))
+}
+
 /// Reports a player we played with lately to the network's admins (F5).
 pub fn report_player(id: &str, reason: &str, text: &str, chat_lines: Vec<String>) -> Result<(), Error> {
     run(signed_in(|| async {

@@ -5,6 +5,8 @@
 //!   invite, and a banner when the server can't be reached.
 //! - F5 (or the key the player chose in the launcher) opens a panel (it or Esc closes it) with Players, Invites, Match (the
 //!   lobby's player counts, and choosing your match: a new one or an open one) and Server.
+//! - In beta mode only (0.5.7, beta.rs): a Beta tab (the build's known issues, what to test, a
+//!   bug report), a bug report key (F9 unless chosen), and three quick questions after a match.
 //!
 //! Sizes are designed for 1080p and scale with the screen height. Fonts are
 //! rasterised at the size they're drawn at, and again when the screen's size
@@ -296,6 +298,12 @@ fn draw_icon(dl: &imgui::DrawListMut<'_>, at: [f32; 2], size: f32, tab: Tab, col
             line(&[(7.5, 7.0), (7.6, 7.0)]);
             line(&[(7.5, 17.0), (7.6, 17.0)]);
         }
+        // A flask: what's being tried out.
+        Tab::Beta => {
+            line(&[(8.5, 3.5), (15.5, 3.5)]);
+            line(&[(10.0, 3.5), (10.0, 9.5), (4.5, 19.0), (5.5, 20.5), (18.5, 20.5), (19.5, 19.0), (14.0, 9.5), (14.0, 3.5)]);
+            line(&[(7.0, 15.0), (17.0, 15.0)]);
+        }
     }
 }
 
@@ -468,10 +476,21 @@ enum Tab {
     Invites,
     Match,
     Server,
+    /// In beta mode only: last, so the others keep their places.
+    Beta,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [Tab::Friends, Tab::Chat, Tab::Players, Tab::Invites, Tab::Match, Tab::Server];
+    const ALL: [Tab; 7] = [Tab::Friends, Tab::Chat, Tab::Players, Tab::Invites, Tab::Match, Tab::Server, Tab::Beta];
+
+    /// The tabs shown: the Beta tab only in beta mode.
+    fn shown() -> &'static [Tab] {
+        if crate::beta::on() {
+            &Self::ALL
+        } else {
+            &Self::ALL[..Self::ALL.len() - 1]
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -481,6 +500,7 @@ impl Tab {
             Tab::Invites => "Invites",
             Tab::Match => "Match",
             Tab::Server => "Server",
+            Tab::Beta => "Beta",
         }
     }
 }
@@ -512,6 +532,39 @@ struct Invite {
     clicked: bool,
     received: Instant,
 }
+
+/// A beta tester's bug report being written (BP13), with what goes with it, taken as the form
+/// opened: where the bug was, not where the player is once they've written it.
+struct BugForm {
+    text: String,
+    category: usize,
+    severity: usize,
+    room: u32,
+    round: u32,
+    replay_at: f64,
+    /// The line to write takes the keyboard on the form's first frame.
+    focus: bool,
+}
+
+/// The quick questions after a beta match (BP15): its room and round, when it ended, and the
+/// answers so far (indexes into `beta::LAG`, `HITS`, `BROKE`).
+struct Rating {
+    room: u32,
+    round: u32,
+    at: Instant,
+    lag: Option<usize>,
+    hits: Option<usize>,
+    broke: Option<usize>,
+}
+
+impl Rating {
+    fn answered(&self) -> bool {
+        self.lag.is_some() || self.hits.is_some() || self.broke.is_some()
+    }
+}
+
+/// The quick questions are offered this long after a match.
+const RATING_FOR: Duration = Duration::from_secs(60);
 
 /// A short result message of our own (signing in again).
 struct LocalNotice {
@@ -588,6 +641,11 @@ struct MyRenderLoop {
     /// Enter and Right, as they were last frame.
     enter_down: bool,
     right_down: bool,
+    /// Beta mode only: the bug report being written, the quick questions after a match, and the
+    /// bug report key as it was last frame.
+    bug: Option<BugForm>,
+    rating: Option<Rating>,
+    bug_down: bool,
 }
 
 /// Builds the Uplay event that hands an accepted invitation to the game.
@@ -705,6 +763,9 @@ impl MyRenderLoop {
                 // Open where there's something to act on.
                 if !self.active_invites.is_empty() {
                     self.tab = Tab::Invites;
+                } else if self.rating.is_some() && crate::beta::on() {
+                    // The quick questions after a beta match are on the Beta tab.
+                    self.tab = Tab::Beta;
                 } else if !self.data.requests_in.is_empty() {
                     self.tab = Tab::Friends;
                 }
@@ -767,16 +828,17 @@ impl MyRenderLoop {
             crate::game_state::overlay(false, "B");
             return;
         }
+        let tabs = Tab::shown();
         let step = if pressed & button::RB != 0 {
             1
         } else if pressed & button::LB != 0 {
-            Tab::ALL.len() - 1
+            tabs.len() - 1
         } else {
             0
         };
         if step != 0 {
-            let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
-            self.tab = Tab::ALL[(at + step) % Tab::ALL.len()];
+            let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+            self.tab = tabs[(at + step) % tabs.len()];
             self.focus_step = 2;
         }
     }
@@ -821,6 +883,20 @@ impl MyRenderLoop {
             crate::game_state::overlay(self.ui_state == UiState::Show, &overlay_key().0);
         }
         self.f5_down = f5;
+        // The bug report key, in beta mode only (none is bound otherwise).
+        if let Some(vk) = bug_key() {
+            let bug = down(vk);
+            if bug && !self.bug_down && in_front {
+                if self.ui_state == UiState::Show && self.bug.is_some() {
+                    self.ui_state = UiState::Hide;
+                    crate::game_state::overlay(false, "bug report key");
+                } else {
+                    let (room, round) = crate::beta::where_now();
+                    self.open_bug_form(room, round);
+                }
+            }
+            self.bug_down = bug;
+        }
         let esc = down(VK_ESCAPE.0);
         if esc && !self.esc_down && in_front && self.ui_state == UiState::Show {
             self.ui_state = UiState::Hide;
@@ -1299,6 +1375,7 @@ impl MyRenderLoop {
                                 Tab::Invites => self.pane_invites(ui),
                                 Tab::Match => self.pane_match(ui),
                                 Tab::Server => self.pane_server(ui),
+                                Tab::Beta => self.pane_beta(ui),
                             }
                         });
                 }
@@ -1402,7 +1479,7 @@ impl MyRenderLoop {
         let pending = self.active_invites.len();
         let mut tab_focus = false;
         #[allow(clippy::cast_precision_loss)]
-        for (i, tab) in Tab::ALL.into_iter().enumerate() {
+        for (i, tab) in Tab::shown().iter().copied().enumerate() {
             let top = pad + i as f32 * (item_h + self.s(4.0));
             ui.set_cursor_pos([pad, top]);
             let p = ui.cursor_screen_pos();
@@ -2777,6 +2854,347 @@ impl MyRenderLoop {
         }
     }
 
+    // ---------- Beta mode (0.5.7) ----------
+
+    /// Opens the panel on the Beta tab with a new bug report, for the bug in `room`, `round`.
+    fn open_bug_form(&mut self, room: u32, round: u32) {
+        if !crate::beta::on() {
+            return;
+        }
+        self.bug = Some(BugForm {
+            text: String::new(),
+            category: 0,
+            severity: 1,
+            room,
+            round,
+            replay_at: crate::recording::elapsed().unwrap_or(0.0),
+            focus: true,
+        });
+        if self.ui_state != UiState::Show {
+            self.toggle();
+            self.log_draw_state = true;
+            crate::game_state::overlay(true, "bug report key");
+        }
+        // After `toggle`, which picks the tab with something to act on.
+        self.tab = Tab::Beta;
+        // The form's line takes the keyboard, not the pane's first control.
+        self.focus_step = 0;
+    }
+
+    /// Once a frame, in beta mode: the beta's info now and then (the playtest's toast), a match
+    /// that just ended to ask about, and the questions' end: answered (sent), run out, or the
+    /// panel closed. A bug report goes with the panel (Esc closes both).
+    fn poll_beta(&mut self) {
+        if !crate::beta::on() {
+            return;
+        }
+        let open = self.ui_state == UiState::Show;
+        crate::beta::want_info(open && self.tab == Tab::Beta);
+        if !open {
+            self.bug = None;
+        }
+        if let Some((room, round, at)) = crate::beta::take_ask() {
+            self.finish_rating(true);
+            self.rating = Some(Rating {
+                room,
+                round,
+                at,
+                lag: None,
+                hits: None,
+                broke: None,
+            });
+        }
+        let Some(r) = &self.rating else { return };
+        let all = r.lag.is_some() && r.hits.is_some() && r.broke.is_some();
+        // Answers are given in the panel: once it's closed, what was answered goes.
+        let expired = r.at.elapsed() >= RATING_FOR && (!open || self.tab != Tab::Beta);
+        if all || (!open && r.answered()) || expired {
+            self.finish_rating(true);
+        }
+    }
+
+    /// The quick questions are done: what was answered goes (`send`, and at least one answer),
+    /// once; skipped, nothing does.
+    fn finish_rating(&mut self, send: bool) {
+        let Some(r) = self.rating.take() else { return };
+        if !send || !r.answered() {
+            return;
+        }
+        let pick = |options: &[(&str, &str)], at: Option<usize>| at.and_then(|i| options.get(i)).map_or_else(String::new, |(word, _)| (*word).to_string());
+        crate::beta::send(server_api::misc::BetaReportRequest {
+            kind: String::from("rating"),
+            build: crate::beta::build(),
+            room: r.room,
+            round: r.round,
+            lag: pick(&crate::beta::LAG, r.lag),
+            hits: pick(&crate::beta::HITS, r.hits),
+            broke: pick(&crate::beta::BROKE, r.broke),
+            ..Default::default()
+        });
+    }
+
+    /// The quick questions waiting while the panel is closed: a toast saying how to answer. It
+    /// takes no input (the game keeps the mouse, keys and pad); the questions are on the Beta
+    /// tab, with the mouse, keys or a controller.
+    fn show_rating_toast(&self, ui: &Ui) {
+        let Some(r) = &self.rating else { return };
+        if self.ui_state == UiState::Show {
+            return;
+        }
+        let Some(left) = RATING_FOR.checked_sub(r.at.elapsed()) else { return };
+        let win = ui.io().display_size;
+        let margin = self.s(20.0);
+        let _p = ui.push_style_var(StyleVar::WindowPadding([self.s(18.0), self.s(14.0)]));
+        // Bottom right: the top right is the invites' and notices' corner.
+        ui.window("##fe-rating")
+            .no_decoration()
+            .no_inputs()
+            .no_nav()
+            .movable(false)
+            .focus_on_appearing(false)
+            .always_auto_resize(true)
+            .size([self.s(400.0), 0.0], Condition::Always)
+            .position([win[0] - margin, win[1] - margin], Condition::Always)
+            .position_pivot([1.0, 1.0])
+            .build(|| {
+                self.heading(ui, "How was that match?");
+                self.note(ui, "Three quick taps for the beta: lag, hits counted, anything broke.");
+                self.key(ui, &overlay_key().0);
+                ui.same_line();
+                ui.text_colored(pal().muted, "or");
+                ui.same_line();
+                self.key(ui, "View + Menu");
+                ui.same_line();
+                ui.text_colored(pal().muted, format!("to answer  ·  {} s", left.as_secs()));
+                let pos = ui.window_pos();
+                let size = ui.window_size();
+                let h = self.s(3.0);
+                let progress = left.as_secs_f32() / RATING_FOR.as_secs_f32();
+                ui.get_window_draw_list()
+                    .add_rect(
+                        [pos[0], pos[1] + size[1] - h],
+                        [pos[0] + size[0] * progress.clamp(0.0, 1.0), pos[1] + size[1]],
+                        pal().accent,
+                    )
+                    .filled(true)
+                    .build();
+            });
+    }
+
+    /// Radio buttons for one of `options` (their shown names), wrapping onto a new line where
+    /// the next doesn't fit.
+    fn choices(&self, ui: &Ui, id: &str, options: &[(&str, &str)], value: &mut usize) {
+        // As the report's: the circles in the edge's colour.
+        let _radio = (
+            ui.push_style_color(StyleColor::FrameBg, pal().line),
+            ui.push_style_color(StyleColor::FrameBgHovered, pal().surface_hover),
+        );
+        let style = ui.clone_style();
+        let right = ui.cursor_screen_pos()[0] + self.avail_w(ui);
+        for (n, (_, shown)) in options.iter().enumerate() {
+            let w = ui.frame_height() + style.item_inner_spacing[0] + ui.calc_text_size(shown)[0];
+            if n > 0 && ui.item_rect_max()[0] + style.item_spacing[0] + w <= right {
+                ui.same_line();
+            }
+            ui.radio_button(format!("{shown}##fe-{id}-{n}"), value, n);
+        }
+    }
+
+    /// The Beta tab (BP16): the beta and its build, the quick questions after a match, a bug
+    /// report, the build's known issues and what to test, as the server says.
+    fn pane_beta(&mut self, ui: &Ui) {
+        let mode = crate::beta::mode().cloned().unwrap_or_default();
+        self.pane_title(ui, "Beta", "You're playing a beta build. Thanks for testing it.");
+        self.rating_card(ui);
+        self.bug_card(ui);
+        let info = crate::beta::info();
+        let known = info.as_ref().and_then(|i| i.as_ref().ok()).filter(|i| i.beta);
+        let mut report = false;
+        let bug_open = self.bug.is_some();
+        self.card(ui, "This beta", || {
+            let name = known.map(|i| i.programme.as_str()).filter(|p| !p.is_empty()).unwrap_or(&mode.programme);
+            self.fact(ui, "Beta", &hooks_config::text::clip(name, 60));
+            self.fact(ui, "Build", &mode.build.to_string());
+            if let Some(i) = known.filter(|i| i.build != 0 && i.build != mode.build) {
+                let _c = ui.push_style_color(StyleColor::Text, pal().warn);
+                ui.text_wrapped(format!("The server's notes are for build {}; this game has build {}.", i.build, mode.build));
+            }
+            if let Some(i) = known.filter(|i| i.playtest_now || i.playtest_at != 0) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+                let _c = ui.push_style_color(StyleColor::Text, pal().accent);
+                ui.text_wrapped(crate::beta::playtest_line(i, now));
+            }
+            if !bug_open {
+                ui.dummy([0.0, self.s(4.0)]);
+                report = self.button(ui, "Report a bug##fe-bug-open", false);
+                if let Some(key) = bug_key_name() {
+                    ui.same_line();
+                    ui.text_colored(pal().muted, "or press");
+                    ui.same_line();
+                    self.key(ui, &key);
+                    ui.same_line();
+                    ui.text_colored(pal().muted, "in the game");
+                }
+            }
+        });
+        if report {
+            let (room, round) = crate::beta::where_now();
+            self.open_bug_form(room, round);
+        }
+        match &info {
+            None => {
+                self.card(ui, "Known issues", || self.note(ui, "Asking the server..."));
+            }
+            Some(Err(why)) => {
+                self.card(ui, "Known issues", || self.note(ui, &format!("Couldn't get the beta's notes. {why}")));
+            }
+            Some(Ok(i)) if !i.beta => {
+                self.card(ui, "Known issues", || {
+                    self.note(
+                        ui,
+                        "This server isn't the beta's test server, so it has no notes for it. The launcher picks the test server in beta mode.",
+                    );
+                });
+            }
+            Some(Ok(i)) => {
+                self.card(ui, "Known issues", || {
+                    if i.issues.is_empty() {
+                        self.note(ui, "None known for this build.");
+                    }
+                    for (title, workaround) in &i.issues {
+                        self.with_font(ui, |f| f.strong, || ui.text_wrapped(title));
+                        if !workaround.is_empty() {
+                            self.note(ui, &format!("Workaround: {workaround}"));
+                        }
+                        ui.dummy([0.0, self.s(4.0)]);
+                    }
+                });
+                self.card(ui, "What to test", || {
+                    if i.checklist.is_empty() {
+                        self.note(ui, "Nothing in particular: play as you would.");
+                    }
+                    for line in &i.checklist {
+                        ui.text_wrapped(format!("·  {line}"));
+                    }
+                    ui.dummy([0.0, self.s(4.0)]);
+                    self.note(ui, "Tick what you tested in the launcher's Settings › Beta testing.");
+                });
+            }
+        }
+    }
+
+    /// The quick questions after a match (BP15), on the Beta tab while they're asked.
+    fn rating_card(&mut self, ui: &Ui) {
+        let Some(mut r) = self.rating.take() else { return };
+        let mut skip = false;
+        let mut broke = false;
+        self.card(ui, "How was that match?", || {
+            let left = RATING_FOR.saturating_sub(r.at.elapsed()).as_secs();
+            self.note(
+                ui,
+                &format!("Tap what fits; the answers go when all three are in, or when you close the panel. Skip sends nothing.  ·  {left} s"),
+            );
+            ui.dummy([0.0, self.s(2.0)]);
+            let questions: [(&str, &[(&str, &str)], &mut Option<usize>); 3] = [
+                ("Lag", &crate::beta::LAG, &mut r.lag),
+                ("Hits counted", &crate::beta::HITS, &mut r.hits),
+                ("Anything broke", &crate::beta::BROKE, &mut r.broke),
+            ];
+            for (q, (title, options, answer)) in questions.into_iter().enumerate() {
+                let x = ui.cursor_pos()[0];
+                let y = ui.cursor_pos()[1];
+                ui.set_cursor_pos([x, y + self.s(9.0)]);
+                ui.text_colored(pal().muted, title);
+                ui.set_cursor_pos([x + self.s(170.0), y]);
+                for (n, (_, shown)) in options.iter().enumerate() {
+                    if n > 0 {
+                        ui.same_line();
+                    }
+                    if self.button(ui, &format!("{shown}##fe-rate-{q}-{n}"), *answer == Some(n)) {
+                        *answer = Some(n);
+                        // "Yes, something broke": its bug report next.
+                        broke |= q == 2 && n == 1;
+                    }
+                }
+            }
+            ui.dummy([0.0, self.s(4.0)]);
+            skip = self.button(ui, "Skip##fe-rate-skip", false);
+        });
+        if skip {
+            return;
+        }
+        let (room, round) = (r.room, r.round);
+        self.rating = Some(r);
+        if broke {
+            self.finish_rating(true);
+            self.open_bug_form(room, round);
+        }
+    }
+
+    /// The bug report (BP13): one line, what it is and how bad; the rest goes with it.
+    fn bug_card(&mut self, ui: &Ui) {
+        let Some(mut form) = self.bug.take() else { return };
+        let mut send = false;
+        let mut cancel = false;
+        let dx = Engine::detect().map_or("", Engine::name);
+        self.card(ui, "Report a bug", || {
+            ui.text("What happened?");
+            ui.set_next_item_width(self.avail_w(ui));
+            if std::mem::take(&mut form.focus) {
+                ui.set_keyboard_focus_here();
+            }
+            ui.input_text("##fe-bug-text", &mut form.text).hint("One line (needed)").build();
+            if form.text.chars().count() > crate::beta::MAX_BUG_TEXT {
+                form.text = form.text.chars().take(crate::beta::MAX_BUG_TEXT).collect();
+            }
+            ui.dummy([0.0, self.s(2.0)]);
+            ui.text("What is it?");
+            self.choices(ui, "bug-category", &crate::beta::CATEGORIES, &mut form.category);
+            ui.dummy([0.0, self.s(2.0)]);
+            ui.text("How bad is it?");
+            self.choices(ui, "bug-severity", &crate::beta::SEVERITIES, &mut form.severity);
+            ui.dummy([0.0, self.s(2.0)]);
+            let mut with = vec![format!("build {}", crate::beta::build())];
+            if form.room != 0 {
+                with.push(format!("room {}", form.room));
+            }
+            if form.round != 0 {
+                with.push(format!("round {}", form.round));
+            }
+            if form.replay_at > 0.0 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let secs = form.replay_at as u64;
+                with.push(format!("the recording's time ({}:{:02})", secs / 60, secs % 60));
+            }
+            if !dx.is_empty() {
+                with.push(dx.to_uppercase());
+            }
+            self.note(ui, &format!("Sent with it: {}. The game isn't paused.", with.join(", ")));
+            let ready = !form.text.trim().is_empty();
+            ui.disabled(!ready, || send = self.button(ui, "Send##fe-bug-send", true));
+            ui.same_line();
+            cancel = self.button(ui, "Cancel##fe-bug-cancel", false);
+        });
+        if send && !form.text.trim().is_empty() {
+            crate::beta::send(server_api::misc::BetaReportRequest {
+                kind: String::from("bug"),
+                build: crate::beta::build(),
+                room: form.room,
+                round: form.round,
+                text: hooks_config::text::clip(&form.text, crate::beta::MAX_BUG_TEXT),
+                category: crate::beta::CATEGORIES.get(form.category).map_or("other", |c| c.0).to_string(),
+                severity: crate::beta::SEVERITIES.get(form.severity).map_or("medium", |c| c.0).to_string(),
+                replay_at: form.replay_at,
+                dx: dx.to_string(),
+                ..Default::default()
+            });
+        } else if !cancel {
+            self.bug = Some(form);
+        }
+    }
+
     /// The developer window (OverlayDebug = true in uplay.toml).
     fn show_debug(&mut self, ui: &Ui) {
         ui.window("Developer").always_auto_resize(true).build(|| {
@@ -2932,6 +3350,7 @@ impl ImguiRenderLoop for MyRenderLoop {
         crate::overlay_input::set_open(self.ui_state == UiState::Show);
         self.poll_invites();
         self.poll_relogin();
+        self.poll_beta();
         self.data = community::snapshot();
         // What chat's panel shows is seen; read again while it's open.
         let chat_shown = (self.ui_state == UiState::Show && self.tab == Tab::Chat).then(|| (self.chat_room, self.chat_with.clone().unwrap_or_default()));
@@ -2965,6 +3384,7 @@ impl ImguiRenderLoop for MyRenderLoop {
         self.show_problem(ui);
         self.show_notice(ui);
         self.show_navigating(ui);
+        self.show_rating_toast(ui);
     }
 
     fn message_filter(&self, _io: &imgui::Io) -> hudhook::MessageFilter {
@@ -3089,6 +3509,9 @@ fn init_hudhook<T: hudhook::Hooks + 'static>(invites: crossbeam_channel::Receive
             tab_has_focus: false,
             enter_down: false,
             right_down: false,
+            bug: None,
+            rating: None,
+            bug_down: false,
         })
         .with_hmodule(unsafe { GetModuleHandleA(PCSTR::null())?.into() })
         .build()
@@ -3132,6 +3555,23 @@ fn overlay_key() -> (String, u16) {
     let vk = hooks_config::overlay_key_code(&name);
     let name = hooks_config::OVERLAY_KEYS.iter().find(|(_, code)| *code == vk).map_or("F5", |(n, _)| n).to_string();
     (name, vk)
+}
+
+/// The bug report key's virtual-key code, in beta mode only (BP13): F9 unless the player chose
+/// another (`BugKey`), never the overlay's own key.
+fn bug_key() -> Option<u16> {
+    if !crate::beta::on() {
+        return None;
+    }
+    let cfg = hooks_config::get();
+    let name = cfg.map_or("F9", |c| c.bug_key.as_str());
+    hooks_config::bug_key_code(name, &overlay_key().0)
+}
+
+/// The bug report key's name, as the Beta tab shows it.
+fn bug_key_name() -> Option<String> {
+    let vk = bug_key()?;
+    hooks_config::OVERLAY_KEYS.iter().find(|(_, code)| *code == vk).map(|(n, _)| (*n).to_string())
 }
 
 /// Whether the overlay key is a function key (laptops need Fn for those).

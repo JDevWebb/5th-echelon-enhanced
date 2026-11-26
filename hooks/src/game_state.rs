@@ -78,6 +78,11 @@ pub fn session(id: Option<u32>, invite_only: bool) {
     st.session = now;
 }
 
+/// The game session the game is in now (the server's room), if any.
+pub fn room() -> Option<u32> {
+    state().session.map(|(id, _)| id)
+}
+
 /// The game saved (`bytes` of it).
 pub fn saved(bytes: usize) {
     let mut st = state();

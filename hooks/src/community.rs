@@ -778,7 +778,7 @@ pub fn start() {
 }
 
 /// The server's reason, when it gave one people can read: one line, cut short.
-fn reason(e: &crate::api::Error) -> Option<String> {
+pub(crate) fn reason(e: &crate::api::Error) -> Option<String> {
     match e {
         crate::api::Error::GRPCStatus(s) if s.code() != tonic::Code::Internal && s.code() != tonic::Code::Unavailable => {
             Some(clip(s.message(), MAX_TEXT)).filter(|m| !m.is_empty())

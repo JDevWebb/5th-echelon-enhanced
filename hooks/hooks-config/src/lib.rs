@@ -75,6 +75,12 @@ fn default_overlay_key() -> String {
 fn is_default_overlay_key(key: &String) -> bool {
     *key == default_overlay_key()
 }
+fn default_bug_key() -> String {
+    String::from("F9")
+}
+fn is_default_bug_key(key: &String) -> bool {
+    *key == default_bug_key()
+}
 
 /// The overlay's look: the launcher's (dark or light), written by the launcher when the game
 /// starts, so the panel over the game matches the window it was started from.
@@ -124,6 +130,13 @@ pub const OVERLAY_KEYS: &[(&str, u16)] = &[
 /// [`OVERLAY_KEYS`].
 pub fn overlay_key_code(key: &str) -> u16 {
     OVERLAY_KEYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map_or(0x74, |(_, vk)| *vk)
+}
+
+/// The virtual-key code of the bug report key named `key` (beta mode, BP13); F9's for a name not
+/// in [`OVERLAY_KEYS`]. None when it's the overlay's own key: that one opens the panel.
+pub fn bug_key_code(key: &str, overlay_key: &str) -> Option<u16> {
+    let vk = OVERLAY_KEYS.iter().find(|(name, _)| name.eq_ignore_ascii_case(key)).map_or(0x78, |(_, vk)| *vk);
+    (vk != overlay_key_code(overlay_key)).then_some(vk)
 }
 
 /// How to say the overlay key to a player: "F5 (Fn+F5 on most laptops)" for a function key.
@@ -398,6 +411,10 @@ pub struct Config {
     /// The key that opens the overlay's panel: a name in [`OVERLAY_KEYS`].
     #[serde(default = "default_overlay_key", skip_serializing_if = "is_default_overlay_key")]
     pub overlay_key: String,
+    /// In beta mode only (0.5.7's BP13): the key that opens the overlay's bug report, a name in
+    /// [`OVERLAY_KEYS`] as the overlay's is. Bound only while a beta is in place.
+    #[serde(default = "default_bug_key", skip_serializing_if = "is_default_bug_key")]
+    pub bug_key: String,
     /// The overlay's look, the launcher's (an unknown one reads as dark).
     #[serde(default, skip_serializing_if = "OverlayTheme::is_default")]
     pub overlay_theme: OverlayTheme,
@@ -1628,6 +1645,20 @@ mod tests {
         cfg.overlay_key = "F8".into();
         let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.overlay_key, "F8");
+    }
+
+    #[test]
+    fn the_bug_key_is_f9_unless_chosen_and_never_the_overlays() {
+        let mut cfg = super::default();
+        assert_eq!(cfg.bug_key, "F9");
+        assert!(!toml::to_string(&cfg).unwrap().contains("BugKey"), "the default isn't written");
+        assert_eq!(bug_key_code(&cfg.bug_key, &cfg.overlay_key), Some(0x78));
+        assert_eq!(bug_key_code("nonsense", "F5"), Some(0x78), "an unknown name is F9");
+        assert_eq!(bug_key_code("Home", "F5"), Some(0x24));
+        assert_eq!(bug_key_code("F9", "F9"), None, "the overlay's key opens the panel");
+        cfg.bug_key = "F7".into();
+        let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.bug_key, "F7");
     }
 
     #[test]

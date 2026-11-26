@@ -319,6 +319,111 @@ pub fn sha256_hex(data: &[u8]) -> String {
     sha256_slot_zeroed(data, None)
 }
 
+/// Beta mode as the game sees it (BP13, BP15, BP16): the launcher's `beta-state.json` in the
+/// game's SYSTEM folder (launcher/src/beta.rs `State`, of which only these few are read here).
+pub const STATE_FILE: &str = "beta-state.json";
+
+/// What the add-on reads of [`STATE_FILE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Mode {
+    #[serde(default)]
+    pub programme: String,
+    #[serde(default)]
+    pub build: u64,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub domain: String,
+}
+
+/// Beta mode from [`STATE_FILE`]'s bytes: only when the switch is done (`phase` "on"); a switch
+/// under way (`installing`), or a file that can't be read, is normal play.
+pub fn mode_from(bytes: &[u8]) -> Option<Mode> {
+    let mode: Mode = serde_json::from_slice(bytes).ok()?;
+    (mode.phase == "on").then_some(mode)
+}
+
+/// How long until something `secs` away, to the minute: "in 1 h 5 min", "in 12 min", "in 2 h",
+/// "now" (BP12's playtest line).
+pub fn time_until(secs: i64) -> String {
+    let mins = (secs.max(0) + 59) / 60;
+    match (mins / 60, mins % 60) {
+        (0, 0) => String::from("now"),
+        (0, m) => format!("in {m} min"),
+        (h, 0) => format!("in {h} h"),
+        (h, m) => format!("in {h} h {m} min"),
+    }
+}
+
+/// The match states (`hooks::round_state`'s words) a new round begins with.
+const ROUND_STARTS: [&str; 2] = ["RoundState_Started", "CoopMissionState_InGame"];
+/// The ones a match ends with: its last screen, or no match at all any more.
+const MATCH_ENDS: [&str; 3] = ["RoundState_PostMatch", "CoopMissionState_Results", "none"];
+
+/// The matches a beta tester plays, as the match state changes: the room (the game session's
+/// id) and round now, for a bug report; and each match's end, once a room, for the quick
+/// questions after it (BP15).
+#[derive(Debug, Default)]
+pub struct Matches {
+    room: Option<u32>,
+    round: u32,
+    /// A round was under way since the last end: an end now is a match's.
+    playing: bool,
+    last: String,
+    asked: std::collections::BTreeSet<u32>,
+}
+
+impl Matches {
+    pub const fn new() -> Self {
+        Self {
+            room: None,
+            round: 0,
+            playing: false,
+            last: String::new(),
+            asked: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// The match's state is `state` (`under_way` or not), in game session `room` (none: not in
+    /// one, or not known). The room whose match just ended, the first time it does.
+    pub fn state(&mut self, state: &str, under_way: bool, room: Option<u32>) -> Option<u32> {
+        let changed = state != self.last;
+        self.last = state.to_string();
+        // A new match, in the same room or another: its rounds counted from one.
+        if changed && state == "RoundState_PreMatch" {
+            self.round = 0;
+        }
+        if under_way {
+            if room.is_some() && room != self.room {
+                self.room = room;
+                self.round = 0;
+            }
+            if changed && ROUND_STARTS.contains(&state) {
+                self.round += 1;
+            }
+            self.playing = true;
+        }
+        if !MATCH_ENDS.contains(&state) || !std::mem::take(&mut self.playing) {
+            if state == "none" {
+                self.room = None;
+                self.round = 0;
+            }
+            return None;
+        }
+        let ended = self.room;
+        if state == "none" {
+            self.room = None;
+            self.round = 0;
+        }
+        ended.filter(|r| self.asked.insert(*r))
+    }
+
+    /// The room (0: not known) and round (0: none yet) now.
+    pub fn now(&self) -> (u32, u32) {
+        (self.room.unwrap_or(0), self.round)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +517,52 @@ mod tests {
         data[8] = b'8';
         assert!(matches(&f, &data));
         assert!(!matches(&f, &data[..9]), "its size");
+    }
+
+    #[test]
+    fn time_until_is_said_to_the_minute() {
+        assert_eq!(time_until(0), "now");
+        assert_eq!(time_until(-30), "now");
+        assert_eq!(time_until(30), "in 1 min");
+        assert_eq!(time_until(12 * 60), "in 12 min");
+        assert_eq!(time_until(2 * 3600), "in 2 h");
+        assert_eq!(time_until(3600 + 5 * 60), "in 1 h 5 min");
+    }
+
+    #[test]
+    fn beta_mode_is_on_only_once_the_switch_is_done() {
+        let on = br#"{"programme":"dedicated","build":3,"domain":"beta.example.org","phase":"on","files":[],"aside":[]}"#;
+        let mode = mode_from(on).expect("on");
+        assert_eq!((mode.programme.as_str(), mode.build, mode.domain.as_str()), ("dedicated", 3, "beta.example.org"));
+        assert!(mode_from(br#"{"programme":"dedicated","build":3,"phase":"installing"}"#).is_none(), "a switch under way");
+        assert!(mode_from(b"not json").is_none());
+        assert!(mode_from(b"{}").is_none());
+    }
+
+    #[test]
+    fn a_match_is_asked_about_once_a_room_with_its_rounds_counted() {
+        let mut m = Matches::new();
+        assert_eq!(m.state("RoundState_PreMatch", false, Some(7)), None);
+        assert_eq!(m.now(), (0, 0), "not under way yet");
+        assert_eq!(m.state("RoundState_PreRound", false, Some(7)), None);
+        assert_eq!(m.state("RoundState_Started", true, Some(7)), None);
+        assert_eq!(m.now(), (7, 1));
+        assert_eq!(m.state("RoundState_Ended", false, Some(7)), None);
+        assert_eq!(m.state("RoundState_Started", true, Some(7)), None);
+        assert_eq!(m.state("RoundState_SuddenDeath", true, Some(7)), None);
+        assert_eq!(m.now(), (7, 2), "sudden death isn't a round");
+        assert_eq!(m.state("RoundState_PostMatch", false, Some(7)), Some(7), "the match ended");
+        assert_eq!(m.now(), (7, 2), "still in its room");
+        assert_eq!(m.state("none", false, None), None, "asked once, not again as the room goes");
+        assert_eq!(m.now(), (0, 0));
+        // The same room again (a rematch) isn't asked about twice; another is.
+        m.state("RoundState_Started", true, Some(7));
+        assert_eq!(m.state("none", false, None), None);
+        m.state("CoopMissionState_InGame", true, Some(9));
+        assert_eq!(m.now(), (9, 1));
+        assert_eq!(m.state("CoopMissionState_Results", false, Some(9)), Some(9));
+        // A lobby left without playing isn't a match.
+        assert_eq!(m.state("RoundState_PreMatch", false, Some(11)), None);
+        assert_eq!(m.state("none", false, None), None);
     }
 }
