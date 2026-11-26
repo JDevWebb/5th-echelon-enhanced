@@ -1307,8 +1307,14 @@ async fn check_token<T>(logger: &Logger, key: &Key, storage: &Arc<Storage>, mut 
     }
     // Nothing online while a maintenance window closes the server, but for its testers (0.5.2).
     crate::maintenance::may_play(id).map_err(Status::unavailable)?;
-    // A beta's test server: its testers only (0.5.7).
-    crate::beta::may_play(storage, id).await.map_err(Status::permission_denied)?;
+    // A beta's test server: its testers only (0.5.7). But for linking the account to the
+    // player's identity: the gate knows its testers by their identity, so a tester's account here
+    // has to be linked before the gate can let it in.
+    if let Err(why) = crate::beta::may_play(storage, id).await {
+        if req.extensions().get::<LinkCall>().is_none() {
+            return Err(Status::permission_denied(why));
+        }
+    }
 
     debug!(logger, "Looking for user {user_id}");
 
@@ -1423,10 +1429,11 @@ impl Users for MyUsers {
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "api", Some(client.as_str()));
             return Err(Status::unavailable(why));
         }
-        // A beta's test server: its testers only (0.5.7).
-        if let Err(why) = crate::beta::may_play(&self.storage, user_id).await {
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "api", Some(client.as_str()));
-            return Err(Status::permission_denied(why));
+        // A beta's test server: its testers only (0.5.7). Anyone else still signs in, as the
+        // token they get works for linking their identity only (see `check_token`): the
+        // gate knows testers by it. The game's own sign-in stays closed to them (ticket.rs).
+        if crate::beta::may_play(&self.storage, user_id).await.is_err() {
+            info!(self.logger, "{username} signed in to the beta's server, not a tester: linking only");
         }
         // Their PC's ids, for the coordinator (F10): a PC tied to a banned player's is banned.
         crate::hardware::note(user_id, &hardware, &vm, peer);
@@ -2996,6 +3003,20 @@ impl GamesAdmin for MyGamesAdmin {
     }
 }
 
+/// Marks a call to Friends' LinkIdentity: the one call a beta's test server takes from a
+/// signed-in player who isn't one of its testers (yet), see `check_token`.
+#[derive(Clone, Copy)]
+struct LinkCall;
+
+const LINK_IDENTITY_PATH: &str = "/friends.Friends/LinkIdentity";
+
+fn mark_link_call<B>(mut req: tonic::codegen::http::Request<B>) -> tonic::codegen::http::Request<B> {
+    if req.uri().path() == LINK_IDENTITY_PATH {
+        req.extensions_mut().insert(LinkCall);
+    }
+    req
+}
+
 /// Creates an authenticated gRPC service.
 ///
 /// This function wraps a gRPC service with an interceptor that validates
@@ -3153,18 +3174,20 @@ pub async fn start_server(
             key.clone(),
             Arc::clone(&storage),
         ))
-        .add_service(authenticated(
-            FriendsServer::new(MyFriends {
-                logger: logger.clone(),
-                storage: Arc::clone(&storage),
-                debug_config: Arc::clone(&debug_config),
-                mode: friends_mode,
-            })
-            .max_decoding_message_size(MAX_MESSAGE),
-            logger.clone(),
-            key.clone(),
-            Arc::clone(&storage),
-        ))
+        .add_service(
+            tower::util::MapRequestLayer::new(mark_link_call).named_layer(authenticated(
+                FriendsServer::new(MyFriends {
+                    logger: logger.clone(),
+                    storage: Arc::clone(&storage),
+                    debug_config: Arc::clone(&debug_config),
+                    mode: friends_mode,
+                })
+                .max_decoding_message_size(MAX_MESSAGE),
+                logger.clone(),
+                key.clone(),
+                Arc::clone(&storage),
+            )),
+        )
         .add_service(authenticated(
             // A player's report carries their logs (reports.rs keeps them under 6 MB): only
             // a few calls at once, across every connection, read a body that size (after
@@ -3351,6 +3374,22 @@ impl tonic::transport::server::Connected for Limited {
 
 #[cfg(test)]
 mod tests {
+    /// A beta's test server takes LinkIdentity from a player who isn't a tester yet (their
+    /// account's link is how the gate knows them): only that call is marked.
+    #[test]
+    fn only_the_identity_link_is_marked_for_the_beta_gate() {
+        let req = |path: &str| tonic::codegen::http::Request::builder().uri(path).body(()).unwrap();
+        assert!(super::mark_link_call(req("/friends.Friends/LinkIdentity")).extensions().get::<super::LinkCall>().is_some());
+        for other in [
+            "/friends.Friends/Relationships",
+            "/friends.Friends/UnlinkIdentity",
+            "/misc.Misc/BetaSwitches",
+            "/friends.Friends/LinkIdentityX",
+        ] {
+            assert!(super::mark_link_call(req(other)).extensions().get::<super::LinkCall>().is_none(), "{other}");
+        }
+    }
+
     /// A crash keeps its run's release as its log said it, when that's a release name.
     #[test]
     fn a_crash_release_is_a_release_name() {

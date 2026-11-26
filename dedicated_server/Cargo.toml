@@ -48,7 +48,7 @@ toml = { workspace = true }
 tonic = { workspace = true }
 tonic-async-interceptor = { workspace = true }
 tonic-reflection = { workspace = true }
-tower = { version = "0.5", features = ["limit"] }
+tower = { version = "0.5", features = ["limit", "util"] }
 
 [target.'cfg(target_os = "windows")'.build-dependencies.winres]
 workspace = true
