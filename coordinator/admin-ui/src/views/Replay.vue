@@ -46,11 +46,11 @@
               <option v-for="p in table" :key="p.id" :value="p.id">{{ p.name || `#${p.id}` }}</option>
             </select>
           </label>
+        </div>
+        <div class="controls">
           <label class="small file">{{ map ? 'Another map file…' : 'Load the map file…' }}
             <input type="file" accept=".femg" @change="loadMap" />
           </label>
-        </div>
-        <div class="controls">
           <button type="button" @click="toggle">{{ playing ? 'Pause' : 'Play' }}</button>
           <label class="small">Speed
             <select v-model.number="speed">
@@ -178,7 +178,7 @@ const cut = ref(0);
 const follow = ref(null);
 const cutRange = computed(() => (rec.value?.box ? [rec.value.box.z0 - 200, rec.value.box.z1 + 800] : [0, 1000]));
 const mapNote = computed(() => {
-  if (view.value === 'top') return 'positions only: the map is drawn in 3D';
+  if (view.value === 'top' && map.value) return `the map from your game (${map.value.name}), a floor plan of the heights shown`;
   if (map.value) return `the map from your game (${map.value.name}): drag to turn, scroll to zoom, right-drag to move`;
   const want = mapFile(rec.value?.header.map);
   return `no map yet: make it with map-geometry from your game and load ${want ? `${want}.femg (${rec.value.header.map})` : `the file for ${rec.value?.header.map || 'this map'}`}`;
@@ -203,9 +203,10 @@ async function loadMap(e) {
   if (file) await useMap(new Uint8Array(await file.arrayBuffer()), true);
   e.target.value = '';
 }
-watch(view, async v => {
-  if (v === '3d' && !map.value && rec.value?.header.map) {
-    const kept = (await keptMap(mapFile(rec.value.header.map))) || (await keptMap(rec.value.header.map));
+// The map this browser kept for the recording's, in either view.
+watch(rec, async r => {
+  if (!map.value && r?.header.map) {
+    const kept = (await keptMap(mapFile(r.header.map))) || (await keptMap(r.header.map));
     if (kept) await useMap(kept, false);
   }
 });
@@ -408,6 +409,99 @@ function projector() {
   return { s, at: ([x, y]) => [ox + (x - b.x0) * s, oy + (y - b.y0) * s] };
 }
 
+// The top-down view's floor plan from the map file: each placed mesh's triangles within the
+// heights shown (the floor under the lowest, a storey above the highest: no roofs), floors
+// filled and walls drawn as lines, in world units; drawn once per map, size and heights.
+// Lights and vegetation (map_geometry's kinds 2 and 4) left out.
+const FLOOR_BELOW = 150;
+const WALLS_ABOVE = 250;
+let plan = null;
+let world = null;
+// The map's triangles in world units, once per map: 9 floats each (three corners), and per
+// triangle its lowest and highest point and whether it's flat (a floor or a step).
+function worldTriangles(m) {
+  if (world?.map === m) return world;
+  let n = 0;
+  for (const inst of m.instances) if (inst.kind !== 2 && inst.kind !== 4) n += m.meshes[inst.mesh].indices.length / 3;
+  const pts = new Float32Array(n * 9);
+  const zMin = new Float32Array(n);
+  const zMax = new Float32Array(n);
+  const flat = new Uint8Array(n);
+  let k = 0;
+  for (const inst of m.instances) {
+    if (inst.kind === 2 || inst.kind === 4) continue;
+    const q = inst.placement;
+    const pos = m.meshes[inst.mesh].positions;
+    const idx = m.meshes[inst.mesh].indices;
+    for (let i = 0; i + 2 < idx.length; i += 3, k++) {
+      let lo = Infinity, hi = -Infinity;
+      for (let j = 0; j < 3; j++) {
+        const a = idx[i + j] * 3;
+        const x = pos[a], y = pos[a + 1], z = pos[a + 2];
+        const o = k * 9 + j * 3;
+        pts[o] = q[0] * x + q[3] * y + q[6] * z + q[9];
+        pts[o + 1] = q[1] * x + q[4] * y + q[7] * z + q[10];
+        pts[o + 2] = q[2] * x + q[5] * y + q[8] * z + q[11];
+        lo = Math.min(lo, pts[o + 2]);
+        hi = Math.max(hi, pts[o + 2]);
+      }
+      zMin[k] = lo;
+      zMax[k] = hi;
+      // Flat or steep (a wall), by its normal's height.
+      const o = k * 9;
+      const ux = pts[o + 3] - pts[o], uy = pts[o + 4] - pts[o + 1], uz = pts[o + 5] - pts[o + 2];
+      const tx = pts[o + 6] - pts[o], ty = pts[o + 7] - pts[o + 1], tz = pts[o + 8] - pts[o + 2];
+      const nx = uy * tz - uz * ty, ny = uz * tx - ux * tz, nz = ux * ty - uy * tx;
+      flat[k] = Math.abs(nz) > 0.7 * Math.hypot(nx, ny, nz) ? 1 : 0;
+    }
+  }
+  world = { map: m, n: k, pts, zMin, zMax, flat };
+  return world;
+}
+function floorPlan(p, w, h) {
+  const m = map.value;
+  if (!m) return null;
+  const key = `${m.name}|${w}|${h}|${zFrom.value}|${zTo.value}|${css('--muted')}`;
+  if (plan?.key === key) return plan.canvas;
+  // A height slider being dragged: the last plan until it settles.
+  if (plan && performance.now() - plan.at < 400) {
+    clearTimeout(plan.again);
+    plan.again = setTimeout(draw, 400);
+    return plan.canvas;
+  }
+  const tri = worldTriangles(m);
+  const c = plan?.canvas || document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  g.clearRect(0, 0, w, h);
+  const lo = zFrom.value - FLOOR_BELOW;
+  const hi = zTo.value + WALLS_ABOVE;
+  const floors = new Path2D();
+  const walls = new Path2D();
+  const { pts } = tri;
+  for (let k = 0; k < tri.n; k++) {
+    if (tri.zMax[k] < lo || tri.zMin[k] > hi) continue;
+    if (tri.flat[k] && tri.zMax[k] > zTo.value + 40) continue;
+    const o = k * 9;
+    const [ax, ay] = p.at([pts[o], pts[o + 1]]);
+    const [bx, by] = p.at([pts[o + 3], pts[o + 4]]);
+    const [cx, cy] = p.at([pts[o + 6], pts[o + 7]]);
+    const path = tri.flat[k] ? floors : walls;
+    path.moveTo(ax, ay); path.lineTo(bx, by); path.lineTo(cx, cy); path.closePath();
+  }
+  g.fillStyle = css('--muted');
+  g.globalAlpha = 0.16;
+  g.fill(floors);
+  g.globalAlpha = 0.55;
+  g.strokeStyle = css('--muted');
+  g.lineWidth = 1;
+  g.stroke(walls);
+  g.globalAlpha = 1;
+  plan = { key, canvas: c, at: performance.now(), again: 0 };
+  return c;
+}
+
 function draw() {
   const el = canvas.value;
   const r = rec.value;
@@ -418,6 +512,8 @@ function draw() {
   g.fillStyle = css('--panel-2');
   g.fillRect(0, 0, w, h);
   const p = projector();
+  const fp = floorPlan(p, w, h);
+  if (fp) g.drawImage(fp, 0, 0);
   const inFloor = z => z >= zFrom.value - 1 && z <= zTo.value + 1;
   const i = frameAt(r.frames, t.value);
   // Scale: a 10 m bar (1000 units).
@@ -483,7 +579,7 @@ function draw() {
   g.globalAlpha = 1;
 }
 
-watch([t, zFrom, zTo, size], () => draw());
+watch([t, zFrom, zTo, size, map], () => draw());
 const onResize = () => { fit(); draw(); };
 onMounted(() => {
   load();
