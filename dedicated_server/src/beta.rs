@@ -293,8 +293,18 @@ pub fn gate() -> &'static Gate {
     &GATE
 }
 
-/// Whether `user_id`'s game files may play here (BP11, at the game's sign-in).
-pub fn files_ok(user_id: u32) -> Result<(), String> {
+/// Whether `name` is on this server's [`BOT_ACCOUNTS`] list.
+pub fn listed_bot(name: &str) -> bool {
+    std::fs::read_to_string(BOT_ACCOUNTS).is_ok_and(|list| is_bot_account(&list, name))
+}
+
+/// Whether `user_id`'s game files may play here (BP11, at the game's sign-in). `name` is the
+/// account's: a listed bot account (BP14, a playtest's bots or the dedicated host) has no game
+/// folder to say, so no files are asked of it.
+pub fn files_ok(user_id: u32, name: &str) -> Result<(), String> {
+    if GATE.programme().is_some() && listed_bot(name) {
+        return Ok(());
+    }
     GATE.files_ok(crate::clients::files(user_id).as_ref())?;
     // A release candidate's game on a live server (BP21): the original files and the rc's only.
     if crate::clients::plays_rc(user_id) {

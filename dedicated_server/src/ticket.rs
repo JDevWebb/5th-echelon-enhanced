@@ -278,7 +278,7 @@ impl<T> TicketGrantingProtocolServerTrait<T> for TicketGrantingProtocolServerImp
             return Err(quazal::rmc::Error::AccessDenied);
         }
         // And only with the original game files and the beta's own (BP11).
-        if let Err(why) = crate::beta::files_ok(user_id) {
+        if let Err(why) = crate::beta::files_ok(user_id, &ubi_username) {
             warn!(logger, "login refused for {:?} on the beta's server: {why}", ubi_username);
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta_files", "game", None);
             return Err(quazal::rmc::Error::AccessDenied);

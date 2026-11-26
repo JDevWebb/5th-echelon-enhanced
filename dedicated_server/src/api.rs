@@ -2708,7 +2708,7 @@ impl Misc for MyMisc {
             serde_json::json!({
                 "build": r.build, "room": r.room, "round": r.round, "text": printable(&r.text, 200), "category": printable(&r.category, 20),
                 "severity": printable(&r.severity, 20), "replay_at": r.replay_at.is_finite().then_some(r.replay_at), "dx": printable(&r.dx, 8),
-                "files_ok": crate::beta::files_ok(user_id).is_ok(),
+                "files_ok": crate::beta::files_ok(user_id, "").is_ok(),
             })
         } else {
             serde_json::json!({ "build": r.build, "room": r.room, "lag": printable(&r.lag, 10), "hits": printable(&r.hits, 10), "broke": printable(&r.broke, 10) })
