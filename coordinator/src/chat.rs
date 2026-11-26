@@ -286,7 +286,7 @@ impl Coordinator {
         rows.into_iter().filter_map(|(id, name)| Some((id, name?))).collect()
     }
 
-    fn chat_message_json(row: &Row, names: &HashMap<String, String>) -> Value {
+    fn chat_message_json(row: &Row, names: &HashMap<String, String>, testers: &std::collections::HashSet<String>) -> Value {
         let server_name = names.get(&row.server).cloned();
         json!({
             "id": row.id,
@@ -301,6 +301,7 @@ impl Coordinator {
             "body": row.body,
             "deletes": row.deletes,
             "from_game": row.from_game,
+            "tester": testers.contains(&row.sender),
         })
     }
 
@@ -589,7 +590,7 @@ pub(crate) async fn send(State(c): State<Shared>, headers: HeaderMap, body: axum
         from_game: r.from_game,
     };
     let names = c.chat_server_names().await;
-    ok(json!({ "message": Coordinator::chat_message_json(&row, &names) }))
+    ok(json!({ "message": Coordinator::chat_message_json(&row, &names, &c.beta_testers().await) }))
 }
 
 #[derive(Deserialize)]
@@ -637,7 +638,8 @@ pub(crate) async fn wait(State(c): State<Shared>, headers: HeaderMap, Query(q): 
         if !rows.is_empty() {
             let last = rows.last().map_or(q.after, |r| r.id);
             let names = c.chat_server_names().await;
-            let messages: Vec<Value> = rows.iter().map(|row| Coordinator::chat_message_json(row, &names)).collect();
+            let testers = c.beta_testers().await;
+            let messages: Vec<Value> = rows.iter().map(|row| Coordinator::chat_message_json(row, &names, &testers)).collect();
             return answer(messages, last);
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -695,7 +697,8 @@ pub(crate) async fn history(State(c): State<Shared>, headers: HeaderMap, Query(q
         Err(e) => return internal(e),
     };
     let names = c.chat_server_names().await;
-    let messages: Vec<Value> = rows.iter().rev().map(|row| Coordinator::chat_message_json(row, &names)).collect();
+    let testers = c.beta_testers().await;
+    let messages: Vec<Value> = rows.iter().rev().map(|row| Coordinator::chat_message_json(row, &names, &testers)).collect();
     ok(json!({ "messages": messages }))
 }
 

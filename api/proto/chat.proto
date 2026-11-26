@@ -80,6 +80,9 @@ message Message {
     // Typed in the game (its overlay), not the launcher. Not set by older servers and clients:
     // the launcher, then.
     bool from_game = 12;
+    // The sender tests 5th Echelon's betas and chose to show it (0.5.7's BP22): from the
+    // network's own list of testers, never the sender's say-so.
+    bool tester = 13;
 }
 
 message SendRequest {

@@ -371,6 +371,7 @@ impl ChatPage {
                 can_message: friend && self.tab != "messages",
                 can_add: !friend && !mine,
                 in_game: bo(m, "from_game"),
+                tester: bo(m, "tester"),
             });
         }
         if let Some((rid, why)) = &self.reporting {

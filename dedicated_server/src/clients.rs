@@ -339,6 +339,19 @@ pub struct BuildRules {
     pub mode: BuildMode,
     pub builds: std::collections::HashSet<String>,
     pub allowed: std::collections::HashSet<String>,
+    /// Release candidates (0.5.7's BP21): their DLLs' SHA-256, played only by their testers.
+    pub rc: Option<Rc>,
+}
+
+/// A release candidates' programme as the coordinator says it (BP21).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Rc {
+    pub builds: std::collections::HashSet<String>,
+    pub members: std::collections::HashSet<String>,
+    /// The original game files (name, its hash's first 16 hex characters) and the rc's own files,
+    /// for the file check at the game's sign-in (BP11, on live servers for rc players).
+    pub game_files: Vec<(String, String)>,
+    pub beta_files: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -378,7 +391,28 @@ pub fn note_build_rules(answer: &serde_json::Value) {
     let allowed = strings(&rules["allowed"], MAX_ALLOWED, identity::is_global_id);
     // No release builds to go by: nothing can be judged.
     let mode = if builds.is_empty() { BuildMode::Off } else { mode };
-    *BUILD_RULES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BuildRules { mode, builds, allowed });
+    let rc = rules["rc"].is_object().then(|| Rc {
+        builds: strings(&rules["rc"]["builds"], MAX_BUILDS, sha),
+        members: strings(&rules["rc"]["members"], MAX_ALLOWED, identity::is_global_id),
+        game_files: rules["rc"]["game_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| {
+                let (name, sha) = (g["name"].as_str()?, g["sha256"].as_str()?);
+                (sha.len() == 64 && name.len() <= 120).then(|| (name.to_string(), sha[..16].to_ascii_lowercase()))
+            })
+            .take(200)
+            .collect(),
+        beta_files: rules["rc"]["beta_files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().filter(|f| f.len() <= 200).map(String::from))
+            .take(64)
+            .collect(),
+    });
+    *BUILD_RULES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BuildRules { mode, builds, allowed, rc });
 }
 
 /// What a sign-in's build is to the network.
@@ -391,10 +425,25 @@ pub enum Verdict {
     Unverified { why: &'static str, enforced: bool },
 }
 
-/// Judges a sign-in by its build's SHA-256 (`build`) and the player's identity.
+/// Judges a sign-in by its build's SHA-256 (`build`) and the player's identity. A release
+/// candidate's build (BP21) is its testers' only, whatever the mode.
 pub fn judge(build: &str, identity: Option<&str>) -> Verdict {
     let rules = BUILD_RULES.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(rules) = rules.as_ref() else { return Verdict::Fine };
+    rules.as_ref().map_or(Verdict::Fine, |r| judge_with(r, build, identity))
+}
+
+/// [`judge`] by `rules`.
+pub fn judge_with(rules: &BuildRules, build: &str, identity: Option<&str>) -> Verdict {
+    if let Some(rc) = rules.rc.as_ref().filter(|rc| rc.builds.contains(&build.to_ascii_lowercase())) {
+        return if identity.is_some_and(|i| rc.members.contains(i)) {
+            Verdict::Fine
+        } else {
+            Verdict::Unverified {
+                why: "a release candidate's build, for its testers only",
+                enforced: true,
+            }
+        };
+    }
     if rules.mode == BuildMode::Off || rules.builds.contains(&build.to_ascii_lowercase()) || identity.is_some_and(|i| rules.allowed.contains(i)) {
         return Verdict::Fine;
     }
@@ -404,8 +453,73 @@ pub fn judge(build: &str, identity: Option<&str>) -> Verdict {
     }
 }
 
+/// Whether `build` is a release candidate's (BP21).
+pub fn is_rc_build(build: &str) -> bool {
+    BUILD_RULES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|r| r.rc.as_ref())
+        .is_some_and(|rc| rc.builds.contains(&build.to_ascii_lowercase()))
+}
+
+/// The release candidates' file lists (BP21), if there are any.
+pub fn rc_files() -> Option<(Vec<(String, String)>, Vec<String>)> {
+    BUILD_RULES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|r| r.rc.as_ref())
+        .map(|rc| (rc.game_files.clone(), rc.beta_files.clone()))
+}
+
+fn rc_players() -> std::sync::MutexGuard<'static, std::collections::HashSet<u32>> {
+    static PLAYERS: std::sync::LazyLock<Mutex<std::collections::HashSet<u32>>> = std::sync::LazyLock::new(Mutex::default);
+    PLAYERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Notes whether `user`'s game signed in with a release candidate's build (its files are checked
+/// at the game's sign-in then).
+pub fn note_rc(user: u32, rc: bool) {
+    let mut p = rc_players();
+    if rc {
+        p.insert(user);
+    } else {
+        p.remove(&user);
+    }
+}
+
+/// Whether `user`'s game is a release candidate's build.
+pub fn plays_rc(user: u32) -> bool {
+    rc_players().contains(&user)
+}
+
 #[cfg(test)]
 mod tests {
+    /// BP21: a release candidate's build plays for its testers only, whatever the mode; a
+    /// release's and an allowed identity's as before.
+    #[test]
+    fn a_release_candidate_is_its_testers_only() {
+        use super::*;
+        let (rc_build, tester, other) = ("c".repeat(64), identity::Identity::generate().global_id(), identity::Identity::generate().global_id());
+        let rules = BuildRules {
+            mode: BuildMode::Off,
+            builds: ["a".repeat(64)].into_iter().collect(),
+            allowed: Default::default(),
+            rc: Some(Rc {
+                builds: [rc_build.clone()].into_iter().collect(),
+                members: [tester.clone()].into_iter().collect(),
+                ..Rc::default()
+            }),
+        };
+        assert_eq!(judge_with(&rules, &rc_build, Some(&tester)), Verdict::Fine);
+        assert!(
+            matches!(judge_with(&rules, &rc_build, Some(&other)), Verdict::Unverified { enforced: true, .. }),
+            "even with the mode off"
+        );
+        assert!(matches!(judge_with(&rules, &rc_build, None), Verdict::Unverified { enforced: true, .. }));
+        assert_eq!(judge_with(&rules, &"b".repeat(64), Some(&other)), Verdict::Fine, "mode off: other builds aren't judged");
+    }
 
     /// The coordinator's rules: a release's build, an allowed identity or no rules at all pass;
     /// anything else is reported, and refused only when enforced. (Report mode here: other

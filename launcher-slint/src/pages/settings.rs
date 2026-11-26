@@ -179,6 +179,11 @@ impl Screen for SettingsPage {
                     }
                 }
             }
+            // BP22: "beta:badge:<programme>", the tester badge on or off.
+            _ if id.starts_with("beta:badge:") => {
+                crate::settings::beta_badge(app, id["beta:badge:".len()..].to_string(), on);
+                self.beta = None;
+            }
             _ if id.starts_with("beta:time:") => {
                 if let Some((_, a)) = self.beta_form.as_mut() {
                     let t = id["beta:time:".len()..].to_string();
@@ -1153,6 +1158,7 @@ impl SettingsPage {
                         for l in &t.linked {
                             r.add(note(format!("Your report \"{}\" is the known issue \"{}\" ({}).", l.text, l.issue, l.status)));
                         }
+                        r.add(switch(format!("beta:badge:{}", p.id), "Show a TESTER tag by my name in chat", t.badge));
                         if t.lead {
                             r.add(field("beta:new-issue", "Lead tester: a known issue to add", self.beta_new_issue.clone()));
                             r.add(buttons(vec![super::b(format!("beta:add-issue:{}", p.id), "Add the known issue")]));

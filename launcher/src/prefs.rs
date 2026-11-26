@@ -71,6 +71,14 @@ impl Game {
             Ok(false) => {}
             Err(e) => notices.error(format!("A switch into beta mode was cut short, and not all of it could be undone: {e}")),
         }
+        // A release candidate's beta mode (BP21) ends once this launcher is that release or newer:
+        // the release's own files go back in, as everyone's.
+        if crate::beta::state(&game.dir).is_some_and(|s| crate::beta::rc_superseded(&s, env!("FE_RELEASE"))) {
+            match crate::beta::restore(&game.dir) {
+                Ok(()) => notices.info("The release candidate you tested is released: beta mode is off and you're on the release."),
+                Err(e) => notices.error(format!("The release candidate you tested is released, but beta mode couldn't be turned off: {e}")),
+            }
+        }
         // Data version logging's files, from before it was off by default (0.4.2).
         if !game.cfg.hook_config.log_data_version {
             hooks_config::remove_data_version_files(&game.dir);

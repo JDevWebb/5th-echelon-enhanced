@@ -915,6 +915,13 @@ pub fn beta_payload(app: &tauri::AppHandle, programme: String, action: &'static 
     });
 }
 
+/// The tester badge on or off (BP22), in the background.
+pub fn beta_badge(app: &tauri::AppHandle, programme: String, on: bool) {
+    work(app, "Saving", move || {
+        launcher::beta::act(&programme, "badge", i64::from(on)).map(|()| if on { "Your TESTER tag shows in chat." } else { "Your TESTER tag is off." }.to_string())
+    });
+}
+
 /// One of the player's own actions on `programme`, in the background.
 pub fn beta_act(app: &tauri::AppHandle, programme: String, action: &'static str) {
     let title = match action {

@@ -71,6 +71,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/playtests/{id}/cancel", post(cancel_playtest))
         .route("/beta/{programme}/discord", post(set_discord))
         .route("/beta/{programme}/health", get(health))
+        .route("/beta/{programme}/credits", get(credits))
         .route("/beta/{programme}/rules", post(set_rules))
         .route("/beta/{programme}/builds/{build}/rollout", post(set_rollout))
 }
@@ -698,4 +699,20 @@ async fn set_discord(State(c): State<Shared>, Extension(client): Extension<Clien
         Ok(Err(why)) => fail(StatusCode::BAD_REQUEST, &why),
         Err(e) => internal(e),
     }
+}
+
+#[derive(Deserialize)]
+struct CreditsQuery {
+    /// Unix seconds: testers who played from then on (the release's first build's publishing).
+    #[serde(default)]
+    since: i64,
+}
+
+/// The testers to thank by name in a release's What's new (BP22): those who played from `since`
+/// on and agreed to be named.
+async fn credits(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Query(q): Query<CreditsQuery>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_credits(&programme, q.since).await.map_or_else(internal, |names| ok(json!({ "names": names })))
 }

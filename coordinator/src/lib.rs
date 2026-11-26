@@ -2636,7 +2636,7 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
     } else if matches!(action.as_str(), "check" | "issue" | "item" | "rsvp") {
         identity::beta_payload_message(host.as_str(), sent.time, &programme, &action, sent.value, &sent.text)
     } else {
-        let value = if matches!(action.as_str(), "away" | "files") {
+        let value = if matches!(action.as_str(), "away" | "files" | "badge") {
             sent.value.to_string()
         } else {
             String::new()

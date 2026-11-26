@@ -207,7 +207,7 @@ impl Coordinator {
     /// and whether they're a lead tester.
     pub(crate) async fn beta_testing_for(&self, programme: &str, identity: &str) -> sqlx::Result<Value> {
         let build = self.beta_current_build(programme).await?.unwrap_or(0);
-        let lead: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(lead), 0) FROM beta_members WHERE programme = ? AND identity = ?")
+        let (lead, badge): (i64, i64) = sqlx::query_as("SELECT COALESCE(MAX(lead), 0), COALESCE(MAX(badge), 0) FROM beta_members WHERE programme = ? AND identity = ?")
             .bind(programme)
             .bind(identity)
             .fetch_one(&self.pool)
@@ -221,7 +221,7 @@ impl Coordinator {
         .fetch_all(&self.pool)
         .await?;
         Ok(json!({
-            "build": build, "lead": lead != 0,
+            "build": build, "lead": lead != 0, "badge": badge != 0,
             "issues": self.beta_issues_for(programme, build).await?,
             "checklist": self.beta_checklist_for(programme, build, Some(identity)).await?,
             "linked": linked.into_iter().map(|(id, text, title, status)| json!({ "id": id, "text": text, "issue": title, "status": status })).collect::<Vec<_>>(),

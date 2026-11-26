@@ -240,25 +240,33 @@ impl Gate {
         if k.programme.is_none() || k.game_files.is_empty() {
             return Ok(());
         }
-        let Some((hashed, others)) = files else {
-            return Err("Your game didn't say which files it has: start it from the 5th Echelon launcher, in beta mode.".into());
-        };
-        for (name, sha) in hashed {
-            let known: Vec<&str> = k.game_files.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s.as_str()).collect();
-            if !known.is_empty() && !known.iter().any(|s| s.eq_ignore_ascii_case(sha)) {
-                return Err(format!(
-                    "{name} isn't the game's original file: beta testing needs the game's own files (repair the game in Steam or Ubisoft Connect)."
-                ));
-            }
-        }
-        if let Some(other) = others.iter().find(|o| !k.beta_files.iter().any(|b| b.eq_ignore_ascii_case(o))) {
+        files_against(&k.game_files, &k.beta_files, files)
+    }
+}
+
+/// Whether a game's files (as its add-on said) are only the originals in `game_files` and the
+/// beta's own `beta_files` (BP11): an error with what to tell the player.
+pub fn files_against(game_files: &[(String, String)], beta_files: &[String], files: Option<&(Vec<(String, String)>, Vec<String>)>) -> Result<(), String> {
+    let Some((hashed, others)) = files else {
+        return Err("Your game didn't say which files it has: start it from the 5th Echelon launcher, in beta mode.".into());
+    };
+    for (name, sha) in hashed {
+        let known: Vec<&str> = game_files.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, s)| s.as_str()).collect();
+        if !known.is_empty() && !known.iter().any(|s| s.eq_ignore_ascii_case(sha)) {
             return Err(format!(
-                "{other} changes the game: beta testing needs the original files. Move it aside in the launcher (Settings › Beta testing)."
+                "{name} isn't the game's original file: beta testing needs the game's own files (repair the game in Steam or Ubisoft Connect)."
             ));
         }
-        Ok(())
     }
+    if let Some(other) = others.iter().find(|o| !beta_files.iter().any(|b| b.eq_ignore_ascii_case(o))) {
+        return Err(format!(
+            "{other} changes the game: beta testing needs the original files. Move it aside in the launcher (Settings › Beta testing)."
+        ));
+    }
+    Ok(())
+}
 
+impl Gate {
     /// Of `online` (each player's id and identity), the ones to sign out: not members of this
     /// server's beta. None when it isn't a beta's server.
     pub fn sign_outs(&self, online: &[(u32, Option<String>)]) -> Vec<u32> {
@@ -287,7 +295,14 @@ pub fn gate() -> &'static Gate {
 
 /// Whether `user_id`'s game files may play here (BP11, at the game's sign-in).
 pub fn files_ok(user_id: u32) -> Result<(), String> {
-    GATE.files_ok(crate::clients::files(user_id).as_ref())
+    GATE.files_ok(crate::clients::files(user_id).as_ref())?;
+    // A release candidate's game on a live server (BP21): the original files and the rc's only.
+    if crate::clients::plays_rc(user_id) {
+        if let Some((game_files, rc_files)) = crate::clients::rc_files().filter(|(g, _)| !g.is_empty()) {
+            return files_against(&game_files, &rc_files, crate::clients::files(user_id).as_ref());
+        }
+    }
+    Ok(())
 }
 
 /// The playtests' bot accounts (BP14): the operator lists them, a name a line, in this file in the

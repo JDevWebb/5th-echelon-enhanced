@@ -83,6 +83,21 @@ fn write_whole(path: &Path, data: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Whether beta mode `s` is a release candidate's (BP21: its build's version is a release's with
+/// `-rc`, e.g. `0.5.7-rc.1`) that `own_release` (this launcher's) is or has passed.
+pub fn rc_superseded(s: &State, own_release: &str) -> bool {
+    let version = hooks_config::beta::parse(s.manifest.as_bytes()).map(|m| m.version).unwrap_or_default();
+    let Some((base, _)) = version.split_once("-rc") else { return false };
+    let parse = |v: &str| -> Option<[u32; 3]> {
+        let mut p = v.split('-').next()?.split('.').map(|x| x.parse().ok());
+        Some([p.next()??, p.next()??, p.next()??])
+    };
+    match (parse(base), parse(own_release)) {
+        (Some(rc), Some(own)) => own >= rc && !own_release.contains("-rc") && !own_release.ends_with("-dev"),
+        _ => false,
+    }
+}
+
 /// A manifest path (`src/SYSTEM/...`) relative to the SYSTEM folder.
 fn relative(path: &str) -> Option<&str> {
     path.strip_prefix(hooks_config::beta::SYSTEM)
@@ -592,6 +607,22 @@ mod tests {
         let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
         let checked = check_build(system, "ded", &m, &sig, &[&key.global_id()], &[])?;
         check_downloads(&checked, files.iter().map(|(p, d)| (format!("src/SYSTEM/{p}"), d.to_vec())).collect(), &NO_MEMBER)
+    }
+
+    /// BP21: an rc's beta mode ends once the launcher is its release, or a later one.
+    #[test]
+    fn a_release_candidate_ends_with_its_release() {
+        let state = |version: &str| State {
+            manifest: serde_json::json!({ "programme": "rc", "build": 1, "version": version, "domain": "scbl.example.org",
+                "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": "ab".repeat(32), "size": 10, "kind": "dll" }] })
+            .to_string(),
+            ..State::default()
+        };
+        assert!(rc_superseded(&state("0.5.7-rc.1"), "0.5.7"));
+        assert!(rc_superseded(&state("0.5.7-rc.1"), "0.5.8"));
+        assert!(!rc_superseded(&state("0.5.7-rc.1"), "0.5.6"), "an older launcher");
+        assert!(!rc_superseded(&state("0.5.7-rc.1"), "0.5.7-dev"), "a dev build isn't the release");
+        assert!(!rc_superseded(&state("ded-0.1.3"), "9.9.9"), "a beta's, not a release candidate's");
     }
 
     #[test]

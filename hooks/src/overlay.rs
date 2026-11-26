@@ -2247,6 +2247,10 @@ impl MyRenderLoop {
                                 ui.same_line();
                                 self.tag(ui, "IN GAME", pal().label, true);
                             }
+                            if m.tester {
+                                ui.same_line();
+                                self.tag(ui, "TESTER", pal().accent, true);
+                            }
                             ui.popup(&popup, || {
                                 if m.mine {
                                     if ui.menu_item("Delete") {

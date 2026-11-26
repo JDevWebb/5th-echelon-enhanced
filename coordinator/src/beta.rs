@@ -119,12 +119,18 @@ pub struct Programme {
     pub capacity: i64,
     #[serde(default)]
     pub server_id: Option<String>,
+    /// BP21: release candidates of 5th Echelon itself, played on the live servers (no test server).
+    #[serde(default)]
+    pub live: bool,
 }
 
 impl Programme {
     pub fn check(&self) -> Result<(), &'static str> {
         if !valid_id(&self.id) {
             return Err("An id is 1-32 lowercase letters, digits and hyphens.");
+        }
+        if self.live && self.server_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err("A release candidates' programme plays the live servers: it has no test server.");
         }
         if self.name.trim().is_empty() || !printable(&self.name, 60, false) || !printable(&self.description, 1000, true) {
             return Err("A name (at most 60 characters) and a description (at most 1000).");
@@ -576,6 +582,73 @@ impl Coordinator {
         )
     }
 
+    /// What every server's build rules carry of the release candidates' programmes (BP21): their
+    /// builds' DLLs (by SHA-256: rc builds carry no mark slot), active members, and the original
+    /// and own files for the file check. None when there's no live programme with a build.
+    pub(crate) async fn beta_rc_rules(&self) -> sqlx::Result<Option<Value>> {
+        let programmes: Vec<String> = sqlx::query_scalar("SELECT id FROM beta_programmes WHERE live = 1 AND state != 'ended'")
+            .fetch_all(&self.pool)
+            .await?;
+        let (mut builds, mut members, mut game_files, mut beta_files) = (Vec::<String>::new(), Vec::<String>::new(), Vec::<Value>::new(), Vec::<String>::new());
+        for programme in &programmes {
+            let manifests: Vec<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND retired_at IS NULL")
+                .bind(programme)
+                .fetch_all(&self.pool)
+                .await?;
+            for m in manifests.iter().filter_map(|m| hooks_config::beta::parse(m.as_bytes()).ok()) {
+                for f in &m.files {
+                    if f.kind == "dll" && f.slot.is_none() && !builds.contains(&f.sha256) {
+                        builds.push(f.sha256.clone());
+                    }
+                    if let Some(rel) = f.path.strip_prefix(hooks_config::beta::SYSTEM) {
+                        if !beta_files.iter().any(|b| b == rel) {
+                            beta_files.push(rel.to_string());
+                        }
+                    }
+                }
+                for g in &m.game_files {
+                    let g = json!({ "name": g.name, "sha256": g.sha256 });
+                    if !game_files.contains(&g) {
+                        game_files.push(g);
+                    }
+                }
+            }
+            let active: Vec<String> = sqlx::query_scalar("SELECT identity FROM beta_members WHERE programme = ? AND state = 'active'")
+                .bind(programme)
+                .fetch_all(&self.pool)
+                .await?;
+            members.extend(active);
+        }
+        if builds.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({ "builds": builds, "members": members, "game_files": game_files, "beta_files": beta_files })))
+    }
+
+    /// The identities wearing the tester badge (BP22): active members of any beta who chose it.
+    pub(crate) async fn beta_testers(&self) -> std::collections::HashSet<String> {
+        sqlx::query_scalar::<_, String>("SELECT DISTINCT identity FROM beta_members WHERE state = 'active' AND badge = 1")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
+    /// The testers to thank in a release's What's new (BP22): members who played on a build
+    /// published from `since` on and agreed to be named (the form's credit box), by name.
+    pub(crate) async fn beta_credits(&self, programme: &str, since: i64) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT m.name FROM beta_members m JOIN beta_requests r ON r.programme = m.programme AND r.identity = m.identity
+             WHERE m.programme = ? AND m.state != 'removed' AND m.last_seen >= ? AND json_extract(r.answers, '$.credit') = 1
+             ORDER BY m.name COLLATE NOCASE",
+        )
+        .bind(programme)
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// Sets a programme's switches (BP18). False: no such programme.
     pub(crate) async fn beta_set_switches(&self, programme: &str, switches: &serde_json::Map<String, Value>) -> sqlx::Result<bool> {
         let done = sqlx::query("UPDATE beta_programmes SET switches = ? WHERE id = ?")
@@ -841,6 +914,18 @@ impl Coordinator {
     /// A player's own action on a programme. `Err` with why it can't be done.
     pub(crate) async fn beta_action(&self, programme: &str, identity: &str, action: &str, value: i64, now: i64) -> sqlx::Result<Result<(), &'static str>> {
         match action {
+            // BP22: wear the tester badge (value 1) or not (0), as an active member.
+            "badge" => {
+                let done = sqlx::query("UPDATE beta_members SET badge = ? WHERE programme = ? AND identity = ? AND state = 'active'")
+                    .bind(i64::from(value != 0))
+                    .bind(programme)
+                    .bind(identity)
+                    .execute(&self.pool)
+                    .await?;
+                if done.rows_affected() == 0 {
+                    return Ok(Err("The tester badge is for the beta's active members."));
+                }
+            }
             "withdraw" => {
                 let done =
                     sqlx::query("UPDATE beta_requests SET state = 'withdrawn', decided_at = ? WHERE programme = ? AND identity = ? AND state IN ('pending', 'waiting', 'offered')")
@@ -1031,9 +1116,9 @@ impl Coordinator {
     /// line; an ended programme's members are let go (their launchers leave beta mode).
     pub(crate) async fn beta_save_programme(&self, p: &Programme, by: &str, now: i64) -> sqlx::Result<()> {
         sqlx::query(
-            "INSERT INTO beta_programmes (id, name, description, state, capacity, server_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO beta_programmes (id, name, description, state, capacity, server_id, live, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, state = excluded.state,
-                 capacity = excluded.capacity, server_id = excluded.server_id",
+                 capacity = excluded.capacity, server_id = excluded.server_id, live = excluded.live",
         )
         .bind(&p.id)
         .bind(p.name.trim())
@@ -1041,6 +1126,7 @@ impl Coordinator {
         .bind(&p.state)
         .bind(p.capacity)
         .bind(p.server_id.as_deref().filter(|s| !s.is_empty()))
+        .bind(p.live)
         .bind(by)
         .bind(now)
         .execute(&self.pool)
@@ -1168,8 +1254,8 @@ impl Coordinator {
 
     /// The admin's overview: each programme with its counts.
     pub(crate) async fn beta_overview(&self) -> sqlx::Result<Value> {
-        let rows: Vec<(String, String, String, String, i64, Option<String>, String, bool, String, i64, i64, i64, i64, i64)> = sqlx::query_as(
-            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id, p.switches, p.discord_webhook IS NOT NULL, p.pull_rule, p.rollout_hours,
+        let rows: Vec<(String, String, String, String, i64, Option<String>, String, bool, String, i64, bool, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id, p.switches, p.discord_webhook IS NOT NULL, p.pull_rule, p.rollout_hours, p.live,
                 (SELECT COUNT(*) FROM beta_members m WHERE m.programme = p.id AND m.state = 'active'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'pending'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'waiting'),
@@ -1184,10 +1270,10 @@ impl Coordinator {
         let programmes: Vec<Value> = rows
             .into_iter()
             .map(
-                |(id, name, description, state, capacity, server_id, switches, discord, pull_rule, rollout_hours, active, pending, waiting, offered)| {
+                |(id, name, description, state, capacity, server_id, switches, discord, pull_rule, rollout_hours, live, active, pending, waiting, offered)| {
                     json!({ "id": id, "name": name, "description": description, "state": state, "capacity": capacity, "server_id": server_id,
                         "switches": serde_json::from_str::<Value>(&switches).unwrap_or_else(|_| json!({})), "discord": discord,
-                        "pull_rule": crate::beta_health::PullRule::parse(&pull_rule), "rollout_hours": rollout_hours,
+                        "pull_rule": crate::beta_health::PullRule::parse(&pull_rule), "rollout_hours": rollout_hours, "live": live,
                         "active": active, "pending": pending, "waiting": waiting, "offered": offered,
                         "feedback": feedback.iter().find(|(p, _)| *p == id).map_or(0, |f| f.1) })
                 },

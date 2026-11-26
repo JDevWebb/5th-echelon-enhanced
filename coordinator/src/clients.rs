@@ -111,6 +111,8 @@ impl Coordinator {
             "mode": mode,
             "builds": builds.into_iter().map(|(_, _, sha)| sha).collect::<Vec<_>>(),
             "allowed": self.allowed_clients().await?.into_iter().map(|(identity, ..)| identity).collect::<Vec<_>>(),
+            // BP21: release candidates' builds, for their testers only.
+            "rc": self.beta_rc_rules().await?,
         }))
     }
 }

@@ -120,6 +120,8 @@ struct Kept {
     deletes: i64,
     /// Typed in the game (its overlay); an older coordinator says nothing: the launcher.
     from_game: bool,
+    /// The sender wears the tester badge (BP22, from the coordinator's list).
+    tester: bool,
 }
 
 impl Kept {
@@ -146,6 +148,7 @@ impl Kept {
                 .collect(),
             deletes: v["deletes"].as_i64().unwrap_or_default(),
             from_game: v["from_game"].as_bool().unwrap_or_default(),
+            tester: v["tester"].as_bool().unwrap_or_default(),
         })
     }
 
@@ -164,6 +167,7 @@ impl Kept {
             mentions_me: !my_name.is_empty() && self.from != me && self.body.to_lowercase().contains(&mention),
             deletes: self.deletes,
             from_game: self.from_game,
+            tester: self.tester,
         }
     }
 }

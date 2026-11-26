@@ -1729,9 +1729,18 @@ impl MyUsers {
     /// build) when it isn't; refused too when the network enforces it.
     async fn check_build(&self, user_id: u32, username: &str, client: &str, build: &str) -> Result<(), Status> {
         let identity = self.storage.find_person(user_id).await.map_err(internal)?.and_then(|p| p.global_id);
+        // A release candidate's game (BP21): its files are checked at the game's sign-in.
+        if client.starts_with("game/") {
+            crate::clients::note_rc(user_id, crate::clients::is_rc_build(build));
+        }
         let crate::clients::Verdict::Unverified { why, enforced } = crate::clients::judge(build, identity.as_deref()) else {
             return Ok(());
         };
+        if crate::clients::is_rc_build(build) {
+            return Err(Status::failed_precondition(
+                "This is a 5th Echelon release candidate, for its testers only. Turn off beta mode in the launcher (Settings › Beta testing) to play with the release.",
+            ));
+        }
         let short: String = build.chars().take(16).collect();
         if crate::clients::worth_saying(&format!("build/{user_id}/{short}")) {
             warn!(

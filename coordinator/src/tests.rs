@@ -7593,3 +7593,70 @@ async fn beta_builds_are_pulled_staged_and_kept_to_cohorts() {
     t.c.beta_rollouts(now + 25 * 3600).await.unwrap();
     assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act("build"))).await.1["build"].as_i64(), Some(3));
 }
+
+/// 0.5.7's BP21 and BP22: a release candidates' programme has no test server; every server's
+/// build rules carry its builds and members; a member wears the tester badge if they choose; the
+/// credits list who agreed to be named.
+#[tokio::test]
+async fn release_candidates_play_live_for_their_testers_and_testers_are_credited() {
+    let t = start("beta-rc").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let beta_key = identity::Identity::generate();
+    beta::add_beta_key(beta_key.global_id());
+    let oni = identity::Identity::generate();
+    t.changes(&a, json!([link(&oni, "server-a", "Oni")])).await;
+    let with_server = json!({ "id": "rc", "name": "Release candidates", "state": "open", "capacity": 20, "server_id": "server-a", "live": true });
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(with_server)).await.0,
+        StatusCode::BAD_REQUEST,
+        "no test server"
+    );
+    let rc = json!({ "id": "rc", "name": "Release candidates", "state": "open", "capacity": 20, "live": true });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(rc)).await.0, StatusCode::OK);
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true, "credit": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "rc", &answers)) });
+    t.call("POST", "/v1/beta/rc/request", None, Some(ask)).await;
+    let (_, v) = admin_call(&r, "GET", "/api/beta/rc/requests?state=pending", &cookie, None).await;
+    let rid = v["requests"][0]["id"].as_i64().unwrap();
+    admin_call(&r, "POST", &format!("/api/beta/requests/{rid}"), &cookie, Some(json!({ "approve": true }))).await;
+    let dll = "cd".repeat(32);
+    let m = json!({ "programme": "rc", "build": 1, "version": "0.5.7-rc.1", "domain": "scbl.example.org",
+                    "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": dll, "size": 1000, "kind": "dll" }],
+                    "game_files": [{ "name": "Blacklist_DX11_game.exe", "sha256": "ef".repeat(32) }] })
+    .to_string();
+    let publish = json!({ "signature": beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), "manifest": m });
+    assert_eq!(admin_call(&r, "POST", "/api/beta/rc/builds", &cookie, Some(publish)).await.0, StatusCode::OK);
+    // Every server's answer: the rc's build and its testers.
+    let (_, v) = t
+        .call("POST", "/v1/heartbeat", Some(&a), Some(json!({ "name": "server-a", "host": "server-a", "listed": true })))
+        .await;
+    let rules = &v["clients"]["rc"];
+    assert_eq!((rules["builds"].clone(), rules["members"].clone()), (json!([dll]), json!([oni.global_id()])), "{v}");
+    assert_eq!(rules["beta_files"], json!(["uplay_r1_loader.dll"]));
+    assert!(v["beta"].is_null(), "not a beta's test server");
+
+    // The badge: Oni's choice, from the member list.
+    assert!(t.c.beta_testers().await.is_empty());
+    let badge = |on: i64| {
+        let time = identity::now();
+        json!({ "identity": oni.global_id(), "time": time, "value": on,
+                "signature": oni.sign(&identity::beta_action_message("coordinator.test", time, "rc", "badge", &on.to_string())) })
+    };
+    assert_eq!(t.call("POST", "/v1/beta/rc/badge", None, Some(badge(1))).await.0, StatusCode::OK);
+    assert!(t.c.beta_testers().await.contains(&oni.global_id()));
+    // The credits: Oni played and agreed to be named.
+    sqlx::query("UPDATE beta_members SET last_seen = ? WHERE identity = ?")
+        .bind(identity::now())
+        .bind(oni.global_id())
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let (_, v) = admin_call(&r, "GET", "/api/beta/rc/credits?since=0", &cookie, None).await;
+    assert_eq!(v["names"], json!(["Oni"]), "{v}");
+    assert_eq!(t.call("POST", "/v1/beta/rc/badge", None, Some(badge(0))).await.0, StatusCode::OK);
+    assert!(t.c.beta_testers().await.is_empty());
+}

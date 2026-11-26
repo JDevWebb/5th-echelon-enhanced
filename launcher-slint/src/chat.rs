@@ -330,6 +330,8 @@ pub struct MessageView {
     friend: bool,
     /// Typed in the game (its overlay), not the launcher.
     from_game: bool,
+    /// A beta tester who chose to show it (BP22).
+    tester: bool,
 }
 
 /// Someone joined or left the player's lobby.
@@ -457,6 +459,7 @@ pub fn chat(app: tauri::AppHandle, state: tauri::State<Chat>, tab: String, with:
             mentions_me: m.mentions_me,
             friend: friends.contains(m.from.as_str()),
             from_game: m.from_game,
+            tester: m.tester,
         })
         .collect();
     let lobby_events = match tab {

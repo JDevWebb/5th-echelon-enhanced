@@ -44,6 +44,8 @@ pub struct Msg {
     pub mentions_me: bool,
     /// Typed in the game (an overlay's), not a launcher: the IN GAME tag.
     pub from_game: bool,
+    /// A beta tester who chose to show it (BP22): the TESTER tag.
+    pub tester: bool,
 }
 
 /// Someone joined or left the player's lobby (from a server that says).
@@ -71,6 +73,7 @@ impl Msg {
             mine: m.mine,
             mentions_me: m.mentions_me,
             from_game: m.from_game,
+            tester: m.tester,
         }
     }
 

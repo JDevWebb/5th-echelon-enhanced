@@ -85,7 +85,11 @@ pub fn request_body(coordinator: &str, identity: &identity::Identity, programme:
 /// `files` (download links for build `value`).
 pub fn action_body(coordinator: &str, identity: &identity::Identity, programme: &str, action: &str, value: i64, time: i64) -> (String, serde_json::Value) {
     let host = host_of(coordinator);
-    let signed_value = if matches!(action, "away" | "files") { value.to_string() } else { String::new() };
+    let signed_value = if matches!(action, "away" | "files" | "badge") {
+        value.to_string()
+    } else {
+        String::new()
+    };
     let body = serde_json::json!({
         "identity": identity.global_id(),
         "time": time,
@@ -180,6 +184,9 @@ pub struct Testing {
     pub build: i64,
     #[serde(default)]
     pub lead: bool,
+    /// Wears the tester badge (BP22).
+    #[serde(default)]
+    pub badge: bool,
     #[serde(default)]
     pub issues: Vec<Issue>,
     #[serde(default)]
