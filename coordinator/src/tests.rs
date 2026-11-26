@@ -7482,7 +7482,11 @@ async fn beta_builds_are_pulled_staged_and_kept_to_cohorts() {
     let cookie = admin_cookie(&t, "admin1", 3600).await;
     let beta_key = identity::Identity::generate();
     beta::add_beta_key(beta_key.global_id());
-    let oni = identity::Identity::generate();
+    // Not in every share of build 3 (its bucket 0 is in all of 1 to 100): the test takes it out
+    // of one below.
+    let oni = std::iter::repeat_with(identity::Identity::generate)
+        .find(|id| !crate::beta_health::in_share(&id.global_id(), 3, 1))
+        .unwrap();
     t.changes(&a, json!([link(&oni, "server-a", "Oni")])).await;
     let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
     admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await;
