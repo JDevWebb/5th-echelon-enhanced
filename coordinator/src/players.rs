@@ -849,6 +849,35 @@ impl Coordinator {
             .collect())
     }
 
+    /// A player's own events of the last `days` days (1 to 14), newest first, for their page's
+    /// timeline: what they did and what went wrong, without the ones a game sends all the time
+    /// (witness reports, stats, logs, room updates, settings) or folded in elsewhere. At most
+    /// [`TIMELINE_MOST`].
+    pub(crate) async fn player_timeline(&self, server: &str, id: i64, days: i64, now: i64) -> sqlx::Result<Value> {
+        let since = now - days.clamp(1, 14) * 86_400;
+        let rows: Vec<(i64, i64, String, String, i64)> = sqlx::query_as(
+            "SELECT at, last_at, kind, detail, count FROM session_events
+              WHERE server_id = ? AND player = ? AND at >= ?
+                AND kind NOT IN ('witness', 'witnessed', 'stats', 'client_log', 'room_update', 'round_settings', 'crash_fixes',
+                                 'game_files', 'profile', 'relay_pings', 'request_error')
+              ORDER BY at DESC, id DESC LIMIT ?",
+        )
+        .bind(server)
+        .bind(id)
+        .bind(since)
+        .bind(TIMELINE_MOST)
+        .fetch_all(&self.pool)
+        .await?;
+        let events: Vec<Value> = rows
+            .into_iter()
+            .map(|(at, last_at, kind, detail, count)| {
+                json!({ "at": at, "last_at": last_at, "kind": kind, "count": count, "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null) })
+            })
+            .collect();
+        let more = i64::try_from(events.len()).unwrap_or(i64::MAX) >= TIMELINE_MOST;
+        Ok(json!({ "since": since, "events": events, "more": more }))
+    }
+
     /// The add-on's own fair-play reports for a player (their `fair_play` session events of the
     /// last 30 days), newest first: the same check with the same finding is one line, with how
     /// many times and when first and last. At most [`FAIR_PLAY_SHOWN`] lines.
@@ -1132,6 +1161,8 @@ pub(crate) struct SessionDays {
 
 /// The most lines of fair-play reports a player's page shows.
 const FAIR_PLAY_SHOWN: usize = 50;
+/// The most events a player's timeline gives.
+const TIMELINE_MOST: i64 = 800;
 
 /// Folds fair_play events (at, last at, detail JSON, count) into lines: one per check and
 /// finding, newest first.

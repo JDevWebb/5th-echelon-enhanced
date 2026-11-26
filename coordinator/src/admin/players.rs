@@ -41,6 +41,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/players/{server}/{id}", get(detail))
         .route("/players/{server}/{id}/actions", post(act))
         .route("/players/{server}/{id}/content", get(content))
+        .route("/players/{server}/{id}/timeline", get(timeline))
         .route("/players/{server}/{id}/tester", post(tester))
         .route("/actions/{id}", get(action))
         .route("/matches-report", get(matches_report))
@@ -62,6 +63,26 @@ async fn detail(State(c): State<Shared>, Extension(client): Extension<Client>, h
         Ok(None) => fail(StatusCode::NOT_FOUND, "no such player"),
         Err(e) => internal(e),
     }
+}
+
+#[derive(Deserialize)]
+struct TimelineQuery {
+    #[serde(default)]
+    days: Option<i64>,
+}
+
+/// A player's own events, newest first (their page's timeline).
+async fn timeline(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((server, id)): Path<(String, i64)>,
+    Query(q): Query<TimelineQuery>,
+) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.player_timeline(&server, id, q.days.unwrap_or(3), identity::now()).await.map_or_else(internal, ok)
 }
 
 /// The player's latest ShadowNet snapshot (content.rs): admins only.

@@ -7747,6 +7747,18 @@ async fn home_shows_the_network_day_by_day_and_search_finds_across_kinds() {
     .execute(&t.c.pool)
     .await
     .unwrap();
+    // Their timeline: their own events, newest first, without what games send all the time.
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 20, ?, ?, 7, 'Oni', 'witness', '{}')")
+        .bind(now)
+        .bind(now)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let (status, v) = admin_call(&r, "GET", "/api/players/server-a/7/timeline?days=1", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let kinds: Vec<&str> = v["events"].as_array().unwrap().iter().filter_map(|e| e["kind"].as_str()).collect();
+    assert!(kinds.contains(&"crash") && kinds.contains(&"join") && kinds.contains(&"fair_play"), "{kinds:?}");
+    assert!(!kinds.contains(&"witness"), "{kinds:?}");
     // The player's page has the reports they sent.
     let (_, v) = admin_call(&r, "GET", "/api/players/server-a/7", &cookie, None).await;
     assert_eq!(v["reports_sent"][0]["id"], "r1", "{v}");

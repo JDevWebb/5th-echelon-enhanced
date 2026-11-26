@@ -8,7 +8,7 @@
       <Stat :value="data ? fmt.n(data.counts.alert) : '–'" label="Alerts" :tone="alertTone" />
     </template>
   </PageTop>
-  <div class="grid split">
+  <div class="grid split" :class="{ 'with-context': context }">
     <section class="panel list">
       <header class="filters">
         <div class="seg" role="group" aria-label="Show">
@@ -91,6 +91,7 @@
       <div class="row end"><RouterLink class="btn small primary" to="/alerts">Open Alerts</RouterLink></div>
     </section>
     <section v-else class="panel"><div class="empty">{{ data?.counts.all ? 'Pick something from the list.' : 'All clear.' }}</div></section>
+    <PlayerContext v-if="context" :key="`${context.identity}|${context.name}|${context.server}`" class="context-col" v-bind="context" />
   </div>
 </template>
 
@@ -101,6 +102,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import PageTop from '../components/PageTop.vue';
+import PlayerContext from '../components/PlayerContext.vue';
 import ReportDetail from '../components/ReportDetail.vue';
 import Stat from '../components/Stat.vue';
 import SupportThread from '../components/SupportThread.vue';
@@ -146,6 +148,12 @@ const openKey = computed(() => (typeof route.query.open === 'string' ? route.que
 const kept = ref(null);
 const open = computed(() => (data.value?.items || []).find(i => id(i) === openKey.value) || (kept.value && id(kept.value) === openKey.value ? kept.value : null));
 watch(open, i => { if (i) kept.value = i; });
+// The side panel: the player behind a support conversation, a report or a reported message.
+const context = computed(() => {
+  const i = open.value;
+  if (!i || !['support', 'report', 'chat'].includes(i.kind)) return null;
+  return { identity: i.kind === 'support' ? i.key : '', name: i.who || '', server: i.server || '' };
+});
 const pick = i => router.replace({ path: '/inbox', query: { open: id(i) } });
 const close = () => router.replace({ path: '/inbox' });
 function dropped() {
@@ -218,6 +226,11 @@ onUnmounted(() => window.removeEventListener('keydown', keys));
 
 <style scoped>
 .split { grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.3fr); align-items: start; }
+.split.with-context { grid-template-columns: minmax(300px, 0.8fr) minmax(0, 1.3fr) minmax(240px, 300px); }
+@media (max-width: 1400px) {
+  .split.with-context { grid-template-columns: minmax(320px, 0.9fr) minmax(0, 1.3fr); }
+  .split.with-context .context-col { grid-column: 2; }
+}
 .filters { flex-wrap: wrap; gap: 8px; }
 .filters select { width: auto; }
 .items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-height: 70vh; overflow-y: auto; }
@@ -241,5 +254,5 @@ onUnmounted(() => window.removeEventListener('keydown', keys));
 .keys { margin: 10px 0 0; }
 .said { margin: 0 0 12px; padding: 10px 14px; border-left: 3px solid var(--warn); background: var(--panel-2); border-radius: 0 8px 8px 0; white-space: pre-wrap; word-break: break-word; }
 .end { justify-content: flex-end; flex-wrap: wrap; margin-top: 10px; }
-@media (max-width: 1100px) { .split { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .split, .split.with-context { grid-template-columns: 1fr; } .split.with-context .context-col { grid-column: auto; } }
 </style>

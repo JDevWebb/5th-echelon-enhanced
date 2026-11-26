@@ -488,3 +488,32 @@ button.search kbd { margin-left: auto; }
 .palette-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette-foot { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 16px; border-top: 1px solid var(--line); }
 .palette .empty { padding: 24px 16px; }
+
+/* A player's timeline (components/PlayerTimeline.vue): sessions on the left, a session's events. */
+.bad-text { color: var(--bad); }
+.tl { display: grid; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.tl-sessions { display: flex; flex-direction: column; gap: 6px; max-height: 560px; overflow-y: auto; }
+.tl-session { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; height: auto; padding: 8px 10px; text-align: left; border-radius: 6px; font-weight: 400; }
+.tl-session[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.tl-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.tl-events li { display: grid; grid-template-columns: 52px 14px minmax(0, 1fr); gap: 10px; align-items: start; }
+.tl-time { color: var(--muted); padding-top: 2px; }
+.tl-dot { position: relative; align-self: stretch; }
+.tl-dot::before { content: ""; position: absolute; left: 2px; top: 6px; width: 10px; height: 10px; border-radius: 2px; background: var(--line-2); }
+.tl-dot::after { content: ""; position: absolute; left: 6.5px; top: 20px; bottom: -6px; width: 1px; background: var(--line); }
+.tl-events li:last-child .tl-dot::after { display: none; }
+.tl-events li.ok .tl-dot::before { background: var(--ok); }
+.tl-events li.warn .tl-dot::before { background: var(--warn); }
+.tl-events li.bad .tl-dot::before { background: var(--bad); }
+.tl-what { display: flex; flex-direction: column; gap: 1px; padding-bottom: 12px; line-height: 1.4; min-width: 0; }
+@media (max-width: 760px) { .tl { grid-template-columns: minmax(0, 1fr); } .tl-sessions { max-height: 220px; } }
+
+/* Triage's side panel (components/PlayerContext.vue). */
+.context { display: flex; flex-direction: column; gap: 12px; }
+.context-who { display: flex; flex-direction: column; gap: 2px; }
+.context-who b { font-size: 16px; }
+.context-facts { margin: 0; display: flex; flex-direction: column; }
+.context-facts dt { font-size: 12px; color: var(--muted); padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.context-facts dt:first-child { border-top: 0; padding-top: 0; }
+.context-facts dd { margin: 0 0 8px; font-weight: 600; }
+.ok-text { color: var(--ok); }

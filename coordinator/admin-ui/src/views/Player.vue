@@ -62,6 +62,7 @@
       <div class="col">
         <!-- Activity: the last 5 days, as the Sessions page sees them, and what went wrong. -->
         <template v-if="tab === 'activity'">
+          <PlayerTimeline :server="server" :id="id" :name="p.name" />
           <section class="panel">
             <header>
               <h2>The last 5 days</h2>
@@ -280,6 +281,7 @@ import { ensureOverview } from '../lib/data.js';
 import { confirmBox } from '../lib/dialogs.js';
 import { session } from '../lib/session.js';
 import { features } from '../lib/features.js';
+import PlayerTimeline from '../components/PlayerTimeline.vue';
 import { fmt, PALETTE, PROBLEMS, serverName } from '../lib/fmt.js';
 import { live } from '../lib/live.js';
 import { endText, markClass, stayTitle } from '../lib/stays.js';
