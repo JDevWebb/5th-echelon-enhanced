@@ -1,5 +1,5 @@
 <template>
-  <PageTop title="Inbox" sub="Everything waiting on an admin: support conversations, player reports, reported chat, new crashes and open alerts. Deal with them here or on their own pages.">
+  <PageTop title="Triage" sub="Everything waiting on an admin: support conversations, player reports, reported chat, new crashes and open alerts. Deal with them here or on their own tabs.">
     <template #stats>
       <Stat :value="data ? fmt.n(data.counts.all) : '–'" label="Waiting" :tone="data?.counts.all ? 'warn' : ''" />
       <Stat :value="data ? fmt.n(data.counts.support) : '–'" label="Support" />
@@ -16,6 +16,7 @@
             {{ label }}<span v-if="data && data.counts[id]" class="muted"> {{ data.counts[id] }}</span>
           </button>
         </div>
+        <label class="small nowrap row" style="gap: 6px"><input v-model="oldestFirst" type="checkbox"> Longest waiting first</label>
         <select v-model="server" aria-label="Server">
           <option value="">All servers</option>
           <option v-for="sv in servers" :key="sv.id" :value="sv.id">{{ serverName(sv) }}</option>
@@ -133,7 +134,12 @@ const alertTone = computed(() => { const a = (data.value?.items || []).filter(i 
 const kind = ref('all');
 const server = ref('');
 const id = i => `${i.kind}:${i.key}`;
-const shown = computed(() => (data.value?.items || []).filter(i => (kind.value === 'all' || i.kind === kind.value) && (!server.value || i.server === server.value)));
+// Newest first as the server sends them, or the longest waiting first (Home's order).
+const oldestFirst = ref(route.query.order === 'oldest');
+const shown = computed(() => {
+  const list = (data.value?.items || []).filter(i => (kind.value === 'all' || i.kind === kind.value) && (!server.value || i.server === server.value));
+  return oldestFirst.value ? [...list].sort((a, b) => (a.at || 0) - (b.at || 0)) : list;
+});
 
 // The picked one, by its address (it stays open while the list reloads, until it's dealt with).
 const openKey = computed(() => (typeof route.query.open === 'string' ? route.query.open : ''));

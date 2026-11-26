@@ -99,6 +99,19 @@
               </li>
             </ul>
           </section>
+          <section class="panel">
+            <header><h2>Their reports to us</h2><span class="small muted">the latest 20</span></header>
+            <div v-if="!(d.reports_sent || []).length" class="empty">None sent.</div>
+            <ul v-else class="plain-list">
+              <li v-for="r in d.reports_sent" :key="r.id">
+                <RouterLink class="row-link" :to="`/reports/${r.id}`">
+                  <span class="pill" :class="r.status === 'open' ? 'warn' : ''">{{ r.status }}</span>
+                  <span class="grow attention-text"><b>{{ r.comment || (Array.isArray(r.problems) && r.problems.length ? r.problems.map(x => PROBLEMS[x] || x).join(', ') : 'No comment') }}</b><span class="small muted">{{ r.rating ? `Rated the session ${r.rating}` : 'A report' }}</span></span>
+                  <span class="small faint mono nowrap">{{ fmt.ago(r.at) }}</span>
+                </RouterLink>
+              </li>
+            </ul>
+          </section>
         </template>
 
         <template v-else-if="tab === 'sessions'">
@@ -267,7 +280,7 @@ import { ensureOverview } from '../lib/data.js';
 import { confirmBox } from '../lib/dialogs.js';
 import { session } from '../lib/session.js';
 import { features } from '../lib/features.js';
-import { fmt, PALETTE, serverName } from '../lib/fmt.js';
+import { fmt, PALETTE, PROBLEMS, serverName } from '../lib/fmt.js';
 import { live } from '../lib/live.js';
 import { endText, markClass, stayTitle } from '../lib/stays.js';
 import { openModal, toast } from '../lib/ui.js';

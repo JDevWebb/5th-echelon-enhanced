@@ -1,5 +1,5 @@
 <template>
-  <PageTop title="Traffic" :tabs="NETWORK_TABS" sub="Traffic: bandwidth, relayed traffic and round trips.">
+  <PageTop title="Traffic" sub="Traffic: bandwidth, relayed traffic and round trips.">
     <template #stats>
       <Stat :value="pulse.now.servers ? fmt.bits(pulse.now.bps) : '–'" label="Bandwidth now" :sub="pulse.now.servers ? `${pulse.now.servers} servers reporting` : 'waiting for the servers\' pulse'" />
       <Stat :value="pulse.now.servers ? fmt.bits(pulse.now.relayed) : '–'" label="Relayed now" tone="warn" />
@@ -37,7 +37,6 @@ import PageTop from '../components/PageTop.vue';
 import RangePicker from '../components/RangePicker.vue';
 import LineChart from '../components/LineChart.vue';
 import Stat from '../components/Stat.vue';
-import { NETWORK_TABS } from '../router.js';
 import { api } from '../lib/api.js';
 import { ensureOverview, useLoad } from '../lib/data.js';
 import { colorFor, flag, fmt, liveTotals, RANGES, serverName, seriesFor } from '../lib/fmt.js';

@@ -1,8 +1,8 @@
 import { createRouter, createWebHashHistory } from 'vue-router';
 
-// The side menu, in groups: [id, label, icon (SVG shapes, 24 × 24, stroked)]. A group with
-// no title comes first. Support work starts in the Inbox, which gathers what the other pages
-// hold; each page still deals with its own.
+// The side menu: eight sections (the admin redesign, 0.5.7), each opening its first page; a
+// section of several pages shows them as tabs at the top of each (PageTop). Icons: SVG shapes,
+// 24 × 24, stroked.
 const ICON = {
   inbox: '<path d="M3 13h5l2 3h4l2-3h5"/><path d="M5 5h14l2 8v6H3v-6z"/>',
   players: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.6.8 2.6 2.5 3 5.2"/>',
@@ -22,26 +22,39 @@ const ICON = {
   matches: '<path d="M4 5h16M4 12h16M4 19h10"/><circle cx="18" cy="19" r="2"/>',
   review: '<path d="M5 4h14v16H5z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
   beta: '<path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4a2 2 0 0 0 1.8-3l-5-9V3"/><path d="M7.5 15h9"/>',
+  home: '<path d="M3.5 11 12 4l8.5 7"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/>',
+  health: '<path d="M3 12h4l2-5 4 10 2-5h6"/>',
 };
-const item = (id, label) => [id, label, ICON[id]];
-export const NAV = [
-  ['', [item('inbox', 'Inbox'), item('players', 'Players')]],
-  ['Support', [item('support', 'Support'), item('reports', 'Reports'), item('moderation', 'Chat and names')]],
-  ['Network', [item('overview', 'Overview'), item('servers', 'Servers'), item('live', 'Live matches'), item('matches', 'Matches'), item('review', 'Data review'), item('sessions', 'Sessions'), item('network', 'Traffic')]],
-  ['Game health', [item('crashes', 'Crashes')]],
-  ['Operations', [item('updates', 'Releases'), item('beta', 'Beta'), item('roadmap', 'Roadmap'), item('alerts', 'Alerts'), item('security', 'Admins and security')]],
+export const SECTIONS = [
+  { id: 'home', label: 'Home', icon: ICON.home, pages: [['home', 'Home']] },
+  { id: 'triage', label: 'Triage', icon: ICON.inbox, pages: [['inbox', 'Everything waiting'], ['support', 'Support'], ['reports', 'Player reports'], ['moderation', 'Chat and names']] },
+  { id: 'players', label: 'Players', icon: ICON.players, pages: [['players', 'Players']] },
+  { id: 'matches', label: 'Matches and replays', icon: ICON.matches, pages: [['live', 'Live now'], ['matches', 'Matches'], ['sessions', 'Sessions'], ['review', 'Data review'], ['replay', 'Replays']] },
+  { id: 'health', label: 'Game health', icon: ICON.health, pages: [['health', 'Summary'], ['crashes', 'Crashes']] },
+  { id: 'network', label: 'Network', icon: ICON.network, pages: [['overview', 'Overview'], ['servers', 'Servers'], ['network', 'Traffic'], ['bandwidth', 'Bandwidth'], ['activity', 'Activity']] },
+  { id: 'releases', label: 'Releases and beta', icon: ICON.updates, pages: [['updates', 'Releases'], ['beta', 'Beta'], ['roadmap', 'Roadmap']] },
+  { id: 'admin', label: 'Admin and security', icon: ICON.security, pages: [['security', 'Admins and sign-in'], ['audit', 'Audit log'], ['alerts', 'Alerts']] },
 ];
-
-/** Pages shown as tabs of another page in the rail: Bandwidth and Activity under Network,
- * the audit log under Security. */
-export const PARENT = { bandwidth: 'network', activity: 'network', audit: 'security', match: 'matches' };
-export const NETWORK_TABS = [['/network', 'Live traffic'], ['/bandwidth', 'Bandwidth'], ['/activity', 'Activity']];
-export const SECURITY_TABS = [['/security', 'Sign-in and admins'], ['/audit', 'Audit log']];
+/** Pages only a coordinator keeping a roadmap has (the community network's): Support and Roadmap. */
+export const ROADMAP_PAGES = ['support', 'roadmap'];
+/** A page's path, by its id: the first part of its path, but for Replays (its file opener). */
+export const pagePath = id => (id === 'replay' ? '/replay/files' : `/${id}`);
+/** Detail pages, by the first part of their path: the page whose tab they light. */
+const DETAIL = { match: 'matches', triage: 'inbox' };
+/** The section and page the path's first part `page` belongs to. */
+export function placeOf(page) {
+  const id = DETAIL[page] || page || 'home';
+  const section = SECTIONS.find(sec => sec.pages.some(([p]) => p === id));
+  return { section, page: id };
+}
 
 export const router = createRouter({
   history: createWebHashHistory(),
   routes: [
-    { path: '/', redirect: '/inbox' },
+    { path: '/', redirect: '/home' },
+    { path: '/home', component: () => import('./views/Home.vue') },
+    { path: '/health', component: () => import('./views/Health.vue') },
+    { path: '/triage', redirect: '/inbox' },
     { path: '/inbox', component: () => import('./views/Inbox.vue') },
     { path: '/overview', component: () => import('./views/Overview.vue') },
     { path: '/servers', component: () => import('./views/Servers.vue') },
@@ -70,6 +83,6 @@ export const router = createRouter({
     { path: '/beta', component: () => import('./views/Beta.vue') },
     { path: '/security', component: () => import('./views/Security.vue') },
     { path: '/audit', component: () => import('./views/Audit.vue') },
-    { path: '/:rest(.*)*', redirect: '/inbox' },
+    { path: '/:rest(.*)*', redirect: '/home' },
   ],
 });

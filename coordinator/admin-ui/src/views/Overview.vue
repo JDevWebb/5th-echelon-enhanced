@@ -7,7 +7,7 @@
         <Stat :value="fmt.n(Math.max(o.peak_24h || 0, players))" label="Peak, 24 h" sub="most online at once" />
         <Stat :value="fmt.n(sessions)" label="Sessions" :sub="pulse.now.servers ? `${fmt.n(pulse.now.matches)} matches running` : 'lobbies and matches'" />
         <Stat :value="fmt.n(online.length)" :unit="`/ ${o.servers.length}`" label="Servers up" :sub="`Coordinator ${o.coordinator.version} · ${delisted ? `${delisted} delisted` : 'all listed'}`" />
-        <RouterLink class="tile-link" to="/inbox"><Stat :value="fmt.n(waiting)" label="Needs you" :tone="waiting ? 'warn' : ''" sub="Open the Inbox →" /></RouterLink>
+        <RouterLink class="tile-link" to="/inbox"><Stat :value="fmt.n(waiting)" label="Needs you" :tone="waiting ? 'warn' : ''" sub="Open Triage →" /></RouterLink>
       </template>
       <span class="pill" :class="health.tone"><i class="dot" :class="health.tone"></i> {{ health.text }}</span>
       <RouterLink class="btn" to="/sessions">Sessions</RouterLink>

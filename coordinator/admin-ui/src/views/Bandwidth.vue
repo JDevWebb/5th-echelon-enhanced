@@ -1,5 +1,5 @@
 <template>
-  <PageTop title="Traffic" :tabs="NETWORK_TABS" :sub="data ? `${rangeLabel} · data in and out of every server, and what went through the relay.` : 'Data in and out of every server.'">
+  <PageTop title="Traffic" :sub="data ? `${rangeLabel} · data in and out of every server, and what went through the relay.` : 'Data in and out of every server.'">
     <template v-if="data" #stats>
       <Stat :value="fmt.size(total)" label="Transferred" sub="in and out" />
       <Stat :value="fmt.size(data.totals.rx)" label="In" tone="info" sub="players to the servers" />
@@ -84,7 +84,6 @@ import RangePicker from '../components/RangePicker.vue';
 import StackedBars from '../components/StackedBars.vue';
 import Bar from '../components/Bar.vue';
 import Stat from '../components/Stat.vue';
-import { NETWORK_TABS } from '../router.js';
 import { api } from '../lib/api.js';
 import { ensureOverview, useLoad } from '../lib/data.js';
 import { fmt, serverName } from '../lib/fmt.js';

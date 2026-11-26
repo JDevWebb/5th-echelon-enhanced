@@ -1,5 +1,5 @@
 <template>
-  <PageTop title="Admins and security" :tabs="SECURITY_TABS" sub="Audit log: sign-ins, failures and every change, newest first. Kept for 400 days.">
+  <PageTop title="Admins and security" sub="Audit log: sign-ins, failures and every change, newest first. Kept for 400 days.">
     <template #stats>
       <Stat :value="fmt.n(events.length)" label="Entries shown" :sub="more ? 'older ones below' : 'all of them'" />
       <Stat :value="fmt.n(today)" label="Last 24 hours" />
@@ -30,7 +30,6 @@
 import { computed, onMounted, ref } from 'vue';
 import PageTop from '../components/PageTop.vue';
 import Stat from '../components/Stat.vue';
-import { SECURITY_TABS } from '../router.js';
 import { api } from '../lib/api.js';
 import { fmt } from '../lib/fmt.js';
 import { live } from '../lib/live.js';
