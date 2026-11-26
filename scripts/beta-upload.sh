@@ -13,6 +13,9 @@
 #   FE_BETA_UPLOAD_R2_BUCKET=<the betas' bucket>
 #   FE_BETA_UPLOAD_R2_KEY_ID=...
 #   FE_BETA_UPLOAD_R2_SECRET=...
+# A lab's bucket (its own S3 store on a private Docker network): BETA_UPLOAD_NETWORK=<network>
+# runs the upload on that network, and FE_BETA_UPLOAD_R2_LAB_PLAIN_HTTP=1 in the env file takes
+# its http:// endpoint.
 set -eu
 cd "$(dirname "$0")/.."
 FOLDER=${1:?usage: scripts/beta-upload.sh <build folder> <manifest.json>}
@@ -35,6 +38,6 @@ trap 'rm -rf "$work"' EXIT
 OWNER="$(id -u):$(id -g)"
 docker run --rm -v "$PWD":/src:ro -w /src -e CARGO_TARGET_DIR=/tmp/target -e OWNER="$OWNER" -v "$work":/out \
   "$IMAGE" sh -c 'cargo build -q --locked --release -p beta-tool && cp /tmp/target/release/beta-tool /out/ && chown "$OWNER" /out/beta-tool'
-docker run --rm --read-only --user "$OWNER" --cap-drop ALL --security-opt no-new-privileges --env-file "$ENV_FILE" \
+docker run --rm ${BETA_UPLOAD_NETWORK:+--network "$BETA_UPLOAD_NETWORK"} --read-only --user "$OWNER" --cap-drop ALL --security-opt no-new-privileges --env-file "$ENV_FILE" \
   -v "$work/beta-tool":/beta-tool:ro -v "$FOLDER":/build:ro -v "$MDIR":/manifest:ro \
   "$IMAGE" /beta-tool upload /build "/manifest/$MNAME"

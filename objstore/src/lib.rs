@@ -32,8 +32,15 @@ impl std::fmt::Debug for Store {
 
 impl Store {
     pub fn new(endpoint: &str, bucket: &str, key_id: &str, secret: &str) -> Result<Self, String> {
+        Self::with_scheme(endpoint, bucket, key_id, secret, false)
+    }
+
+    /// As [`Store::new`], but `plain_http` also takes an `http://HOST` endpoint: a lab's own
+    /// object store (MinIO on a private network) only, never a network's real bucket.
+    fn with_scheme(endpoint: &str, bucket: &str, key_id: &str, secret: &str, plain_http: bool) -> Result<Self, String> {
         let endpoint = endpoint.trim_end_matches('/').to_string();
-        if !endpoint.starts_with("https://") || endpoint[8..].contains('/') {
+        let host = endpoint.strip_prefix("https://").or_else(|| endpoint.strip_prefix("http://").filter(|_| plain_http));
+        if host.is_none_or(|h| h.is_empty() || h.contains('/')) {
             return Err("the endpoint must be https://HOST".into());
         }
         if bucket.is_empty() || !bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.') {
@@ -52,14 +59,16 @@ impl Store {
     }
 
     /// From `<PREFIX>_ENDPOINT`, `_BUCKET`, `_KEY_ID` and `_SECRET`; None when any is missing
-    /// (the feature is then off).
+    /// (the feature is then off). `<PREFIX>_LAB_PLAIN_HTTP=1` takes an `http://` endpoint too, for
+    /// a lab's MinIO on its private network; a network's real bucket is always https.
     pub fn from_env(prefix: &str) -> Option<Result<Self, String>> {
         let get = |k: &str| std::env::var(format!("{prefix}_{k}")).ok().filter(|v| !v.is_empty());
-        Some(Self::new(&get("ENDPOINT")?, &get("BUCKET")?, &get("KEY_ID")?, &get("SECRET")?))
+        let plain_http = get("LAB_PLAIN_HTTP").as_deref() == Some("1");
+        Some(Self::with_scheme(&get("ENDPOINT")?, &get("BUCKET")?, &get("KEY_ID")?, &get("SECRET")?, plain_http))
     }
 
     fn host(&self) -> &str {
-        &self.endpoint[8..]
+        self.endpoint.split_once("://").map_or(&self.endpoint, |(_, h)| h)
     }
 
     /// The signed headers of a request for `key` (`method`, the payload's SHA-256 in hex) at
@@ -312,5 +321,17 @@ mod tests {
         assert!(Store::new("https://x/y", "b", "k", "s").is_err());
         assert!(Store::new("https://x", "B!", "k", "s").is_err());
         assert!(!format!("{:?}", Store::new("https://x", "b", "k", "secret").unwrap()).contains("secret"));
+    }
+
+    /// Plain http only when asked for (a lab's MinIO), and its host is still the host.
+    #[test]
+    fn a_labs_plain_http_store_is_asked_for() {
+        assert!(Store::with_scheme("http://10.78.0.41:9000", "b", "k", "s", false).is_err());
+        assert!(Store::with_scheme("http://", "b", "k", "s", true).is_err());
+        assert!(Store::with_scheme("http://x/y", "b", "k", "s", true).is_err());
+        let s = Store::with_scheme("http://10.78.0.41:9000", "b", "k", "s", true).unwrap();
+        assert_eq!(s.host(), "10.78.0.41:9000");
+        assert!(s.presigned_get("a/b", 60, 1_700_000_000).starts_with("http://10.78.0.41:9000/b/a/b?"));
+        assert_eq!(Store::new("https://x.example", "b", "k", "s").unwrap().host(), "x.example");
     }
 }
