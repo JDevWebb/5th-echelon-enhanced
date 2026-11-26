@@ -79,6 +79,58 @@ impl TicketGrantingProtocolServerImpl {
         })
     }
 
+    /// Why the game may not sign in to the account now (its password already checked, or it
+    /// was refused a moment ago: see [`RefusedGames`]), said and noted as a refused sign-in; or
+    /// `None`.
+    fn refusal(&self, logger: &slog::Logger, user_id: u32, ubi_username: &str) -> quazal::rmc::Result<Option<&'static str>> {
+        if !self.has_current_client(logger, user_id)? {
+            if crate::clients::worth_saying(&format!("game/{ubi_username}")) {
+                warn!(
+                    logger,
+                    "login refused for {:?}: its game client is outdated (or didn't sign in to the API) (said once an hour)", ubi_username
+                );
+            }
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "no_current_client", "game", None);
+            return Ok(Some("no_current_client"));
+        }
+        // A maintenance window closes the server to all but its testers (0.5.2).
+        if crate::maintenance::may_play(user_id).is_err() {
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "game", None);
+            return Ok(Some("maintenance"));
+        }
+        // A beta's test server: its testers only (0.5.7).
+        if crate::storage::run(crate::beta::may_play(&self.storage, user_id)).is_ok_and(|r| r.is_err()) {
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "game", None);
+            return Ok(Some("beta"));
+        }
+        // And only with the original game files and the beta's own (BP11).
+        if let Err(why) = crate::beta::files_ok(user_id, ubi_username) {
+            if crate::clients::worth_saying(&format!("files/{ubi_username}")) {
+                warn!(logger, "login refused for {:?} on the beta's server: {why} (said once an hour)", ubi_username);
+            }
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta_files", "game", None);
+            return Ok(Some("beta_files"));
+        }
+        // A name that breaks the rules: the game stays out until they choose another (the
+        // overlay and the launcher say how).
+        if crate::storage::run(self.storage.find_person(user_id))
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .is_some_and(|p| p.name_not_allowed)
+        {
+            if crate::clients::worth_saying(&format!("name/{ubi_username}")) {
+                warn!(
+                    logger,
+                    "login refused for {:?}: its name breaks the rules, and it hasn't chosen another (said once an hour)", ubi_username
+                );
+            }
+            crate::session_events::refused(crate::session_events::Who::Id(user_id), "name_not_allowed", "game", None);
+            return Ok(Some("name_not_allowed"));
+        }
+        Ok(None)
+    }
+
     /// Authenticates a user with their username and password.
     #[allow(unreachable_code)]
     fn login(&self, logger: &slog::Logger, username: &str, password: &str) -> quazal::rmc::Result<Option<u32>> {
@@ -221,9 +273,21 @@ impl<T> TicketGrantingProtocolServerTrait<T> for TicketGrantingProtocolServerImp
             warn!(logger, "LoginEx from {} with too long a name; refused", ci.address().ip());
             return Err(quazal::rmc::Error::AccessDenied);
         }
-        info!(logger, "LoginEx attempt by {:?} ({:?})", ubi_username, username);
         // A game through the tunnel (0.5.2's T) is at 127.0.0.1: its player's real address.
         let ip = crate::tunnel::source_ip(*ci.address());
+        // A game refused here a moment ago (an outdated client, a maintenance window, a beta's
+        // server) tries again every few seconds for as long as it's open: asked again only what
+        // refused it, without its password hashed or counted against the address's sign-ins
+        // (a game left open there used up most of them). Whatever let it in now, the whole
+        // sign-in follows.
+        if let Some(user_id) = refused_games().get(ubi_username, ip) {
+            if self.refusal(logger, user_id, ubi_username)?.is_some() {
+                refused_games().refused(ubi_username, ip, user_id);
+                return Err(quazal::rmc::Error::AccessDenied);
+            }
+            refused_games().forget(ubi_username, ip);
+        }
+        info!(logger, "LoginEx attempt by {:?} ({:?})", ubi_username, username);
         let peer = Some(ip);
         // The game signs in where its launcher just did (over TLS): that address is the
         // player's, and others' failures for the name don't hold it up.
@@ -257,49 +321,11 @@ impl<T> TicketGrantingProtocolServerTrait<T> for TicketGrantingProtocolServerImp
             return Err(quazal::rmc::Error::AccessDenied);
         };
         attempt.succeeded();
-        if !self.has_current_client(logger, user_id)? {
-            if crate::clients::worth_saying(&format!("game/{ubi_username}")) {
-                warn!(
-                    logger,
-                    "login refused for {:?}: its game client is outdated (or didn't sign in to the API) (said once an hour)", ubi_username
-                );
-            }
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "no_current_client", "game", None);
+        if self.refusal(logger, user_id, ubi_username)?.is_some() {
+            refused_games().refused(ubi_username, ip, user_id);
             return Err(quazal::rmc::Error::AccessDenied);
         }
-        // A maintenance window closes the server to all but its testers (0.5.2).
-        if crate::maintenance::may_play(user_id).is_err() {
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "game", None);
-            return Err(quazal::rmc::Error::AccessDenied);
-        }
-        // A beta's test server: its testers only (0.5.7).
-        if crate::storage::run(crate::beta::may_play(&self.storage, user_id)).is_ok_and(|r| r.is_err()) {
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "game", None);
-            return Err(quazal::rmc::Error::AccessDenied);
-        }
-        // And only with the original game files and the beta's own (BP11).
-        if let Err(why) = crate::beta::files_ok(user_id, &ubi_username) {
-            warn!(logger, "login refused for {:?} on the beta's server: {why}", ubi_username);
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta_files", "game", None);
-            return Err(quazal::rmc::Error::AccessDenied);
-        }
-        // A name that breaks the rules: the game stays out until they choose another (the
-        // overlay and the launcher say how).
-        if crate::storage::run(self.storage.find_person(user_id))
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .is_some_and(|p| p.name_not_allowed)
-        {
-            if crate::clients::worth_saying(&format!("name/{ubi_username}")) {
-                warn!(
-                    logger,
-                    "login refused for {:?}: its name breaks the rules, and it hasn't chosen another (said once an hour)", ubi_username
-                );
-            }
-            crate::session_events::refused(crate::session_events::Who::Id(user_id), "name_not_allowed", "game", None);
-            return Err(quazal::rmc::Error::AccessDenied);
-        }
+        refused_games().forget(ubi_username, ip);
         info!(logger, "login successful for {:?}", ubi_username);
         // The game's renderer, as its add-on said at its sign-in (the Sessions page counts each).
         let detail = match crate::clients::graphics(user_id) {
@@ -375,4 +401,108 @@ impl<T> TicketGrantingProtocolServerTrait<T> for TicketGrantingProtocolServerImp
 /// with the server's protocol dispatcher.
 pub fn new_protocol<T: 'static>(storage: Arc<Storage>) -> Box<dyn Protocol<T>> {
     Box::new(TicketGrantingProtocolServer::new(TicketGrantingProtocolServerImpl { storage }))
+}
+
+/// Games refused a sign-in a moment ago, by name and address, with their account: a refused
+/// game tries again every few seconds for as long as it's open, and its retries are asked
+/// again only what refused it (see `login_ex`). It only ever refuses sooner: never a way in.
+struct RefusedGames {
+    seen: std::sync::Mutex<std::collections::HashMap<(String, std::net::IpAddr), (u32, std::time::Instant)>>,
+}
+
+impl RefusedGames {
+    /// How long after its last refusal a game is remembered.
+    const FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    /// The most kept; past it (after the stale ones go), a game isn't remembered, and its
+    /// retries take the whole sign-in as before.
+    const MAX: usize = 10_000;
+
+    fn new() -> Self {
+        Self {
+            seen: std::sync::Mutex::default(),
+        }
+    }
+
+    fn key(name: &str, ip: std::net::IpAddr) -> (String, std::net::IpAddr) {
+        (name.to_lowercase(), ip)
+    }
+
+    fn get(&self, name: &str, ip: std::net::IpAddr) -> Option<u32> {
+        self.get_at(name, ip, std::time::Instant::now())
+    }
+
+    fn get_at(&self, name: &str, ip: std::net::IpAddr, now: std::time::Instant) -> Option<u32> {
+        let seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.get(&Self::key(name, ip)).filter(|(_, at)| now.duration_since(*at) < Self::FOR).map(|(id, _)| *id)
+    }
+
+    fn refused(&self, name: &str, ip: std::net::IpAddr, user_id: u32) {
+        self.refused_at(name, ip, user_id, std::time::Instant::now());
+    }
+
+    fn refused_at(&self, name: &str, ip: std::net::IpAddr, user_id: u32, now: std::time::Instant) {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::key(name, ip);
+        if seen.len() >= Self::MAX && !seen.contains_key(&key) {
+            seen.retain(|_, (_, at)| now.duration_since(*at) < Self::FOR);
+            if seen.len() >= Self::MAX {
+                return;
+            }
+        }
+        seen.insert(key, (user_id, now));
+    }
+
+    fn forget(&self, name: &str, ip: std::net::IpAddr) {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&Self::key(name, ip));
+    }
+}
+
+fn refused_games() -> &'static RefusedGames {
+    static GAMES: std::sync::OnceLock<RefusedGames> = std::sync::OnceLock::new();
+    GAMES.get_or_init(RefusedGames::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::RefusedGames;
+
+    #[test]
+    fn a_refused_game_is_remembered_by_name_and_address_for_a_while() {
+        let games = RefusedGames::new();
+        let home: IpAddr = "203.0.113.5".parse().unwrap();
+        let other: IpAddr = "198.51.100.7".parse().unwrap();
+        let t = Instant::now();
+        games.refused_at("Ded2", home, 1002, t);
+        assert_eq!(games.get_at("ded2", home, t + Duration::from_secs(6)), Some(1002));
+        // Not from another address, and not for another name.
+        assert_eq!(games.get_at("ded2", other, t), None);
+        assert_eq!(games.get_at("ded4", home, t), None);
+        // Each refusal keeps it; ten minutes after the last one, it's gone.
+        games.refused_at("ded2", home, 1002, t + Duration::from_secs(9 * 60));
+        assert_eq!(games.get_at("ded2", home, t + Duration::from_secs(18 * 60)), Some(1002));
+        assert_eq!(games.get_at("ded2", home, t + Duration::from_secs(19 * 60)), None);
+        // Let in: forgotten at once.
+        games.refused_at("ded2", home, 1002, t);
+        games.forget("DED2", home);
+        assert_eq!(games.get_at("ded2", home, t), None);
+    }
+
+    #[test]
+    fn past_the_most_kept_a_game_isnt_remembered() {
+        let games = RefusedGames::new();
+        let t = Instant::now();
+        for i in 0..RefusedGames::MAX {
+            games.refused_at(&format!("p{i}"), "10.0.0.1".parse().unwrap(), 1, t);
+        }
+        games.refused_at("late", "10.0.0.1".parse().unwrap(), 2, t);
+        assert_eq!(games.get_at("late", "10.0.0.1".parse().unwrap(), t), None);
+        // Once the others are stale, there's room again.
+        let later = t + RefusedGames::FOR;
+        games.refused_at("late", "10.0.0.1".parse().unwrap(), 2, later);
+        assert_eq!(games.get_at("late", "10.0.0.1".parse().unwrap(), later), Some(2));
+    }
 }

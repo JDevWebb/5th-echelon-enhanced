@@ -4153,6 +4153,31 @@ async fn outdated_client(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+/// A refused game tries its sign-in again every few seconds for as long as it's open: each try
+/// is refused while what refused it holds, and once it doesn't, the next try is a whole sign-in
+/// again (a wrong password is still refused, the right one gets in).
+async fn refused_game_retries(ctx: &mut Ctx) -> Result<()> {
+    use testbot::bot::api_sign_in;
+    ctx.n += 1;
+    let name = format!("Retry{}_{}", ctx.run, ctx.n);
+    Bot::register(ctx.server, &name, PASSWORD).await?;
+    for i in 0..5 {
+        ensure!(
+            Bot::game_sign_in_only(ctx.server, &name, PASSWORD).await.is_err(),
+            "try {i}: the game signed in with no client signing in first"
+        );
+    }
+    api_sign_in(ctx.server, &name, PASSWORD, testbot::bot::GAME_CLIENT).await?;
+    ensure!(
+        Bot::game_sign_in_only(ctx.server, &name, "not-the-password").await.is_err(),
+        "a refused game's retry signed in with a wrong password"
+    );
+    Bot::game_sign_in_only(ctx.server, &name, PASSWORD)
+        .await
+        .map_err(|e| eyre!("the game couldn't sign in once a current client had: {e}"))?;
+    Ok(())
+}
+
 /// A probe between players of a public match goes ahead only with its host, or when both
 /// games asked to reach each other (as two players really in the match do): anyone may be
 /// counted in a public match without playing in it, and a probe hands each side the other's
@@ -4739,6 +4764,7 @@ const SCENARIOS: &[&str] = &[
     "syn-flood",
     "login-lockout",
     "outdated-client",
+    "refused-game-retries",
     "report",
     "client-log",
     "name-check",
@@ -4968,6 +4994,7 @@ async fn run() -> Result<()> {
                 "syn-flood" => syn_flood(&mut ctx).await,
                 "login-lockout" => login_lockout(&mut ctx).await,
                 "outdated-client" => outdated_client(&mut ctx).await,
+                "refused-game-retries" => refused_game_retries(&mut ctx).await,
                 "report" => report(&mut ctx).await,
                 "client-log" => client_log(&mut ctx).await,
                 "name-check" => name_check(&mut ctx).await,
