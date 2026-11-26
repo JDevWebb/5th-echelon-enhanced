@@ -30,6 +30,7 @@ members = [
   "tools/umd_browser",
   "tools/map_geometry",
   "tools/testbot",
+  "tools/beta-tool",
 ]
 exclude = ["vendor"]
 

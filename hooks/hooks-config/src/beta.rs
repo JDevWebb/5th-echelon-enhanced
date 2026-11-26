@@ -50,6 +50,95 @@ pub struct Manifest {
     pub files: Vec<File>,
     #[serde(default)]
     pub game_files: Vec<GameFile>,
+    /// Settings the build's DLL reads in beta mode (agreed with 5ee-dedicated, 27 Nov): the
+    /// launcher writes them to [`SETTINGS_FILE`] beside the game's own settings while beta mode
+    /// is on, and takes the file away after. Signed with the rest, so a tester is handed only
+    /// these. Each a bool, number or string, or a list of up to 64 of them.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub settings: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Where the launcher writes a build's [`Manifest::settings`], in the game's SYSTEM folder.
+pub const SETTINGS_FILE: &str = "beta-settings.toml";
+/// The most settings a build carries.
+pub const MAX_SETTINGS: usize = 32;
+
+/// The marker before a DLL's mark slot (BP23, agreed with 5ee-dedicated): 16 bytes, then the
+/// slot's 64 zero bytes. `release-sign beta-manifest` finds it.
+pub const SLOT_MARKER: &[u8; 16] = b"5E-MARK-SLOT-v1\0";
+
+/// The mark slots in `data`: the 64 bytes after each [`SLOT_MARKER`] (all zero in a base build).
+pub fn find_slots(data: &[u8]) -> Vec<Slot> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(i) = data[from..].windows(SLOT_MARKER.len()).position(|w| w == SLOT_MARKER) {
+        let at = from + i + SLOT_MARKER.len();
+        if at + MARK_LEN <= data.len() {
+            found.push(Slot {
+                offset: at as u64,
+                len: MARK_LEN as u64,
+            });
+        }
+        from = at;
+    }
+    found
+}
+
+fn valid_setting_name(k: &str) -> bool {
+    (1..=40).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn scalar(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => true,
+        serde_json::Value::String(s) => s.len() <= 200 && !s.chars().any(char::is_control),
+        _ => false,
+    }
+}
+
+/// Checks a build's settings: at most [`MAX_SETTINGS`], names of letters, digits and `_`, values
+/// a scalar or a list of up to 64 of one kind.
+pub fn check_settings(settings: &std::collections::BTreeMap<String, serde_json::Value>) -> Result<(), Refused> {
+    if settings.len() > MAX_SETTINGS {
+        return refused("more than 32 settings");
+    }
+    for (k, v) in settings {
+        let ok = match v {
+            serde_json::Value::Array(list) => list.len() <= 64 && list.iter().all(scalar),
+            v => scalar(v),
+        };
+        if !valid_setting_name(k) || !ok {
+            return refused(format!("the setting {k:?} isn't a name and a plain value"));
+        }
+    }
+    Ok(())
+}
+
+/// A build's settings as the text of [`SETTINGS_FILE`] (TOML).
+pub fn settings_toml(settings: &std::collections::BTreeMap<String, serde_json::Value>) -> String {
+    let mut table = toml::Table::new();
+    for (k, v) in settings {
+        let to_toml = |v: &serde_json::Value| -> Option<toml::Value> {
+            Some(match v {
+                serde_json::Value::Bool(b) => toml::Value::Boolean(*b),
+                serde_json::Value::Number(n) => n.as_i64().map(toml::Value::Integer).or_else(|| n.as_f64().map(toml::Value::Float))?,
+                serde_json::Value::String(s) => toml::Value::String(s.clone()),
+                _ => return None,
+            })
+        };
+        let value = match v {
+            serde_json::Value::Array(list) => toml::Value::Array(list.iter().filter_map(to_toml).collect()),
+            v => match to_toml(v) {
+                Some(t) => t,
+                None => continue,
+            },
+        };
+        table.insert(k.clone(), value);
+    }
+    format!(
+        "# The beta build's own settings, signed with it: written by the 5th Echelon launcher in beta mode, removed after.\n{}",
+        toml::to_string(&table).unwrap_or_default()
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +217,7 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest, Refused> {
             }
         }
     }
+    check_settings(&m.settings)?;
     for g in &m.game_files {
         if g.name.is_empty() || g.name.len() > 120 || g.name.contains("..") || g.name.starts_with('/') || g.name.contains('\\') || !valid_sha256(&g.sha256) {
             return refused("a game file's name or hash isn't one");
@@ -473,6 +563,29 @@ mod tests {
         ] {
             assert!(allowed_path(path, kind).is_err(), "{path} as {kind}");
         }
+    }
+
+    #[test]
+    fn slots_are_found_by_their_marker_and_settings_are_checked() {
+        let mut dll = vec![1u8; 100];
+        dll.extend_from_slice(SLOT_MARKER);
+        dll.extend_from_slice(&[0; 64]);
+        dll.extend_from_slice(&[2; 30]);
+        assert_eq!(find_slots(&dll), vec![Slot { offset: 116, len: 64 }]);
+        assert!(find_slots(&[0u8; 50]).is_empty());
+        let mut two = dll.clone();
+        two.extend_from_slice(&dll);
+        assert_eq!(find_slots(&two).len(), 2);
+        let ok: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({ "DedicatedRooms": true, "PlayHours": true, "Limit": 3, "Ids": [1, 2] })).unwrap();
+        assert!(check_settings(&ok).is_ok());
+        let text = settings_toml(&ok);
+        let back: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!((back["DedicatedRooms"].as_bool(), back["Ids"].as_array().map(Vec::len)), (Some(true), Some(2)), "{text}");
+        let bad: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({ "x y": 1 })).unwrap();
+        assert!(check_settings(&bad).is_err());
+        let nested: std::collections::BTreeMap<String, serde_json::Value> = serde_json::from_value(serde_json::json!({ "a": { "b": 1 } })).unwrap();
+        assert!(check_settings(&nested).is_err());
     }
 
     #[test]

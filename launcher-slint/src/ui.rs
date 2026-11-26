@@ -970,7 +970,12 @@ fn lobby_row(l: &launcher::matches::Lobby) -> crate::LobbyRow {
 /// Builds the window, joins it to the core and runs it until it closes.
 pub fn run() -> Result<(), slint::PlatformError> {
     let window = AppWindow::new()?;
-    window.set_release(s(env!("FE_RELEASE")));
+    // A lab build says so in its title (lab-keys: it takes throwaway beta keys).
+    window.set_release(s(if cfg!(feature = "lab-keys") {
+        concat!(env!("FE_RELEASE"), " LAB BUILD")
+    } else {
+        env!("FE_RELEASE")
+    }));
     let theme = match Prefs::theme() {
         launcher::prefs::Theme::Dark => crate::ThemeChoice::Dark,
         launcher::prefs::Theme::Light => crate::ThemeChoice::Light,

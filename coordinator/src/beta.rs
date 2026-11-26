@@ -192,9 +192,19 @@ pub fn add_beta_key(key: String) {
     EXTRA_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
 }
 
-/// Whether a beta key signed `manifest`.
+/// Whether a beta key signed `manifest`: identity::BETA_KEYS', the tests', or (a lab or test
+/// network's coordinator) `FE_LAB_BETA_KEYS`' (a comma list, set by its operator). A players'
+/// launcher still installs a build only with a key it carries itself (or a lab build's).
 fn beta_key_signed(manifest: &[u8], signature: &str) -> bool {
-    let extra = EXTRA_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let mut extra = EXTRA_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    extra.extend(
+        std::env::var("FE_LAB_BETA_KEYS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|k| identity::is_global_id(k))
+            .map(str::to_string),
+    );
     let keys: Vec<&str> = identity::BETA_KEYS.iter().copied().chain(extra.iter().map(String::as_str)).collect();
     identity::beta_signed(&keys, manifest, signature)
 }

@@ -15,7 +15,13 @@ fn release() -> (String, String) {
             .map(|(_, v)| v.trim().trim_matches('"').to_string())
             .unwrap_or_else(|| panic!("release.toml has no {key}"))
     };
-    let (name, version) = (field("name"), field("version"));
+    let (name, mut version) = (field("name"), field("version"));
+    // A lab build (the lab-keys feature): never in CI, and its release says so.
+    println!("cargo:rerun-if-env-changed=CI");
+    if std::env::var_os("CARGO_FEATURE_LAB_KEYS").is_some() {
+        assert!(std::env::var_os("CI").is_none(), "the lab-keys feature is never built in CI: lab builds are made by hand, never released");
+        version = format!("{}-lab", version.trim_end_matches("-dev"));
+    }
     println!("cargo:rustc-env=FE_PRODUCT={name}");
     println!("cargo:rustc-env=FE_RELEASE={version}");
     (name, version)

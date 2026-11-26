@@ -57,6 +57,8 @@ embed-dll = ["launcher/embed-dll"]
 # A test network as the community network (the gamebox against the rehearsal; FE_TEST_COMMUNITY
 # when built). Never released.
 test-community = ["launcher/test-community"]
+# A lab build: see launcher's lab-keys. Never released.
+lab-keys = ["launcher/lab-keys"]
 
 [profile.release]
 opt-level = "s"

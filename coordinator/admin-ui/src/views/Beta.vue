@@ -185,7 +185,19 @@
 
     <section class="panel">
       <header><h2>Builds</h2><span class="small muted">logs and crashes from members' games on each</span></header>
-      <div v-if="!builds.length" class="empty">No build published yet (scripts/sign-beta.sh).</div>
+      <form class="settings" @submit.prevent="publishBuild">
+        <label>The manifest (manifest.json) <input type="file" accept=".json,application/json" @change="readFile($event, 'manifest')" /></label>
+        <label>Its signature (manifest.json.sig) <input type="file" accept=".sig,text/plain" @change="readFile($event, 'signature')" /></label>
+        <label>Goes first to <input v-model.number="pub.share" type="number" min="1" max="100" class="narrow" />% of testers</label>
+        <label>Only for
+          <select v-model="pub.cohort"><option value="">everyone</option><option value="dx9">DirectX 9</option><option value="dx11">DirectX 11</option><option value="windows">Windows</option><option value="linux">Linux / Proton</option></select>
+        </label>
+        <div class="row">
+          <button class="primary small" type="submit" :disabled="busy || !pub.manifest || !pub.signature">Publish the build</button>
+          <span class="small muted">{{ pub.note || 'Upload its files first (scripts/beta-upload.sh): testers download them as soon as it\'s published.' }}</span>
+        </div>
+      </form>
+      <div v-if="!builds.length" class="empty">No build published yet (scripts/beta-manifest.sh, sign-beta.sh, beta-upload.sh).</div>
       <div v-else class="table-wrap">
         <table>
           <thead><tr><th>Build</th><th>Published</th><th class="r">Members</th><th class="r">Logs</th><th class="r">Crashes</th></tr></thead>
@@ -381,6 +393,21 @@ const feedback = ref(null);
 const ffilter = ref('open');
 const answers = reactive({});
 const testing = ref(null);
+const pub = reactive({ manifest: '', signature: '', share: 100, cohort: '', note: '' });
+// The manifest exactly as signed (its bytes, read as text unchanged) and the signature.
+async function readFile(ev, which) {
+  const file = ev.target.files?.[0];
+  pub[which] = file ? await file.text() : '';
+  pub.note = '';
+  if (which === 'manifest' && pub.manifest) {
+    try {
+      const m = JSON.parse(pub.manifest);
+      pub.note = `Build ${m.build} of ${m.programme} (${m.version}), ${m.files?.length || 0} files${m.files?.some(f => f.slot) ? ', marked per tester' : ''}.`;
+    } catch {
+      pub.note = 'That isn\'t a manifest.';
+    }
+  }
+}
 const health = ref([]);
 const shares = reactive({});
 const cohorts = reactive({});
@@ -555,6 +582,14 @@ const parseSwitches = text => {
   }
   return out;
 };
+const publishBuild = () =>
+  run(async () => {
+    const r = await api('POST', `/beta/${pidPath()}/builds`, { manifest: pub.manifest, signature: pub.signature.trim() });
+    const c = pub.cohort;
+    const cohort = ['dx9', 'dx11'].includes(c) ? { dx: c } : ['linux', 'windows'].includes(c) ? { os: c } : null;
+    if (pub.share < 100 || cohort) await api('POST', `/beta/${pidPath()}/builds/${r.build}/rollout`, { share: pub.share || 100, cohort });
+    Object.assign(pub, { manifest: '', signature: '', share: 100, cohort: '', note: `Build ${r.build} published.` });
+  });
 const saveRules = () =>
   run(() => api('POST', `/beta/${pidPath()}/rules`, {
     pull_rule: rules.crashes > 0 && rules.after > 0 ? { crashes_per_10h: rules.crashes, after_hours: rules.after } : null,

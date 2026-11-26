@@ -1,0 +1,12 @@
+[package]
+name = "beta-tool"
+version = "0.1.0"
+edition = "2021"
+description = "Makes a beta build's manifest and uploads its files to the betas' bucket (0.5.7's beta programme)"
+
+[dependencies]
+hooks-config = { path = "../../hooks/hooks-config" }
+objstore = { path = "../../objstore" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }

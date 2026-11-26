@@ -2627,11 +2627,17 @@ impl Misc for MyMisc {
         let Some((programme, switches)) = crate::beta::gate().switches() else {
             return Ok(Response::new(misc::BetaSwitchesResponse::default()));
         };
-        crate::session_events::note(
-            crate::session_events::Who::Id(user_id),
-            "beta_switches",
-            serde_json::json!({ "room": room, "programme": programme, "switches": switches }),
-        );
+        // Room 0: a client's read at sign-in (the dedicated beta's DLL takes `host_ids` from it,
+        // agreed with 5ee-dedicated), not a room starting: not noted, or every sign-in would be.
+        if room != 0 {
+            crate::session_events::note(
+                crate::session_events::Who::Id(user_id),
+                "beta_switches",
+                serde_json::json!({ "room": room, "programme": programme, "switches": switches }),
+            );
+        } else if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
         Ok(Response::new(misc::BetaSwitchesResponse {
             beta: true,
             programme,

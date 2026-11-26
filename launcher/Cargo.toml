@@ -12,6 +12,11 @@ path = "src/lib.rs"
 embed-dll = ["brotli"]
 # setup's test-community: a test network as the community network (the gamebox). Never released.
 test-community = ["setup/test-community"]
+# A lab build (0.5.7's beta programme, agreed with 5ee-dedicated): also takes beta and watermark
+# keys from FE_LAB_BETA_KEYS / FE_LAB_WATERMARK_KEYS (comma lists) when it runs, for testing beta
+# builds signed with throwaway keys. Its release ends in "-lab" and its title says LAB BUILD; the
+# build refuses to make one in CI (build.rs). Never released.
+lab-keys = []
 
 [dependencies]
 base64 = "0.22"

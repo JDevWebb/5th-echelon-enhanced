@@ -246,7 +246,8 @@ message BetaReportRequest {
 message BetaReportResponse {}
 
 message BetaSwitchesRequest {
-    // The room starting (the game session's id).
+    // The room starting (the game session's id); 0: a client's read at sign-in (not noted).
+    // `host_ids` (a comma list of the dedicated host accounts' ids) is the dedicated beta's.
     uint32 room = 1;
 }
 message BetaSwitchesResponse {

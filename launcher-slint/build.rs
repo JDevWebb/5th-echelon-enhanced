@@ -8,7 +8,16 @@ fn main() {
             .lines()
             .find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().trim_start_matches('=').trim().trim_matches('"').to_string()))
     };
-    let version = field("version").unwrap_or_else(|| "0.0.0".into());
+    let mut version = field("version").unwrap_or_else(|| "0.0.0".into());
+    // A lab build (the lab-keys feature): never in CI, and its release says so.
+    println!("cargo:rerun-if-env-changed=CI");
+    if std::env::var_os("CARGO_FEATURE_LAB_KEYS").is_some() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "the lab-keys feature is never built in CI: lab builds are made by hand, never released"
+        );
+        version = format!("{}-lab", version.trim_end_matches("-dev"));
+    }
     println!("cargo:rustc-env=FE_RELEASE={version}");
     println!("cargo:rerun-if-changed=../release.toml");
     slint_build::compile_with_config("ui/app.slint", slint_build::CompilerConfiguration::new().with_style("fluent".into())).expect("the launcher's screens (ui/*.slint)");

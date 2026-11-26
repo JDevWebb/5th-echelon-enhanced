@@ -232,6 +232,13 @@ pub fn install(system: &Path, ready: &Ready) -> Result<State, String> {
         }
         write_whole(&target, data)?;
     }
+    // The build's own signed settings, for its DLL (none: no file).
+    let settings = system.join(hooks_config::beta::SETTINGS_FILE);
+    if ready.manifest.settings.is_empty() {
+        let _ = std::fs::remove_file(&settings);
+    } else {
+        write_whole(&settings, hooks_config::beta::settings_toml(&ready.manifest.settings).as_bytes())?;
+    }
     s.phase = "on".into();
     write_state(system, &s)?;
     Ok(s)
@@ -278,6 +285,7 @@ pub fn restore(system: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(system.join(STATE));
     let _ = std::fs::remove_dir_all(system.join(STABLE));
+    let _ = std::fs::remove_file(system.join(hooks_config::beta::SETTINGS_FILE));
     Ok(())
 }
 
@@ -479,6 +487,35 @@ pub fn send_payload(programme: &str, action: &str, value: i64, text: &str) -> Re
     crate::services::rt().block_on(post(path, body)).map(|_| ())
 }
 
+/// The beta keys this launcher takes: [`identity::BETA_KEYS`], and in a lab build (the lab-keys
+/// feature, never released) also `FE_LAB_BETA_KEYS`'s (a comma list), read as it runs.
+pub fn beta_keys() -> Vec<String> {
+    keys(identity::BETA_KEYS, "FE_LAB_BETA_KEYS")
+}
+
+/// The watermark keys this launcher takes: [`identity::WATERMARK_KEYS`], and in a lab build
+/// `FE_LAB_WATERMARK_KEYS`'s.
+pub fn watermark_keys() -> Vec<String> {
+    keys(identity::WATERMARK_KEYS, "FE_LAB_WATERMARK_KEYS")
+}
+
+fn keys(built_in: &[&str], lab_env: &str) -> Vec<String> {
+    let mut out: Vec<String> = built_in.iter().map(|k| (*k).to_string()).collect();
+    if cfg!(feature = "lab-keys") {
+        out.extend(
+            std::env::var(lab_env)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|k| identity::is_global_id(k))
+                .map(str::to_string),
+        );
+    }
+    #[cfg(not(feature = "lab-keys"))]
+    let _ = lab_env;
+    out
+}
+
 /// Fetches, checks and downloads `programme`'s current build, ready to put in `system`.
 pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
     let identity = crate::roadmap::load_identity()?;
@@ -486,7 +523,9 @@ pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
     crate::services::rt().block_on(async {
         let (path, body) = setup::beta::action_body(community, &identity, programme, "build", 0, identity::now());
         let build: setup::beta::Build = serde_json::from_str(&post(path, body).await?).map_err(|_| "The build's answer can't be read.".to_string())?;
-        let m = check_build(system, programme, &build.manifest, &build.signature, identity::BETA_KEYS, &build.pulled)?;
+        let beta_keys = beta_keys();
+        let beta_keys: Vec<&str> = beta_keys.iter().map(String::as_str).collect();
+        let m = check_build(system, programme, &build.manifest, &build.signature, &beta_keys, &build.pulled)?;
         let (path, body) = setup::beta::action_body(community, &identity, programme, "files", build.build, identity::now());
         let links: setup::beta::Files = serde_json::from_str(&post(path, body).await?).map_err(|_| "The download links can't be read.".to_string())?;
         // Straight from the bucket: no redirects, a size cap per file.
@@ -509,10 +548,12 @@ pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
             downloaded.push((link.path, bytes.to_vec()));
         }
         let me = identity.global_id();
+        let watermark_keys = watermark_keys();
+        let watermark_keys: Vec<&str> = watermark_keys.iter().map(String::as_str).collect();
         let member = Member {
             manifest: links.member_manifest.as_deref(),
             signature: links.member_signature.as_deref(),
-            keys: identity::WATERMARK_KEYS,
+            keys: &watermark_keys,
             identity: &me,
         };
         check_downloads(&m, downloaded, &member)
@@ -651,6 +692,24 @@ mod tests {
             "the one in place was pulled"
         );
         assert!(check_build(&system, "ded", &older, &older_sig, &[&key.global_id()], &[3]).is_err(), "another was");
+        let _ = std::fs::remove_dir_all(system);
+    }
+
+    #[test]
+    fn a_builds_settings_are_written_in_beta_mode_and_taken_away_after() {
+        let system = dir("settings");
+        let key = identity::Identity::generate();
+        let mut m: serde_json::Value = serde_json::from_str(&manifest(1, &[("uplay_r1_loader.dll", b"beta dll")])).unwrap();
+        m["settings"] = serde_json::json!({ "DedicatedRooms": true, "PlayHours": true });
+        let m = m.to_string();
+        let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
+        let checked = check_build(&system, "ded", &m, &sig, &[&key.global_id()], &[]).unwrap();
+        let r = check_downloads(&checked, vec![("src/SYSTEM/uplay_r1_loader.dll".into(), b"beta dll".to_vec())], &NO_MEMBER).unwrap();
+        install(&system, &r).unwrap();
+        let text = std::fs::read_to_string(system.join(hooks_config::beta::SETTINGS_FILE)).unwrap();
+        assert!(text.contains("DedicatedRooms = true") && text.contains("PlayHours = true"), "{text}");
+        restore(&system).unwrap();
+        assert!(!system.join(hooks_config::beta::SETTINGS_FILE).exists());
         let _ = std::fs::remove_dir_all(system);
     }
 
