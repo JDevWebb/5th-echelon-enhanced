@@ -67,6 +67,116 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/beta/{programme}/issues", post(save_issue))
         .route("/beta/{programme}/checklist", post(save_item))
         .route("/beta/{programme}/members/{identity}/lead", post(set_lead))
+        .route("/beta/{programme}/playtests", get(playtests).post(save_playtest))
+        .route("/beta/{programme}/playtests/{id}/cancel", post(cancel_playtest))
+        .route("/beta/{programme}/discord", post(set_discord))
+        .route("/beta/{programme}/health", get(health))
+        .route("/beta/{programme}/rules", post(set_rules))
+        .route("/beta/{programme}/builds/{build}/rollout", post(set_rollout))
+}
+
+/// Each build's health (BP17), newest first, each beside the build before.
+async fn health(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_health(&programme, identity::now()).await.map_or_else(internal, |h| ok(json!({ "builds": h })))
+}
+
+#[derive(Deserialize)]
+struct Rules {
+    /// None: no automatic pull.
+    #[serde(default)]
+    pull_rule: Option<crate::beta_health::PullRule>,
+    #[serde(default = "a_day")]
+    rollout_hours: i64,
+}
+
+fn a_day() -> i64 {
+    24
+}
+
+/// Sets the programme's pull rule and how long a staged build waits (BP17). Audited.
+async fn set_rules(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Json(r): Json<Rules>) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if r.pull_rule
+        .is_some_and(|p| !(p.crashes_per_10h > 0.0 && p.after_hours > 0.0 && p.crashes_per_10h < 1000.0 && p.after_hours < 1000.0))
+        || !(1..=720).contains(&r.rollout_hours)
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "A pull rule of crashes per 10 h and the hours first played (both above 0), and a rollout of 1 to 720 hours.",
+        );
+    }
+    match c.beta_set_rules(&programme, r.pull_rule, r.rollout_hours).await {
+        Ok(true) => {
+            let rule = r.pull_rule.map_or("none".to_string(), |p| {
+                format!("more than {} crashes per 10 h after {} h", p.crashes_per_10h, p.after_hours)
+            });
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: pull rule set",
+                &format!("{programme}: {rule}; staged builds go to everyone after {} h", r.rollout_hours),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "pull_rule": r.pull_rule, "rollout_hours": r.rollout_hours }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such beta."),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Rollout {
+    #[serde(default = "everyone")]
+    share: i64,
+    #[serde(default)]
+    cohort: Option<crate::beta_health::Cohort>,
+}
+
+fn everyone() -> i64 {
+    100
+}
+
+/// Sets a build's staged share and cohort (BP17). Audited.
+async fn set_rollout(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((programme, build)): Path<(String, i64)>,
+    Json(r): Json<Rollout>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if !(1..=100).contains(&r.share) {
+        return fail(StatusCode::BAD_REQUEST, "A share of 1 to 100 percent.");
+    }
+    let cohort = r.cohort.filter(|c| c.dx.is_some() || c.os.is_some() || !c.members.is_empty());
+    if let Some(Err(why)) = cohort.as_ref().map(crate::beta_health::Cohort::check) {
+        return fail(StatusCode::BAD_REQUEST, why);
+    }
+    match c.beta_set_rollout(&programme, build, r.share, cohort.as_ref()).await {
+        Ok(true) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: build rollout set",
+                &format!("{programme} build {build}: {}%{}", r.share, if cohort.is_some() { ", a cohort" } else { "" }),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "share": r.share }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such build."),
+        Err(e) => internal(e),
+    }
 }
 
 /// The programme's known issues, checklists with coverage, and after-match answers (BP15, BP16).
@@ -100,6 +210,14 @@ async fn save_issue(
                 &format!("{programme}: {} ({})", e.title.trim(), e.status),
             )
             .await;
+            if e.id.is_none() {
+                let fix = if e.workaround.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" Workaround: {}", e.workaround.trim())
+                };
+                c.beta_discord(&programme, format!("Known issue: {}.{fix}", e.title.trim())).await;
+            }
             c.publish(Event::Beta);
             ok(json!({ "id": id }))
         }
@@ -311,6 +429,10 @@ async fn publish(State(c): State<Shared>, Extension(client): Extension<Client>, 
     match c.beta_publish(&programme, &p.manifest, &p.signature, &s.username, identity::now()).await {
         Ok(Ok(build)) => {
             c.audit(&s.username, Some(&client), "beta: build published", &format!("{programme} build {build}")).await;
+            // BP20: the build and its notes on the beta's Discord.
+            let notes = hooks_config::beta::parse(p.manifest.as_bytes()).map(|m| m.notes).unwrap_or_default();
+            let notes = if notes.trim().is_empty() { String::new() } else { format!(": {}", notes.trim()) };
+            c.beta_discord(&programme, format!("Build {build} is out{notes}")).await;
             c.publish(Event::Beta);
             ok(json!({ "build": build }))
         }
@@ -472,6 +594,108 @@ async fn set_member(
             ok(json!({ "state": m.state }))
         }
         Ok(false) => fail(StatusCode::NOT_FOUND, "No such member."),
+        Err(e) => internal(e),
+    }
+}
+
+/// A programme's playtests (BP12): the last 30 days' and those to come, with answers and summaries.
+async fn playtests(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>) -> Response {
+    if let Err(r) = c.full(&headers, &client).await {
+        return r;
+    }
+    c.beta_playtests_view(&programme, identity::now()).await.map_or_else(internal, ok)
+}
+
+async fn save_playtest(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path(programme): Path<String>,
+    Json(e): Json<crate::beta_playtests::PlaytestEdit>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let now = identity::now();
+    let switches = match e.check(now) {
+        Ok(sw) => sw,
+        Err(why) => return fail(StatusCode::BAD_REQUEST, why),
+    };
+    match c.beta_playtest_save(&programme, &e, &switches, &s.username, now).await {
+        Ok(Some(id)) => {
+            c.audit(
+                &s.username,
+                Some(&client),
+                "beta: playtest scheduled",
+                &format!("{programme} #{id} at {}", crate::beta_playtests::nz_time(e.starts_at)),
+            )
+            .await;
+            c.publish(Event::Beta);
+            ok(json!({ "id": id }))
+        }
+        Ok(None) => fail(StatusCode::NOT_FOUND, "No such playtest (or it was called off)."),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    reason: String,
+}
+
+async fn cancel_playtest(
+    State(c): State<Shared>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
+    Path((programme, id)): Path<(String, i64)>,
+    Json(x): Json<Cancel>,
+) -> Response {
+    let s = match c.full(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if x.reason.trim().is_empty() || !printable(&x.reason, 300, false) {
+        return fail(StatusCode::BAD_REQUEST, "Say why (at most 300 characters): the testers are told.");
+    }
+    match c.beta_playtest_cancel(&programme, id, &x.reason, identity::now()).await {
+        Ok(true) => {
+            c.audit(&s.username, Some(&client), "beta: playtest called off", &format!("{programme} #{id}: {}", x.reason.trim()))
+                .await;
+            c.publish(Event::Beta);
+            ok(json!({ "cancelled": id }))
+        }
+        Ok(false) => fail(StatusCode::NOT_FOUND, "No such playtest, or it's already called off."),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct Discord {
+    #[serde(default)]
+    url: String,
+}
+
+/// Sets the programme's private Discord webhook (BP20; empty clears it). Wants a second factor
+/// proved lately; the address isn't shown again.
+async fn set_discord(State(c): State<Shared>, Extension(client): Extension<Client>, headers: HeaderMap, Path(programme): Path<String>, Json(d): Json<Discord>) -> Response {
+    let s = match c.recent(&headers, &client).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match c.beta_set_discord(&programme, &d.url).await {
+        Ok(Ok(true)) => {
+            let what = if d.url.trim().is_empty() {
+                "beta: Discord webhook cleared"
+            } else {
+                "beta: Discord webhook set"
+            };
+            c.audit(&s.username, Some(&client), what, &programme).await;
+            c.publish(Event::Beta);
+            ok(json!({ "discord": !d.url.trim().is_empty() }))
+        }
+        Ok(Ok(false)) => fail(StatusCode::NOT_FOUND, "No such beta."),
+        Ok(Err(why)) => fail(StatusCode::BAD_REQUEST, &why),
         Err(e) => internal(e),
     }
 }

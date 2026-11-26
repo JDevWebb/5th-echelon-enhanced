@@ -71,6 +71,7 @@ fn login_or_service_required<T>(ci: &ClientInfo<T>) -> quazal::rmc::Result<u32> 
 mod address_change;
 mod api;
 mod beta;
+mod beta_bots;
 mod challenge;
 mod chat;
 mod clan;
@@ -552,6 +553,10 @@ struct Args {
     /// print the spread of every account's match hours (for setting the stone bands), then exit
     #[argh(switch)]
     match_hours_spread: bool,
+    /// a beta's test server only: keep the bots its playtest asks for running with this command
+    /// (BP14: `<command> --name Bot-N`), beside the server, until stopped
+    #[argh(option)]
+    beta_bots: Option<String>,
 }
 
 /// An address from a command-line option or else an environment variable.
@@ -588,6 +593,10 @@ fn main() -> color_eyre::Result<()> {
     tune_allocator();
     color_eyre::install()?;
     let args = argh::from_env::<Args>();
+    // BP14's bot manager runs on its own, beside the server, in its directory.
+    if let Some(command) = &args.beta_bots {
+        return beta_bots::run(command);
+    }
 
     // Every line is also kept in memory for a while, for players' problem reports
     // (recent_log.rs).

@@ -2639,12 +2639,17 @@ impl Misc for MyMisc {
         let Some((programme, build, issues, checklist)) = crate::beta::gate().info() else {
             return Ok(Response::new(misc::BetaInfoResponse::default()));
         };
+        let now = identity::now();
+        let playtest = crate::beta::gate().playtest().filter(|p| p.ends_at > now && p.starts_at < now + 86_400);
         Ok(Response::new(misc::BetaInfoResponse {
             beta: true,
             programme,
             build,
             issues: issues.into_iter().map(|(title, workaround)| misc::BetaIssue { title, workaround }).collect(),
             checklist,
+            playtest_at: playtest.as_ref().map_or(0, |p| p.starts_at),
+            playtest_now: playtest.as_ref().is_some_and(|p| p.under_way(now)),
+            playtest: playtest.map(|p| p.about).unwrap_or_default(),
         }))
     }
 

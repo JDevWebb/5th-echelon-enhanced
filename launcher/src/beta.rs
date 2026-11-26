@@ -101,8 +101,9 @@ pub struct Ready {
 }
 
 /// Checks a build the coordinator handed out: `keys` (normally `identity::BETA_KEYS`) signed its
-/// manifest exactly; it's `programme`'s; it isn't lower than the build in place in `system`.
-pub fn check_build(system: &Path, programme: &str, manifest: &str, signature: &str, keys: &[&str]) -> Result<Manifest, String> {
+/// manifest exactly; it's `programme`'s; it isn't lower than the build in place in `system`,
+/// unless the one in place is among `pulled` (BP17: pulled or retired, so back to this one).
+pub fn check_build(system: &Path, programme: &str, manifest: &str, signature: &str, keys: &[&str], pulled: &[i64]) -> Result<Manifest, String> {
     if !identity::beta_signed(keys, manifest.as_bytes(), signature) {
         return Err("The beta's build isn't signed with the beta key: not installed.".into());
     }
@@ -111,7 +112,8 @@ pub fn check_build(system: &Path, programme: &str, manifest: &str, signature: &s
         return Err("The build is another beta's: not installed.".into());
     }
     if let Some(s) = state(system) {
-        if s.programme == programme && s.phase == "on" && m.build < s.build {
+        let in_place_pulled = i64::try_from(s.build).is_ok_and(|b| pulled.contains(&b));
+        if s.programme == programme && s.phase == "on" && m.build < s.build && !in_place_pulled {
             return Err(format!("Build {} is older than build {} in place: not installed.", m.build, s.build));
         }
     }
@@ -469,7 +471,7 @@ pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
     crate::services::rt().block_on(async {
         let (path, body) = setup::beta::action_body(community, &identity, programme, "build", 0, identity::now());
         let build: setup::beta::Build = serde_json::from_str(&post(path, body).await?).map_err(|_| "The build's answer can't be read.".to_string())?;
-        let m = check_build(system, programme, &build.manifest, &build.signature, identity::BETA_KEYS)?;
+        let m = check_build(system, programme, &build.manifest, &build.signature, identity::BETA_KEYS, &build.pulled)?;
         let (path, body) = setup::beta::action_body(community, &identity, programme, "files", build.build, identity::now());
         let links: setup::beta::Files = serde_json::from_str(&post(path, body).await?).map_err(|_| "The download links can't be read.".to_string())?;
         // Straight from the bucket: no redirects, a size cap per file.
@@ -527,7 +529,15 @@ mod tests {
             "files": [{ "path": path, "sha256": hooks_config::beta::sha256_slot_zeroed(&base, Some(slot)), "size": 200, "kind": "dll", "slot": { "offset": 100, "len": 64 } }] })
         .to_string();
         let system = dir("marked");
-        let checked = check_build(&system, "ded", &m, &beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), &[&beta_key.global_id()]).unwrap();
+        let checked = check_build(
+            &system,
+            "ded",
+            &m,
+            &beta_key.sign(&identity::beta_manifest_message(m.as_bytes())),
+            &[&beta_key.global_id()],
+            &[],
+        )
+        .unwrap();
         let mark = Mark {
             build: 2,
             tag: Mark::tag_of(&me),
@@ -580,7 +590,7 @@ mod tests {
     fn ready(system: &Path, key: &identity::Identity, build: u64, files: &[(&str, &[u8])]) -> Result<Ready, String> {
         let m = manifest(build, files);
         let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
-        let checked = check_build(system, "ded", &m, &sig, &[&key.global_id()])?;
+        let checked = check_build(system, "ded", &m, &sig, &[&key.global_id()], &[])?;
         check_downloads(&checked, files.iter().map(|(p, d)| (format!("src/SYSTEM/{p}"), d.to_vec())).collect(), &NO_MEMBER)
     }
 
@@ -590,10 +600,10 @@ mod tests {
         let key = identity::Identity::generate();
         let m = manifest(2, &[("uplay_r1_loader.dll", b"beta dll")]);
         let sig = key.sign(&identity::beta_manifest_message(m.as_bytes()));
-        assert!(check_build(&system, "ded", &m, &sig, &[]).is_err(), "no beta key: nothing installs");
-        assert!(check_build(&system, "ded", &m, &sig, &[&identity::Identity::generate().global_id()]).is_err());
-        assert!(check_build(&system, "other", &m, &sig, &[&key.global_id()]).is_err(), "another beta's");
-        let checked = check_build(&system, "ded", &m, &sig, &[&key.global_id()]).unwrap();
+        assert!(check_build(&system, "ded", &m, &sig, &[], &[]).is_err(), "no beta key: nothing installs");
+        assert!(check_build(&system, "ded", &m, &sig, &[&identity::Identity::generate().global_id()], &[]).is_err());
+        assert!(check_build(&system, "other", &m, &sig, &[&key.global_id()], &[]).is_err(), "another beta's");
+        let checked = check_build(&system, "ded", &m, &sig, &[&key.global_id()], &[]).unwrap();
         assert!(
             check_downloads(&checked, vec![("src/SYSTEM/uplay_r1_loader.dll".into(), b"tampered".to_vec())], &NO_MEMBER).is_err(),
             "a file that isn't the one named"
@@ -602,6 +612,14 @@ mod tests {
         let r = ready(&system, &key, 2, &[("uplay_r1_loader.dll", b"beta dll")]).unwrap();
         install(&system, &r).unwrap();
         assert!(ready(&system, &key, 1, &[("uplay_r1_loader.dll", b"older")]).is_err(), "no downgrades");
+        // Unless build 2 in place was pulled (BP17): back to build 1.
+        let older = manifest(1, &[("uplay_r1_loader.dll", b"older")]);
+        let older_sig = key.sign(&identity::beta_manifest_message(older.as_bytes()));
+        assert!(
+            check_build(&system, "ded", &older, &older_sig, &[&key.global_id()], &[2]).is_ok(),
+            "the one in place was pulled"
+        );
+        assert!(check_build(&system, "ded", &older, &older_sig, &[&key.global_id()], &[3]).is_err(), "another was");
         let _ = std::fs::remove_dir_all(system);
     }
 

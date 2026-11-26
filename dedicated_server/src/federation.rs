@@ -796,9 +796,31 @@ pub async fn run(logger: Logger, storage: Arc<Storage>, cfg: FederationConfig, l
                         // paused since is signed out.
                         if crate::beta::gate().note(&answer) {
                             if let Ok(online) = storage.online_players_async(100_000).await {
+                                // A playtest under way that wants bots (BP14): for the bot manager.
+                                let now = identity::now();
+                                let playtest = crate::beta::gate().playtest().filter(|p| p.under_way(now) && p.bots > 0);
+                                crate::beta_bots::write(
+                                    playtest
+                                        .map(|p| crate::beta_bots::Wanted {
+                                            playtest: p.id,
+                                            fill_to: p.bots,
+                                            players: online
+                                                .iter()
+                                                .filter(|(_, name, _)| !crate::beta::is_bot_account(&std::fs::read_to_string(crate::beta::BOT_ACCOUNTS).unwrap_or_default(), name))
+                                                .count() as u32,
+                                            modes: p.modes,
+                                            maps: p.maps,
+                                            at: now,
+                                        })
+                                        .as_ref(),
+                                );
+                                // The playtests' listed bot accounts stay (BP14).
+                                let bots = std::fs::read_to_string(crate::beta::BOT_ACCOUNTS).unwrap_or_default();
                                 let mut ids = Vec::with_capacity(online.len());
-                                for (user, _, _) in online {
-                                    ids.push((user, storage.global_id_of(user).await.ok().flatten()));
+                                for (user, name, _) in online {
+                                    if !crate::beta::is_bot_account(&bots, &name) {
+                                        ids.push((user, storage.global_id_of(user).await.ok().flatten()));
+                                    }
                                 }
                                 let out = crate::beta::gate().sign_outs(&ids);
                                 if !out.is_empty() {

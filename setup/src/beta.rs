@@ -148,6 +148,30 @@ pub struct Programme {
     /// An active member's testing (BP16): the current build's known issues and checklist.
     #[serde(default)]
     pub testing: Option<Testing>,
+    /// An active member's playtests to come (BP12).
+    #[serde(default)]
+    pub playtests: Vec<Playtest>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Playtest {
+    pub id: i64,
+    pub starts_at: i64,
+    pub minutes: i64,
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub cancel_reason: String,
+    /// Under way now.
+    #[serde(default)]
+    pub now: bool,
+    /// coming, maybe or cant; none yet.
+    #[serde(default)]
+    pub mine: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -276,6 +300,9 @@ pub struct Build {
     pub build: i64,
     pub manifest: String,
     pub signature: String,
+    /// Builds pulled or retired (BP17): the launcher goes back from one of them to this build.
+    #[serde(default)]
+    pub pulled: Vec<i64>,
 }
 
 /// Download links for a build's files.

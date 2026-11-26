@@ -6568,7 +6568,8 @@ async fn players_ask_to_join_a_beta_and_admins_let_them_in_in_turn() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
         v["beta"],
-        json!({ "programme": "dedicated", "members": [oni.global_id()], "game_files": [], "beta_files": [] }),
+        json!({ "programme": "dedicated", "members": [oni.global_id()], "game_files": [], "beta_files": [], "switches": {},
+                "build": null, "issues": [], "checklist": [], "playtest": null }),
         "{v}"
     );
 
@@ -7323,4 +7324,272 @@ async fn beta_known_issues_checklist_bug_reports_and_ratings() {
         (Some(2), Some("Host leaves mid-round")),
         "{v}"
     );
+}
+
+/// 0.5.7's BP12, BP14, BP20: a playtest is scheduled (Discord told), members answer it and see it,
+/// its notices go a day and 15 minutes before (once), the test server gets it (with its bots and
+/// switches), a call-off is told, and the Beta page shows answers and, once over, its summary.
+#[tokio::test]
+async fn beta_playtests_are_scheduled_answered_and_told() {
+    let t = start("beta-playtests").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let fresh = admin_cookie(&t, "admin2", 0).await;
+    let oni = identity::Identity::generate();
+    t.changes(&a, json!([link(&oni, "server-a", "Oni")])).await;
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await;
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "ded", &answers)) });
+    t.call("POST", "/v1/beta/ded/request", None, Some(ask)).await;
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/requests?state=pending", &cookie, None).await;
+    let rid = v["requests"][0]["id"].as_i64().unwrap();
+    admin_call(&r, "POST", &format!("/api/beta/requests/{rid}"), &cookie, Some(json!({ "approve": true }))).await;
+    // The Discord webhook: a second factor proved lately; only https.
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/discord", &cookie, Some(json!({ "url": "https://discord.com/api/webhooks/1/x" })))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/discord", &fresh, Some(json!({ "url": "http://discord.com/x" })))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/discord", &fresh, Some(json!({ "url": "https://discord.com/api/webhooks/1/x" })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    crate::beta_playtests::TEST_POSTS.lock().unwrap().clear();
+
+    let now = identity::now();
+    let at = now + 2 * 86_400;
+    let playtest = json!({ "starts_at": at, "minutes": 90, "modes": "Blacklist", "maps": "Mill", "what": "Host leaves", "min_players": 4, "bots": 6,
+                           "switches": { "referee": "off" } });
+    assert_eq!(
+        admin_call(&r, "POST", "/api/beta/ded/playtests", &cookie, Some(json!({ "starts_at": now, "minutes": 5 })))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, v) = admin_call(&r, "POST", "/api/beta/ded/playtests", &cookie, Some(playtest)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let id = v["id"].as_i64().unwrap();
+    // Oni answers, and sees it.
+    let rsvp = |answer: &str| {
+        let time = identity::now();
+        json!({ "identity": oni.global_id(), "time": time, "value": id, "text": answer,
+                "signature": oni.sign(&identity::beta_payload_message("coordinator.test", time, "ded", "rsvp", id, answer)) })
+    };
+    assert_eq!(t.call("POST", "/v1/beta/ded/rsvp", None, Some(rsvp("perhaps"))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(t.call("POST", "/v1/beta/ded/rsvp", None, Some(rsvp("coming"))).await.0, StatusCode::OK);
+    let time = identity::now();
+    let url = format!(
+        "/v1/beta?identity={}&time={time}&signature={}",
+        oni.global_id(),
+        oni.sign(&identity::beta_read_message("coordinator.test", time))
+    );
+    let (_, v) = t.call("GET", &url, None, None).await;
+    let p = &v["programmes"][0]["playtests"][0];
+    assert_eq!(
+        (p["starts_at"].as_i64(), p["mine"].as_str(), p["about"].as_str()),
+        (Some(at), Some("coming"), Some("Blacklist on Mill")),
+        "{v}"
+    );
+
+    // A day before: told once; 15 minutes before: told once.
+    t.c.beta_playtest_notices(at - 86_000).await.unwrap();
+    t.c.beta_playtest_notices(at - 85_000).await.unwrap();
+    t.c.beta_playtest_notices(at - 800).await.unwrap();
+    let posts = crate::beta_playtests::TEST_POSTS.lock().unwrap().clone();
+    assert_eq!(posts.len(), 3, "{posts:?}");
+    assert!(
+        posts[0].starts_with("Playtest scheduled: ") && posts[1].starts_with("Playtest tomorrow: ") && posts[2].starts_with("Playtest in 15 minutes: "),
+        "{posts:?}"
+    );
+    assert!(posts.iter().all(|p| !p.contains("Oni")), "no player names before it's played");
+
+    // Under way: the test server's answer carries it.
+    sqlx::query("UPDATE beta_playtests SET starts_at = ? WHERE id = ?")
+        .bind(now - 60)
+        .bind(id)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let (_, v) = t
+        .call("POST", "/v1/heartbeat", Some(&a), Some(json!({ "name": "server-a", "host": "server-a", "listed": true })))
+        .await;
+    let pt = &v["beta"]["playtest"];
+    assert_eq!(
+        (pt["now"].as_bool(), pt["bots"].as_i64(), pt["switches"]["referee"].as_str()),
+        (Some(true), Some(6), Some("off")),
+        "{v}"
+    );
+    // The Beta page: Oni coming.
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/playtests", &cookie, None).await;
+    assert_eq!(v["playtests"][0]["answers"][0], json!({ "name": "Oni", "answer": "coming" }), "{v}");
+    // Over: a summary.
+    sqlx::query("UPDATE beta_playtests SET starts_at = ? WHERE id = ?")
+        .bind(now - 7200)
+        .bind(id)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/playtests", &cookie, None).await;
+    assert!(v["playtests"][0]["summary"]["matches"].is_i64(), "{v}");
+    // Called off: told.
+    let (status, v) = admin_call(&r, "POST", "/api/beta/ded/playtests", &cookie, Some(json!({ "starts_at": now + 3600, "minutes": 60 }))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let second = v["id"].as_i64().unwrap();
+    assert_eq!(
+        admin_call(
+            &r,
+            "POST",
+            &format!("/api/beta/ded/playtests/{second}/cancel"),
+            &cookie,
+            Some(json!({ "reason": "Host's VPS is down" }))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(crate::beta_playtests::TEST_POSTS.lock().unwrap().last().unwrap().contains("called off: Host's VPS is down"));
+}
+
+/// 0.5.7's BP17: a build's health from its players' time and crashes, the pull rule retiring it
+/// (members back to the build before, an alert), staged shares and cohorts.
+#[tokio::test]
+async fn beta_builds_are_pulled_staged_and_kept_to_cohorts() {
+    let t = start("beta-health").await;
+    let r = admin_router(&t);
+    let a = t.join("server-a").await;
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let beta_key = identity::Identity::generate();
+    beta::add_beta_key(beta_key.global_id());
+    let oni = identity::Identity::generate();
+    t.changes(&a, json!([link(&oni, "server-a", "Oni")])).await;
+    let programme = json!({ "id": "ded", "name": "Dedicated host", "state": "open", "capacity": 5, "server_id": "server-a" });
+    admin_call(&r, "POST", "/api/beta/programmes", &cookie, Some(programme)).await;
+    let answers = json!({ "why": "testing", "dx": "dx11", "os": "windows", "terms": true }).to_string();
+    let time = identity::now();
+    let ask = json!({ "identity": oni.global_id(), "time": time, "answers": answers,
+                      "signature": oni.sign(&identity::beta_request_message("coordinator.test", time, "ded", &answers)) });
+    t.call("POST", "/v1/beta/ded/request", None, Some(ask)).await;
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/requests?state=pending", &cookie, None).await;
+    let rid = v["requests"][0]["id"].as_i64().unwrap();
+    admin_call(&r, "POST", &format!("/api/beta/requests/{rid}"), &cookie, Some(json!({ "approve": true }))).await;
+    let publish = |build: u64| {
+        let m = json!({ "programme": "ded", "build": build, "version": format!("ded-0.1.{build}"), "domain": "beta.example.org",
+                        "files": [{ "path": "src/SYSTEM/uplay_r1_loader.dll", "sha256": "ab".repeat(32), "size": 1000, "kind": "dll" }] })
+        .to_string();
+        json!({ "signature": beta_key.sign(&identity::beta_manifest_message(m.as_bytes())), "manifest": m })
+    };
+    let now = identity::now();
+    assert_eq!(admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(1))).await.0, StatusCode::OK);
+    assert_eq!(admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(2))).await.0, StatusCode::OK);
+    sqlx::query("UPDATE beta_builds SET published_at = ? WHERE build = 1")
+        .bind(now - 20 * 3600)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE beta_builds SET published_at = ? WHERE build = 2")
+        .bind(now - 10 * 3600)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    // 8 hours played on build 2 (by its beta logs) and 4 crashes: 5 per 10 h.
+    for (i, (start, end)) in [(now - 9 * 3600, now - 5 * 3600), (now - 4 * 3600, now - 60)].into_iter().enumerate() {
+        sqlx::query("INSERT INTO play_sessions (server_id, id, player, started, ended) VALUES ('server-a', ?, 7, ?, ?)")
+            .bind(i as i64 + 1)
+            .bind(start)
+            .bind(end)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log, status)
+             VALUES (?1, 'server-a', ?2, ?2, 7, 'Oni', '[]', '[]', '{\"beta_programme\":\"ded\",\"beta_build\":\"2\"}', '{}', '', '', 'auto')",
+        )
+        .bind(format!("log{i}"))
+        .bind(end + 30)
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    }
+    for i in 0..4 {
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Oni', 'crash', '{}')")
+            .bind(900 + i)
+            .bind(now - 5 * 3600 + 120 + i)
+            .bind(now - 5 * 3600 + 120 + i)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let (_, v) = admin_call(&r, "GET", "/api/beta/ded/health", &cookie, None).await;
+    let b2 = &v["builds"][0];
+    assert_eq!(
+        (b2["build"].as_i64(), b2["crashes"].as_i64(), b2["crashes_per_10h"].as_f64()),
+        (Some(2), Some(4), Some(5.0)),
+        "{v}"
+    );
+    assert!((7.9..8.1).contains(&b2["hours"].as_f64().unwrap()), "{v}");
+    assert_eq!(b2["previous"]["build"].as_i64(), Some(1));
+
+    // A rule it breaks: pulled, and Oni goes back to build 1 (told build 2 was pulled).
+    assert_eq!(
+        admin_call(
+            &r,
+            "POST",
+            "/api/beta/ded/rules",
+            &cookie,
+            Some(json!({ "pull_rule": { "crashes_per_10h": 3, "after_hours": 5 }, "rollout_hours": 24 }))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    t.c.beta_rollouts(now).await.unwrap();
+    let act = |action: &str| {
+        let time = identity::now();
+        json!({ "identity": oni.global_id(), "time": time, "value": 0, "signature": oni.sign(&identity::beta_action_message("coordinator.test", time, "ded", action, "")) })
+    };
+    let (_, v) = t.call("POST", "/v1/beta/ded/build", None, Some(act("build"))).await;
+    assert_eq!((v["build"].as_i64(), v["pulled"].clone()), (Some(1), json!([2])), "{v}");
+    t.c.check_alerts().await.unwrap();
+    let (_, v) = admin_call(&r, "GET", "/api/alerts", &cookie, None).await;
+    assert!(v["active"].to_string().contains("build 2 pulled automatically"), "{v}");
+
+    // Build 3 for DirectX 9 players only: Oni (DirectX 11) stays on build 1; then for everyone
+    // at a share Oni isn't in, then 100%.
+    assert_eq!(admin_call(&r, "POST", "/api/beta/ded/builds", &cookie, Some(publish(3))).await.0, StatusCode::OK);
+    assert_eq!(
+        admin_call(
+            &r,
+            "POST",
+            "/api/beta/ded/builds/3/rollout",
+            &cookie,
+            Some(json!({ "share": 100, "cohort": { "dx": "dx9" } }))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act("build"))).await.1["build"].as_i64(), Some(1));
+    let out_of_share = (1..=100).find(|s| !crate::beta_health::in_share(&oni.global_id(), 3, *s)).unwrap();
+    admin_call(&r, "POST", "/api/beta/ded/builds/3/rollout", &cookie, Some(json!({ "share": out_of_share }))).await;
+    assert_eq!(
+        t.call("POST", "/v1/beta/ded/build", None, Some(act("build"))).await.1["build"].as_i64(),
+        Some(1),
+        "not in the share yet"
+    );
+    // The rollout's time passes without a pull: everyone.
+    t.c.beta_rollouts(now + 25 * 3600).await.unwrap();
+    assert_eq!(t.call("POST", "/v1/beta/ded/build", None, Some(act("build"))).await.1["build"].as_i64(), Some(3));
 }

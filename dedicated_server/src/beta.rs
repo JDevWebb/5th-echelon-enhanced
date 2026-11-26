@@ -42,6 +42,32 @@ struct Kept {
     issues: Vec<(String, String)>,
     #[serde(default)]
     checklist: Vec<String>,
+    /// The playtest under way or next within a day (BP12): its switches go over the programme's
+    /// while it runs (BP18); the bots it asks for (BP14).
+    #[serde(default)]
+    playtest: Option<Playtest>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Playtest {
+    pub id: i64,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub about: String,
+    #[serde(default)]
+    pub modes: String,
+    #[serde(default)]
+    pub maps: String,
+    #[serde(default)]
+    pub bots: u32,
+    #[serde(default)]
+    pub switches: std::collections::BTreeMap<String, String>,
+}
+
+impl Playtest {
+    pub fn under_way(&self, now: i64) -> bool {
+        (self.starts_at..self.ends_at).contains(&now)
+    }
 }
 
 pub struct Gate {
@@ -133,6 +159,23 @@ impl Gate {
                 .filter_map(|c| c["item"].as_str().map(|s| s.chars().take(200).collect()))
                 .take(50)
                 .collect(),
+            playtest: beta["playtest"].as_object().map(|p| Playtest {
+                id: p.get("id").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                starts_at: p.get("starts_at").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                ends_at: p.get("ends_at").and_then(serde_json::Value::as_i64).unwrap_or(0),
+                about: p.get("about").and_then(serde_json::Value::as_str).unwrap_or_default().chars().take(200).collect(),
+                modes: p.get("modes").and_then(serde_json::Value::as_str).unwrap_or_default().chars().take(200).collect(),
+                maps: p.get("maps").and_then(serde_json::Value::as_str).unwrap_or_default().chars().take(300).collect(),
+                bots: p.get("bots").and_then(serde_json::Value::as_u64).map_or(0, |b| b.min(16) as u32),
+                switches: p
+                    .get("switches")
+                    .and_then(serde_json::Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(k, v)| Some((k.chars().take(32).collect(), v.as_str()?.chars().take(100).collect())))
+                    .take(32)
+                    .collect(),
+            }),
         };
         let mut k = self.kept();
         if *k != new {
@@ -156,10 +199,25 @@ impl Gate {
         k.programme.clone().map(|p| (p, k.build, k.issues.clone(), k.checklist.clone()))
     }
 
-    /// The beta and its switches (BP18), when this is a beta's test server.
+    /// The beta and its switches (BP18), when this is a beta's test server: a playtest's under
+    /// way go over the programme's (and say which playtest: `playtest` = its id).
     pub fn switches(&self) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+        self.switches_at(identity::now())
+    }
+
+    pub fn switches_at(&self, now: i64) -> Option<(String, std::collections::BTreeMap<String, String>)> {
         let k = self.kept();
-        k.programme.clone().map(|p| (p, k.switches.clone()))
+        let mut s = k.switches.clone();
+        if let Some(p) = k.playtest.as_ref().filter(|p| p.under_way(now)) {
+            s.extend(p.switches.clone());
+            s.insert("playtest".into(), p.id.to_string());
+        }
+        k.programme.clone().map(|programme| (programme, s))
+    }
+
+    /// The playtest under way or next within a day (BP12).
+    pub fn playtest(&self) -> Option<Playtest> {
+        self.kept().playtest.clone()
     }
 
     /// Whether the player with identity `id` (none: an account without one) may play here: an
@@ -232,13 +290,31 @@ pub fn files_ok(user_id: u32) -> Result<(), String> {
     GATE.files_ok(crate::clients::files(user_id).as_ref())
 }
 
-/// Whether `user_id` may play here (the beta gate, by their identity).
+/// The playtests' bot accounts (BP14): the operator lists them, a name a line, in this file in the
+/// server's directory on the beta's VPS. They play on the test server without being members; a
+/// name merely starting with `Bot-` doesn't.
+pub const BOT_ACCOUNTS: &str = "beta-bot-accounts.txt";
+
+/// Whether `name` is one of the listed bot accounts.
+pub fn is_bot_account(list: &str, name: &str) -> bool {
+    list.lines().map(str::trim).any(|l| !l.is_empty() && !l.starts_with('#') && l.eq_ignore_ascii_case(name))
+}
+
+/// Whether `user_id` may play here (the beta gate, by their identity; or a listed bot account).
 pub async fn may_play(storage: &crate::storage::Storage, user_id: u32) -> Result<(), String> {
     if GATE.programme().is_none() {
         return Ok(());
     }
     let id = storage.global_id_of(user_id).await.ok().flatten();
-    GATE.admits(id.as_deref())
+    let admitted = GATE.admits(id.as_deref());
+    if admitted.is_err() {
+        if let (Ok(list), Ok(Some(name))) = (std::fs::read_to_string(BOT_ACCOUNTS), storage.find_username_by_user_id_async(user_id).await) {
+            if is_bot_account(&list, &name) {
+                return Ok(());
+            }
+        }
+    }
+    admitted
 }
 
 #[cfg(test)]
@@ -246,6 +322,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_listed_bot_accounts_are_bots() {
+        let list = "# the playtest bots\nBot-1\n bot-2 \n";
+        assert!(is_bot_account(list, "Bot-1") && is_bot_account(list, "BOT-2"));
+        assert!(!is_bot_account(list, "Bot-3"), "named like one, not listed");
+        assert!(!is_bot_account(list, "# the playtest bots"));
+    }
+
+    #[test]
+    fn a_playtests_switches_go_over_the_programmes_while_it_runs() {
+        let gate = Gate::new(std::env::temp_dir().join(format!("fe-playtest-{}.json", std::process::id())));
+        gate.note(&json!({ "beta": { "programme": "ded", "members": [], "switches": { "referee": "on", "timeout_s": "30" },
+            "playtest": { "id": 4, "starts_at": 1000, "ends_at": 4600, "about": "Blacklist", "bots": 6, "switches": { "referee": "off" } } } }));
+        let (_, before) = gate.switches_at(900).unwrap();
+        assert_eq!(before.get("referee").map(String::as_str), Some("on"), "not yet: the programme's");
+        let (_, during) = gate.switches_at(2000).unwrap();
+        assert_eq!(
+            (
+                during.get("referee").map(String::as_str),
+                during.get("timeout_s").map(String::as_str),
+                during.get("playtest").map(String::as_str)
+            ),
+            (Some("off"), Some("30"), Some("4"))
+        );
+        assert_eq!(gate.playtest().map(|p| p.bots), Some(6));
+    }
 
     #[test]
     fn a_betas_server_keeps_its_switches() {

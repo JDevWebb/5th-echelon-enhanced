@@ -213,6 +213,11 @@ message BetaInfoResponse {
     uint64 build = 3;
     repeated BetaIssue issues = 4;
     repeated string checklist = 5;
+    // BP12: the next scheduled playtest within a day (Unix seconds; 0: none), what it's about
+    // (its modes and maps, in a line), and whether it's under way now.
+    int64 playtest_at = 6;
+    string playtest = 7;
+    bool playtest_now = 8;
 }
 message BetaIssue {
     string title = 1;
@@ -248,6 +253,7 @@ message BetaSwitchesResponse {
     // False on a server that isn't a beta's test server: no switches.
     bool beta = 1;
     string programme = 2;
+    // The programme's, with a playtest's under way over them (and `playtest` its id, BP12).
     map<string, string> switches = 3;
 }
 

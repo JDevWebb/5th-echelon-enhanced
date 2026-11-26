@@ -43,6 +43,8 @@ pub mod admin;
 pub mod alerts;
 pub mod archive;
 pub mod beta;
+pub mod beta_health;
+pub mod beta_playtests;
 pub mod beta_tests;
 pub mod chat;
 pub mod clients;
@@ -2631,7 +2633,7 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
         identity::beta_request_message(host.as_str(), sent.time, &programme, &sent.answers)
     } else if action == "feedback" {
         identity::beta_feedback_message(host.as_str(), sent.time, &programme, sent.value, &sent.text)
-    } else if matches!(action.as_str(), "check" | "issue" | "item") {
+    } else if matches!(action.as_str(), "check" | "issue" | "item" | "rsvp") {
         identity::beta_payload_message(host.as_str(), sent.time, &programme, &action, sent.value, &sent.text)
     } else {
         let value = if matches!(action.as_str(), "away" | "files") {
@@ -2683,9 +2685,10 @@ async fn beta_post(State(c): State<Shared>, headers: HeaderMap, Path((programme,
         };
     }
     // BP16: a member's answer to a checklist item; a lead tester's known issue or item.
-    if matches!(action.as_str(), "check" | "issue" | "item") {
+    if matches!(action.as_str(), "check" | "issue" | "item" | "rsvp") {
         let done = match action.as_str() {
             "check" => c.beta_check(&programme, &sent.identity, sent.value, &sent.text, now).await,
+            "rsvp" => c.beta_rsvp(&programme, &sent.identity, sent.value, &sent.text, now).await,
             "issue" => c.beta_lead_issue(&programme, &sent.identity, &name, &sent.text, now).await,
             _ => c.beta_lead_item(&programme, &sent.identity, &name, &sent.text, now).await,
         };

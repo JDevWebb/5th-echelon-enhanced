@@ -398,13 +398,19 @@ impl Coordinator {
         if !self.beta_active(programme, identity).await? {
             return Ok(Err("You aren't an active member of this beta."));
         }
-        let current: Option<(i64, String, String)> =
-            sqlx::query_as("SELECT build, manifest, signature FROM beta_builds WHERE programme = ? AND retired_at IS NULL ORDER BY build DESC LIMIT 1")
-                .bind(programme)
-                .fetch_optional(&self.pool)
-                .await?;
+        // The highest build this member may have (BP17: its share and cohort).
+        let Some(build) = self.beta_builds_for_member(programme, identity).await?.first().copied() else {
+            return Ok(Err("This beta has no build for you yet."));
+        };
+        let current: Option<(i64, String, String)> = sqlx::query_as("SELECT build, manifest, signature FROM beta_builds WHERE programme = ? AND build = ?")
+            .bind(programme)
+            .bind(build)
+            .fetch_optional(&self.pool)
+            .await?;
+        // Builds pulled or retired: the launcher goes back from one of them (BP17).
+        let pulled = self.beta_pulled(programme).await?;
         Ok(current
-            .map(|(build, manifest, signature)| json!({ "build": build, "manifest": manifest, "signature": signature }))
+            .map(|(build, manifest, signature)| json!({ "build": build, "manifest": manifest, "signature": signature, "pulled": pulled }))
             .ok_or("This beta has no build yet."))
     }
 
@@ -413,6 +419,9 @@ impl Coordinator {
     pub(crate) async fn beta_files_for(&self, programme: &str, identity: &str, build: i64, now: i64) -> sqlx::Result<Result<Value, &'static str>> {
         if !self.beta_active(programme, identity).await? {
             return Ok(Err("You aren't an active member of this beta."));
+        }
+        if !self.beta_builds_for_member(programme, identity).await?.contains(&build) {
+            return Ok(Err("That build isn't handed out to you."));
         }
         let manifest: Option<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND build = ? AND retired_at IS NULL")
             .bind(programme)
@@ -774,9 +783,11 @@ impl Coordinator {
             });
             // An active member's testing (BP16): the current build's known issues and checklist.
             let testing = if active { self.beta_testing_for(&id, identity).await? } else { Value::Null };
+            // BP12: its playtests to come, with their answer.
+            let playtests = if active { json!(self.beta_playtests_for(&id, identity, now).await?) } else { json!([]) };
             out.push(json!({
                 "id": id, "name": name, "description": description, "state": state, "capacity": capacity,
-                "request": request, "member": member, "testing": testing,
+                "request": request, "member": member, "testing": testing, "playtests": playtests,
             }));
         }
         Ok(json!({ "programmes": out }))
@@ -1061,11 +1072,13 @@ impl Coordinator {
             .await?;
         // The current build's original game files and the beta's own (BP11): the server checks
         // each sign-in's files against them.
-        let manifest: Option<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND retired_at IS NULL ORDER BY build DESC LIMIT 1")
+        // Every build handed out (a staged rollout has two at once, BP17): the newest first.
+        let manifests: Vec<String> = sqlx::query_scalar("SELECT manifest FROM beta_builds WHERE programme = ? AND retired_at IS NULL ORDER BY build DESC")
             .bind(&programme)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?;
-        let m = manifest.and_then(|m| hooks_config::beta::parse(m.as_bytes()).ok());
+        let all: Vec<hooks_config::beta::Manifest> = manifests.iter().filter_map(|m| hooks_config::beta::parse(m.as_bytes()).ok()).collect();
+        let m = all.first().cloned();
         // The overlay's Beta tab (BP16): the current build's known issues and what to test.
         let build = m.as_ref().map_or(0, |m| i64::try_from(m.build).unwrap_or(0));
         let issues = self.beta_issues_for(&programme, build).await?;
@@ -1078,11 +1091,25 @@ impl Coordinator {
                 c
             })
             .collect();
-        let game_files: Vec<Value> = m.iter().flat_map(|m| &m.game_files).map(|g| json!({ "name": g.name, "sha256": g.sha256 })).collect();
-        let beta_files: Vec<&str> = m.iter().flat_map(|m| &m.files).filter_map(|f| f.path.strip_prefix(hooks_config::beta::SYSTEM)).collect();
+        let mut game_files: Vec<Value> = Vec::new();
+        let mut beta_files: Vec<&str> = Vec::new();
+        for m in &all {
+            for g in &m.game_files {
+                let g = json!({ "name": g.name, "sha256": g.sha256 });
+                if !game_files.contains(&g) {
+                    game_files.push(g);
+                }
+            }
+            for f in m.files.iter().filter_map(|f| f.path.strip_prefix(hooks_config::beta::SYSTEM)) {
+                if !beta_files.contains(&f) {
+                    beta_files.push(f);
+                }
+            }
+        }
         Ok(Some(
             json!({ "programme": programme, "members": members, "game_files": game_files, "beta_files": beta_files, "switches": switches,
-                    "build": m.as_ref().map(|m| m.build), "issues": issues, "checklist": checklist }),
+                    "build": m.as_ref().map(|m| m.build), "issues": issues, "checklist": checklist,
+                    "playtest": self.beta_playtest_pulse(&programme, now).await? }),
         ))
     }
 
@@ -1141,8 +1168,8 @@ impl Coordinator {
 
     /// The admin's overview: each programme with its counts.
     pub(crate) async fn beta_overview(&self) -> sqlx::Result<Value> {
-        let rows: Vec<(String, String, String, String, i64, Option<String>, String, i64, i64, i64, i64)> = sqlx::query_as(
-            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id, p.switches,
+        let rows: Vec<(String, String, String, String, i64, Option<String>, String, bool, String, i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT p.id, p.name, p.description, p.state, p.capacity, p.server_id, p.switches, p.discord_webhook IS NOT NULL, p.pull_rule, p.rollout_hours,
                 (SELECT COUNT(*) FROM beta_members m WHERE m.programme = p.id AND m.state = 'active'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'pending'),
                 (SELECT COUNT(*) FROM beta_requests r WHERE r.programme = p.id AND r.state = 'waiting'),
@@ -1156,12 +1183,15 @@ impl Coordinator {
             .await?;
         let programmes: Vec<Value> = rows
             .into_iter()
-            .map(|(id, name, description, state, capacity, server_id, switches, active, pending, waiting, offered)| {
-                json!({ "id": id, "name": name, "description": description, "state": state, "capacity": capacity, "server_id": server_id,
-                        "switches": serde_json::from_str::<Value>(&switches).unwrap_or_else(|_| json!({})),
+            .map(
+                |(id, name, description, state, capacity, server_id, switches, discord, pull_rule, rollout_hours, active, pending, waiting, offered)| {
+                    json!({ "id": id, "name": name, "description": description, "state": state, "capacity": capacity, "server_id": server_id,
+                        "switches": serde_json::from_str::<Value>(&switches).unwrap_or_else(|_| json!({})), "discord": discord,
+                        "pull_rule": crate::beta_health::PullRule::parse(&pull_rule), "rollout_hours": rollout_hours,
                         "active": active, "pending": pending, "waiting": waiting, "offered": offered,
                         "feedback": feedback.iter().find(|(p, _)| *p == id).map_or(0, |f| f.1) })
-            })
+                },
+            )
             .collect();
         Ok(json!({ "programmes": programmes }))
     }

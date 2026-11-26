@@ -49,6 +49,15 @@
         <span class="small muted">{{ switchesSaved }}</span>
       </div>
     </form>
+    <form v-if="pid !== NEW" class="settings" @submit.prevent="saveDiscord">
+      <label class="wide">Private Discord webhook for this beta (new builds, playtests, known issues, automatic pulls) · {{ current?.discord ? 'set' : 'not set' }}
+        <input v-model="discordUrl" type="url" placeholder="https://discord.com/api/webhooks/…" autocomplete="off" />
+      </label>
+      <div class="row">
+        <button class="small" type="submit" :disabled="busy">{{ discordUrl ? 'Save the webhook' : 'Clear the webhook' }}</button>
+        <span class="small muted">Not shown again once saved.</span>
+      </div>
+    </form>
   </section>
 
   <div v-if="pid && pid !== NEW" class="grid split">
@@ -192,6 +201,38 @@
         </table>
       </div>
       <p class="small muted">A crash counts on the build of that player's last log before it, else the build handed out then. Logs are under Reports (Automatic).</p>
+      <template v-if="health.length">
+        <h3 class="small">Health, beside the build before</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Build</th><th class="r">Hours</th><th class="r">Crashes / 10 h</th><th class="r">Finished</th><th class="r">Abandoned</th><th class="r">Relay drops</th><th class="r">Bug reports</th><th>Goes to</th></tr></thead>
+            <tbody>
+              <tr v-for="h in health" :key="h.build">
+                <td><b>{{ h.build }}</b><div v-if="h.pulled_reason" class="small bad">pulled: {{ h.pulled_reason }}</div><div v-else-if="h.retired_at" class="small warn">retired</div></td>
+                <td class="r">{{ h.hours }}</td>
+                <td class="r"><span :class="worse(h, 'crashes_per_10h') ? 'warn' : ''">{{ h.crashes_per_10h ?? '–' }}</span><div v-if="h.previous" class="small muted">was {{ h.previous.crashes_per_10h ?? '–' }}</div></td>
+                <td class="r">{{ h.finished }}</td><td class="r">{{ h.abandoned }}</td>
+                <td class="r"><span :class="worse(h, 'drops') ? 'warn' : ''">{{ h.drops }}</span></td>
+                <td class="r">{{ h.bug_reports }}</td>
+                <td class="small">
+                  <template v-if="!h.retired_at">
+                    <input v-model.number="shares[h.build]" type="number" min="1" max="100" class="narrow" :placeholder="String(h.share)" />%
+                    <select v-model="cohorts[h.build]"><option value="">everyone</option><option value="dx9">DirectX 9</option><option value="dx11">DirectX 11</option><option value="linux">Linux / Proton</option><option value="windows">Windows</option></select>
+                    <button class="small" type="button" :disabled="busy" @click="setRollout(h)">Set</button>
+                    <div class="muted">now {{ h.share }}%{{ h.cohort ? ', a cohort' : '' }}</div>
+                  </template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+      <form class="settings" @submit.prevent="saveRules">
+        <label>Pull a build at more than <input v-model.number="rules.crashes" type="number" min="0" step="0.5" /> crashes per 10 h</label>
+        <label>after <input v-model.number="rules.after" type="number" min="0" step="0.5" /> hours played (0: no rule)</label>
+        <label>Staged builds go to everyone after <input v-model.number="rules.rollout" type="number" min="1" max="720" /> h</label>
+        <div class="row"><button class="small" type="submit" :disabled="busy">Save the rule</button></div>
+      </form>
       <template v-if="testing?.ratings?.length">
         <h3 class="small">After-match answers</h3>
         <div class="table-wrap">
@@ -208,6 +249,38 @@
       </template>
     </section>
   </div>
+
+  <section v-if="pid && pid !== NEW" class="panel">
+    <header class="row between"><h2>Playtests</h2><span class="small muted">{{ playtests ? `${playtests.online} testers online now` : '' }}</span></header>
+    <form class="settings" @submit.prevent="savePlaytest">
+      <label>Starts (New Zealand time) <input v-model="pt.start" type="datetime-local" required /></label>
+      <label>Minutes <input v-model.number="pt.minutes" type="number" min="15" max="600" /></label>
+      <label>Modes <input v-model="pt.modes" maxlength="200" placeholder="Blacklist, Classic" /></label>
+      <label>Maps <input v-model="pt.maps" maxlength="300" placeholder="any" /></label>
+      <label>Fewest players <input v-model.number="pt.min_players" type="number" min="0" max="64" /></label>
+      <label>Bots fill seats to <input v-model.number="pt.bots" type="number" min="0" max="16" /></label>
+      <label class="wide">What to test <input v-model="pt.what" maxlength="1000" /></label>
+      <label class="wide">Switches for it (<span class="mono">name = value</span> a line, over the beta's) <textarea v-model="pt.switches" rows="2" /></label>
+      <div class="row"><button class="primary small" type="submit" :disabled="busy">Schedule</button><span class="small muted">Testers see it in their own time; Discord is told now, a day and 15 minutes before.</span></div>
+    </form>
+    <ul v-if="playtests?.playtests?.length" class="cards">
+      <li v-for="p in playtests.playtests" :key="p.id" class="card">
+        <div class="row between">
+          <b>{{ nzTime(p.starts_at) }} · {{ p.minutes }} min</b>
+          <span class="pill" :class="p.cancelled_at ? 'bad' : p.summary ? '' : 'info'">{{ p.cancelled_at ? 'called off' : p.summary ? 'over' : p.starts_at * 1000 <= Date.now() ? 'under way' : 'to come' }}</span>
+        </div>
+        <p class="small">{{ [p.modes, p.maps].filter(Boolean).join(' on ') || 'any mode and map' }}<template v-if="p.what"> · test: {{ p.what }}</template><template v-if="p.bots"> · bots to {{ p.bots }}</template><template v-if="p.min_players"> · needs {{ p.min_players }}</template></p>
+        <p class="small muted">Coming: {{ names(p, 'coming') }} · maybe: {{ names(p, 'maybe') }} · can't: {{ names(p, 'cant') }}</p>
+        <p v-if="p.min_players && !p.summary && !p.cancelled_at && p.answers.filter(a => a.answer === 'coming').length < p.min_players" class="small warn">Short of players: go ahead with bots, or call it off.</p>
+        <p v-if="p.cancelled_at" class="small">{{ p.cancel_reason }}</p>
+        <p v-if="p.summary" class="small">Played: {{ p.summary.played.join(', ') || 'nobody' }} · {{ p.summary.matches }} matches · {{ p.summary.crashes }} crashes · {{ p.summary.bug_reports }} bug reports · lag {{ tally(p.summary.lag) }}</p>
+        <div v-if="!p.cancelled_at && !p.summary" class="row">
+          <input v-model="cancelReasons[p.id]" class="grow" maxlength="300" placeholder="Why it's called off (testers are told)" />
+          <button class="small danger" type="button" :disabled="busy || !(cancelReasons[p.id] || '').trim()" @click="cancelPlaytest(p)">Call off</button>
+        </div>
+      </li>
+    </ul>
+  </section>
 
   <div v-if="pid && pid !== NEW && testing" class="grid split">
     <section class="panel">
@@ -308,6 +381,37 @@ const feedback = ref(null);
 const ffilter = ref('open');
 const answers = reactive({});
 const testing = ref(null);
+const health = ref([]);
+const shares = reactive({});
+const cohorts = reactive({});
+const rules = reactive({ crashes: 3, after: 5, rollout: 24 });
+const worse = (h, key) => h.previous && h[key] != null && h.previous[key] != null && h[key] > h.previous[key] * 1.5 && h[key] > 0;
+const playtests = ref(null);
+const discordUrl = ref('');
+const cancelReasons = reactive({});
+const pt = reactive({ start: '', minutes: 90, modes: '', maps: '', min_players: 4, bots: 0, what: '', switches: '' });
+// New Zealand time to and from UTC (NZDT +13 from the last Sunday in September to the first
+// Sunday in April, NZST +12 otherwise), whatever this browser's own zone.
+const nzOffset = utcMs => {
+  const d = new Date(utcMs);
+  const y = d.getUTCFullYear();
+  const sunday = (m, from, to) => { for (let day = from; to >= from ? day <= to : day >= to; day += to >= from ? 1 : -1) { if (new Date(Date.UTC(y, m, day)).getUTCDay() === 0) return day; } return from; };
+  // 2:00 NZST on the last Sunday in September, and 3:00 NZDT on the first in April: both 14:00
+  // UTC the Saturday before.
+  const startDst = Date.UTC(y, 8, sunday(8, 30, 24) - 1, 14);
+  const endDst = Date.UTC(y, 3, sunday(3, 1, 7) - 1, 14);
+  return utcMs >= startDst || utcMs < endDst ? 13 : 12;
+};
+const nzTime = s => {
+  const off = nzOffset(s * 1000);
+  const d = new Date(s * 1000 + off * 3600_000);
+  return `${d.toISOString().slice(0, 16).replace('T', ' ')} ${off === 13 ? 'NZDT' : 'NZST'}`;
+};
+const fromNz = local => {
+  const asUtc = Date.parse(`${local}:00Z`);
+  return Math.round((asUtc - nzOffset(asUtc - 13 * 3600_000) * 3600_000) / 1000);
+};
+const names = (p, answer) => p.answers.filter(a => a.answer === answer).map(a => a.name).join(', ') || '–';
 const newIssue = reactive({ title: '', workaround: '', build: 0, status: 'open' });
 const newItem = reactive({ item: '', build: 1 });
 const CATEGORY = { crash: 'Crash', hits: 'Hits', movement: 'Movement', ui: 'Menus and HUD', match_flow: 'Match flow', other: 'Other' };
@@ -347,6 +451,10 @@ async function loadLists() {
       api('GET', `/beta/${id}/testing`),
     ]);
     testing.value = tst;
+    playtests.value = await api('GET', `/beta/${id}/playtests`);
+    health.value = (await api('GET', `/beta/${id}/health`)).builds;
+    const p = programmes.value.find(x => x.id === pid.value);
+    Object.assign(rules, { crashes: p?.pull_rule?.crashes_per_10h ?? 0, after: p?.pull_rule?.after_hours ?? 0, rollout: p?.rollout_hours ?? 24 });
     if (b.builds[0] && !newItem.build) newItem.build = b.builds[0].build;
     requests.value = r.requests;
     members.value = m.members;
@@ -439,6 +547,43 @@ const saveItem = c =>
     await api('POST', `/beta/${pidPath()}/checklist`, c);
     if (!c.id) newItem.item = '';
   });
+const parseSwitches = text => {
+  const out = {};
+  for (const line of text.split('\n')) {
+    const [k, ...rest] = line.split('=');
+    if (k && k.trim()) out[k.trim()] = rest.join('=').trim();
+  }
+  return out;
+};
+const saveRules = () =>
+  run(() => api('POST', `/beta/${pidPath()}/rules`, {
+    pull_rule: rules.crashes > 0 && rules.after > 0 ? { crashes_per_10h: rules.crashes, after_hours: rules.after } : null,
+    rollout_hours: rules.rollout,
+  }));
+const setRollout = h =>
+  run(async () => {
+    const c = cohorts[h.build] || '';
+    const cohort = ['dx9', 'dx11'].includes(c) ? { dx: c } : ['linux', 'windows'].includes(c) ? { os: c } : null;
+    await api('POST', `/beta/${pidPath()}/builds/${h.build}/rollout`, { share: shares[h.build] || h.share, cohort });
+  });
+const savePlaytest = () =>
+  run(async () => {
+    await api('POST', `/beta/${pidPath()}/playtests`, {
+      starts_at: fromNz(pt.start), minutes: pt.minutes, modes: pt.modes, maps: pt.maps, what: pt.what,
+      min_players: pt.min_players, bots: pt.bots, switches: parseSwitches(pt.switches),
+    });
+    Object.assign(pt, { start: '', what: '', switches: '' });
+  });
+const cancelPlaytest = p =>
+  run(async () => {
+    await api('POST', `/beta/${pidPath()}/playtests/${p.id}/cancel`, { reason: cancelReasons[p.id] });
+    delete cancelReasons[p.id];
+  });
+const saveDiscord = () =>
+  run(async () => {
+    await api('POST', `/beta/${pidPath()}/discord`, { url: discordUrl.value });
+    discordUrl.value = '';
+  });
 const linkIssue = (f, issue) => run(() => api('POST', `/beta/feedback/${f.id}`, { issue }));
 const setLead = (m, lead) => run(() => api('POST', `/beta/${pidPath()}/members/${m.identity}/lead`, { lead }));
 const handle = (f, state) =>
@@ -465,6 +610,7 @@ onMounted(loadProgrammes);
 .tight { gap: 6px; flex-wrap: wrap; }
 .grow { flex: 1 1 160px; min-width: 0; }
 .nowrap { white-space: nowrap; }
+.narrow { width: 4.5em; }
 .mono { font-family: var(--mono, monospace); }
 .seg .pill { margin-left: 6px; }
 @media (max-width: 1100px) { .split { grid-template-columns: 1fr; } }

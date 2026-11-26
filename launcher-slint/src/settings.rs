@@ -902,7 +902,7 @@ pub fn beta_feedback(app: &tauri::AppHandle, programme: String, text: String) {
 /// the background.
 pub fn beta_payload(app: &tauri::AppHandle, programme: String, action: &'static str, value: i64, text: String) {
     let title = match action {
-        "check" => "Saving your answer",
+        "check" | "rsvp" => "Saving your answer",
         "issue" => "Adding the known issue",
         _ => "Adding the item",
     };

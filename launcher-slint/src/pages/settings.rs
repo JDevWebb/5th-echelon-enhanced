@@ -333,6 +333,12 @@ impl Screen for SettingsPage {
                         "leave" => crate::settings::beta_act(app, programme, "leave"),
                         "accept" => crate::settings::beta_act(app, programme, "accept"),
                         // BP16: "check-<result>:<programme>:<item>", a lead's "add-issue" / "add-item".
+                        // BP12: "rsvp-<answer>:<programme>:<playtest>".
+                        "rsvp-coming" | "rsvp-maybe" | "rsvp-cant" => {
+                            if let Some((programme, id)) = programme.split_once(':') {
+                                crate::settings::beta_payload(app, programme.to_string(), "rsvp", id.parse().unwrap_or(0), action["rsvp-".len()..].to_string());
+                            }
+                        }
                         "check-works" | "check-broken" | "check-untried" => {
                             if let Some((programme, item)) = programme.split_once(':') {
                                 let item = item.parse().unwrap_or(0);
@@ -1068,12 +1074,60 @@ impl SettingsPage {
                         row.push(super::b(format!("beta:leave:{}", p.id), "Leave this beta").kind("link"));
                     }
                     r.add_if(!row.is_empty(), || buttons(row));
+                    // BP12: playtests to come, in this PC's time, answered here.
+                    if p.active() && !p.playtests.is_empty() {
+                        let clock = ::setup::clock::Clock::local();
+                        r.add(bold("Playtests"));
+                        for pt in &p.playtests {
+                            // A week or more away: the date, not just a weekday.
+                            let at = if pt.starts_at - now < 6 * 86_400 {
+                                clock.time(pt.starts_at, now)
+                            } else {
+                                format!("{} {} {}", clock.date(pt.starts_at), clock.clock_time(pt.starts_at), clock.zone)
+                            };
+                            let when = format!("{at} for {} min", pt.minutes);
+                            if pt.cancelled {
+                                r.add(note(format!("{when}: called off. {}", pt.cancel_reason)));
+                                continue;
+                            }
+                            let what = if pt.what.is_empty() { String::new() } else { format!(" Test: {}", pt.what) };
+                            r.add(text(format!("{}{when}: {}.{what}", if pt.now { "Under way now, " } else { "" }, pt.about)));
+                            if pt.now {
+                                let on = crate::settings::beta_mode(app).is_some_and(|s| s.programme == p.id && s.phase == "on");
+                                if on {
+                                    r.add(note("Beta mode is on: press Play to join the playtest."));
+                                } else {
+                                    r.add(buttons(vec![
+                                        super::b(format!("beta:on:{}", p.id), "Join the playtest (turns on beta mode)").kind("primary")
+                                    ]));
+                                }
+                            } else {
+                                r.add(buttons(
+                                    [("coming", "Coming"), ("maybe", "Maybe"), ("cant", "Can't")]
+                                        .into_iter()
+                                        .map(|(id, label)| {
+                                            let b = super::b(format!("beta:rsvp-{id}:{}:{}", p.id, pt.id), label);
+                                            if pt.mine.as_deref() == Some(id) {
+                                                b.kind("primary")
+                                            } else {
+                                                b
+                                            }
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                        }
+                    }
                     // BP16: the current build's known issues and what to test, answered here.
                     if let Some(t) = p.testing.as_ref().filter(|_| p.active()) {
                         if !t.issues.is_empty() {
                             r.add(bold(format!("Known issues in build {}", t.build)));
                             for i in &t.issues {
-                                r.add(text(if i.workaround.is_empty() { i.title.clone() } else { format!("{}: {}", i.title, i.workaround) }));
+                                r.add(text(if i.workaround.is_empty() {
+                                    i.title.clone()
+                                } else {
+                                    format!("{}: {}", i.title, i.workaround)
+                                }));
                             }
                         }
                         if !t.checklist.is_empty() {

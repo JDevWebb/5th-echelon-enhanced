@@ -273,6 +273,8 @@ impl Coordinator {
         }
         // Players' crashes (crashes.rs): a new one hitting several players, or a fixed one back.
         found.extend(self.crash_conditions().await?);
+        // A beta's build pulled automatically (0.5.7's BP17).
+        found.extend(self.beta_pull_conditions(now).await?);
         Ok(found)
     }
 
