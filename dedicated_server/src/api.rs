@@ -1429,10 +1429,17 @@ impl Users for MyUsers {
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "maintenance", "api", Some(client.as_str()));
             return Err(Status::unavailable(why));
         }
-        // A beta's test server: its testers only (0.5.7). Anyone else still signs in, as the
-        // token they get works for linking their identity only (see `check_token`): the
-        // gate knows testers by it. The game's own sign-in stays closed to them (ticket.rs).
-        if crate::beta::may_play(&self.storage, user_id).await.is_err() {
+        // A beta's test server: its testers only (0.5.7). The launcher still signs in, as the
+        // token it gets works for linking the player's identity only (see `check_token`): the
+        // gate knows testers by it. The game's add-on (which never links) is refused as
+        // before, so it stops there: with a linking-only token its next calls were refused
+        // and it signed in again every few seconds. The game's own sign-in stays closed too
+        // (ticket.rs).
+        if let Err(why) = crate::beta::may_play(&self.storage, user_id).await {
+            if !beta_links_only(&client) {
+                crate::session_events::refused(crate::session_events::Who::Id(user_id), "beta", "api", Some(client.as_str()));
+                return Err(Status::permission_denied(why));
+            }
             info!(self.logger, "{username} signed in to the beta's server, not a tester: linking only");
         }
         // Their PC's ids, for the coordinator (F10): a PC tied to a banned player's is banned.
@@ -3003,6 +3010,13 @@ impl GamesAdmin for MyGamesAdmin {
     }
 }
 
+/// Whether a client not (yet) one of a beta server's testers signs in for linking only: the
+/// launcher, which links the player's identity (the gate knows testers by it). Not the game's
+/// add-on (`game/<release>`), which never links: it's refused as it always was.
+fn beta_links_only(client: &str) -> bool {
+    !client.starts_with("game/")
+}
+
 /// Marks a call to Friends' LinkIdentity: the one call a beta's test server takes from a
 /// signed-in player who isn't one of its testers (yet), see `check_token`.
 #[derive(Clone, Copy)]
@@ -3374,6 +3388,15 @@ impl tonic::transport::server::Connected for Limited {
 
 #[cfg(test)]
 mod tests {
+    /// On a beta's server a non-tester's launcher signs in for linking; the game's add-on is
+    /// refused (with a linking-only token it signed in again and again).
+    #[test]
+    fn only_the_launcher_signs_in_to_link_on_a_betas_server() {
+        assert!(super::beta_links_only("launcher/0.5.7"));
+        assert!(!super::beta_links_only("game/0.5.7"));
+        assert!(!super::beta_links_only("game/0.5.7-ded.1"));
+    }
+
     /// A beta's test server takes LinkIdentity from a player who isn't a tester yet (their
     /// account's link is how the gate knows them): only that call is marked.
     #[test]
