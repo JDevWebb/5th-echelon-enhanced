@@ -7786,3 +7786,25 @@ async fn home_shows_the_network_day_by_day_and_search_finds_across_kinds() {
     let (_, v) = admin_call(&r, "GET", "/api/search?q=%25", &cookie, None).await;
     assert!(v["reports"].as_array().unwrap().is_empty(), "% is itself, not everything: {v}");
 }
+
+/// A bug report opens at its own match's recording, never a later match's: in 0.5.7's gamebox
+/// run a report whose match recording never came was given one sent three hours later.
+#[tokio::test]
+async fn a_bug_report_takes_only_its_own_matchs_recording() {
+    let t = start("report-recording").await;
+    let a = t.join("server-a").await;
+    let now = identity::now();
+    let at = now - 3 * 3600;
+    let rec = |id: u64, sent: i64, started: i64| {
+        json!({ "id": id, "at": sent, "last_at": sent, "player": 11, "name": "Viper", "kind": "recording",
+            "detail": { "id": format!("{id:016x}"), "map": "ADV_01", "seconds": 600, "started": started }, "count": 1 })
+    };
+    // A later match's only (started after the report): none.
+    let later = json!({ "events": [rec(1, now - 60, now - 700)] });
+    assert_eq!(t.call("POST", "/v1/events", Some(&a), Some(later)).await.0, StatusCode::OK);
+    assert_eq!(t.c.beta_report_recording("server-a", 11, at).await.unwrap(), None);
+    // Its own (started before it, sent after): that one.
+    let own = json!({ "events": [rec(2, at + 300, at - 500)] });
+    assert_eq!(t.call("POST", "/v1/events", Some(&a), Some(own)).await.0, StatusCode::OK);
+    assert_eq!(t.c.beta_report_recording("server-a", 11, at).await.unwrap().as_deref(), Some("0000000000000002"));
+}

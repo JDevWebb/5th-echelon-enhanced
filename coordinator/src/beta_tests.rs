@@ -439,10 +439,12 @@ impl Coordinator {
     }
 
     /// The recording to open a bug report at (BP13): the reporter's game's recording sent within
-    /// four hours after it, from the same server.
+    /// four hours after it, from the same server, of a match that had started by then (so a
+    /// report whose match's recording never came isn't given a later match's; the gamebox run).
     pub(crate) async fn beta_report_recording(&self, server: &str, player: i64, at: i64) -> sqlx::Result<Option<String>> {
         sqlx::query_scalar(
-            "SELECT json_extract(detail, '$.id') FROM session_events WHERE server_id = ? AND player = ? AND kind = 'recording' AND at BETWEEN ? AND ? ORDER BY at LIMIT 1",
+            "SELECT json_extract(detail, '$.id') FROM session_events WHERE server_id = ?1 AND player = ?2 AND kind = 'recording' AND at BETWEEN ?3 AND ?4
+               AND COALESCE(json_extract(detail, '$.started'), 0) <= ?3 ORDER BY at LIMIT 1",
         )
         .bind(server)
         .bind(player)
