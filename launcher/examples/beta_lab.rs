@@ -8,6 +8,7 @@
 //!   beta_lab ask <programme>
 //!   beta_lab install <programme> <SYSTEM folder>   fetch, check, check the game files, install
 //!   beta_lab restore <SYSTEM folder>               back to normal play
+//!   beta_lab act <programme> <action> <value>      a member's action (badge 1: the TESTER tag)
 //!
 //! The player's identity is the launcher's own (made here the first time). Never released: built
 //! by hand for the dedicated beta's lab run (docs/0.5.7-plan.md).
@@ -42,8 +43,13 @@ fn main() {
             launcher::beta::ask(programme, &answers).map(|()| "asked".into())
         }
         ["install", programme, system] => install(programme, Path::new(system)),
+        ["act", programme, action, value] => value
+            .parse::<i64>()
+            .map_err(|e| e.to_string())
+            .and_then(|v| launcher::beta::act(programme, action, v))
+            .map(|()| format!("{action} {value} on {programme}")),
         ["restore", system] => launcher::beta::restore(Path::new(system)).map(|()| "back to normal play".into()),
-        _ => Err("beta_lab link <api> <host> | status | ask <programme> | install <programme> <SYSTEM> | restore <SYSTEM>".into()),
+        _ => Err("beta_lab link <api> <host> | status | ask <programme> | install <programme> <SYSTEM> | restore <SYSTEM> | act <programme> <action> <value>".into()),
     };
     match result {
         Ok(text) => println!("{text}"),
