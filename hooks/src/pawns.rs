@@ -338,7 +338,30 @@ pub struct Sample {
 fn peer_of(t: &Tables, object: usize) -> Option<u8> {
     let low = read_u32(object + usize::from(t.net_id?))?;
     let peer = (low >> 24) as u8;
-    (low & 0x00ff_ffff == 1 && (1..=32).contains(&peer)).then_some(peer)
+    let number = (low & 0x00ff_ffff == 1 && (1..=32).contains(&peer)).then_some(peer);
+    if number.is_none() {
+        // 0.5.7's gamebox run: one of four players' characters never had a number (and wasn't
+        // recorded). Its id, once a character, for the next look.
+        static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !said.contains(&object) && said.len() < 64 {
+            said.push(object);
+            info!("Characters: a character's network id {low:#010x} isn't a player's number (0xNN000001)");
+        }
+    }
+    number
+}
+
+/// The one player's number no character claims, for the one character without a number: among
+/// `peers` (each character's number, or none) the only `None` that isn't `named` (the own
+/// character has its own name), and among `known` (the server's numbers for the room's players)
+/// the only one not among `peers`. Its index and that number; nothing when it isn't that clear.
+fn by_elimination(peers: &[Option<u8>], named: &[bool], known: &[u8]) -> Option<(usize, u8)> {
+    let mut unnumbered = peers.iter().zip(named).enumerate().filter(|(_, (p, n))| p.is_none() && !**n).map(|(i, _)| i);
+    let (one, None) = (unnumbered.next()?, unnumbered.next()) else { return None };
+    let mut free = known.iter().filter(|k| !peers.contains(&Some(**k)));
+    let (number, None) = (free.next()?, free.next()) else { return None };
+    Some((one, *number))
 }
 
 /// This game's own player's team (`m_MPTeamId`; -1: not seen yet), for which team lines of the
@@ -680,7 +703,18 @@ pub fn start(mut watchers: Vec<Box<dyn Watcher>>) {
             #[cfg(feature = "test-commands")]
             test_pawns(t, &list);
             let now = Instant::now();
-            let samples: Vec<Sample> = list.iter().filter_map(|(o, class)| sample(t, *o, class)).collect();
+            let mut samples: Vec<Sample> = list.iter().filter_map(|(o, class)| sample(t, *o, class)).collect();
+            // A character without a number of its own: the room's one number left, if that's clear.
+            let known: Vec<u8> = PEER_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(p, _)| *p).collect();
+            let peers: Vec<Option<u8>> = samples.iter().map(|s| s.peer).collect();
+            let named: Vec<bool> = samples.iter().map(|s| s.control.as_ref().is_some_and(|c| c.name.is_some())).collect();
+            if let Some((i, peer)) = by_elimination(&peers, &named, &known) {
+                let s = &mut samples[i];
+                s.peer = Some(peer);
+                if let Some(name) = peer_name(peer) {
+                    s.control.get_or_insert_with(Control::default).name = Some(name);
+                }
+            }
             UNNAMED_SEEN.store(
                 samples.iter().any(|s| s.peer.is_some() && s.control.as_ref().is_none_or(|c| c.name.is_none())),
                 std::sync::atomic::Ordering::Relaxed,
@@ -697,7 +731,22 @@ pub fn start(mut watchers: Vec<Box<dyn Watcher>>) {
 
 #[cfg(test)]
 mod tests {
+    use super::by_elimination;
     use super::nickname;
+
+    #[test]
+    fn the_one_character_without_a_number_gets_the_one_left() {
+        // The gamebox: 1, 2 and 4 read, 3 the server's, one character unnumbered.
+        let peers = [Some(1), Some(2), None, Some(4)];
+        assert_eq!(by_elimination(&peers, &[false; 4], &[1, 2, 3, 4]), Some((2, 3)));
+        // The own character (named) isn't the one.
+        assert_eq!(by_elimination(&peers, &[false, false, true, false], &[1, 2, 3, 4]), None);
+        // Not clear: two without, or two numbers left, or no list yet.
+        assert_eq!(by_elimination(&[Some(1), None, None], &[false; 3], &[1, 2, 3]), None);
+        assert_eq!(by_elimination(&[Some(1), None], &[false; 2], &[1, 2, 3]), None);
+        assert_eq!(by_elimination(&[Some(1), None], &[false; 2], &[]), None);
+        assert_eq!(by_elimination(&[Some(1), Some(2)], &[false; 2], &[1, 2]), None, "everyone numbered");
+    }
     use super::other_name;
 
     #[test]
