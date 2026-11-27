@@ -1336,6 +1336,14 @@ impl Bot {
     }
 
     /// Sends a match recording (the replay research): the server's id for it.
+    /// Each player's connection in a room this player is in (0.5.7, for a lobby list).
+    pub async fn room_connections(&self, room: u32) -> std::result::Result<server_api::misc::RoomConnectionsResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .room_connections(self.authed(server_api::misc::RoomConnectionsRequest { room }))
+            .await?
+            .into_inner())
+    }
+
     /// The beta's info, as the overlay's Beta tab asks it (BP16).
     pub async fn beta_info(&self) -> std::result::Result<server_api::misc::BetaInfoResponse, tonic::Status> {
         Ok(MiscClient::new(self.api.clone())

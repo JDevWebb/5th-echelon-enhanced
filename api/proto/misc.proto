@@ -34,6 +34,10 @@ service Misc {
     // Who's in the player's match now, and who they played with in the last 30 minutes: who
     // they can report (F5).
     rpc MatchPlayers(MatchPlayersRequest) returns (MatchPlayersResponse);
+    // Each player's connection in a room the caller is in, host or member (0.5.7, for a lobby
+    // list): relayed or direct, through which relay, and their round trip to the server as their
+    // game measured it. Nothing about addresses.
+    rpc RoomConnections(RoomConnectionsRequest) returns (RoomConnectionsResponse);
     // Match hours and stone of up to 16 players by account name, for the names the game shows
     // (lists, scoreboard, HUD). Unknown names are left out.
     rpc PlayerHours(PlayerHoursRequest) returns (PlayerHoursResponse);
@@ -268,6 +272,32 @@ message MatchPlayer {
     string name = 2;
     // In the player's match now; else in one in the last 30 minutes.
     bool now = 3;
+}
+
+message RoomConnectionsRequest {
+    // The room (a game session id); 0: the caller's match room, else their party's.
+    uint32 room = 1;
+}
+message RoomConnectionsResponse {
+    // The room answered for (0: the caller is in none).
+    uint32 room = 1;
+    repeated RoomConnection players = 2;
+}
+message RoomConnection {
+    // The account id (as MatchPlayer.id) and name.
+    string id = 1;
+    string name = 2;
+    // The room's host.
+    bool host = 3;
+    // The player's game is registered with a NAT helper (this server's or a relay's): without
+    // it, nothing below is known.
+    bool known = 4;
+    // Their game's traffic goes through a relay.
+    bool relayed = 5;
+    // The relay their game is registered with, by its name; empty: this server.
+    string relay = 6;
+    // Their round trip to the server, as their game measured it (0: not measured yet).
+    uint32 ping_ms = 7;
 }
 
 message ReportPlayerRequest {

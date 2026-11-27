@@ -1600,6 +1600,21 @@ pub fn relay_range() -> Option<(Ipv4Addr, (u16, u16))> {
     })
 }
 
+/// A player's connection, as a lobby list shows it (0.5.7's RoomConnections): relayed or not,
+/// the relay they're registered with (None: this server's helper) and their game's round trip
+/// to the server; from this helper, else from a relay elsewhere's report. Never their address.
+pub fn connection_of(name: &str) -> Option<(bool, Option<String>, Option<u16>)> {
+    let here = TABLE.get().and_then(|t| {
+        let t = t.lock().ok()?;
+        let p = t.peers.get(t.by_name.get(&identity::name_key(name))?)?;
+        Some((p.relayed, p.rtt_ms))
+    });
+    if let Some((relayed, rtt)) = here {
+        return Some((relayed, None, rtt));
+    }
+    crate::relays::remote_entry(name).map(|(relay, _, relayed, rtt)| (relayed, Some(relay), rtt))
+}
+
 /// `name`'s round trip to this server, as their game last measured it.
 pub fn ping_of(name: &str) -> Option<u16> {
     let t = TABLE.get()?.lock().ok()?;

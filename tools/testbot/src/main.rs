@@ -4179,6 +4179,42 @@ async fn refused_game_retries(ctx: &mut Ctx) -> Result<()> {
     Ok(())
 }
 
+/// A lobby list's connections (0.5.7's RoomConnections): each player in the caller's match room
+/// with whether they're its host, relayed or direct and through which relay; a room the caller
+/// isn't in is refused, and nothing is said of addresses.
+async fn room_connections(ctx: &mut Ctx) -> Result<()> {
+    let nat = nat_addr(ctx.server, false)?;
+    let (mut host, mut guest) = (ctx.player("ConnHost").await?, ctx.player("ConnGuest").await?);
+    let outsider = ctx.player("ConnOut").await?;
+    let h = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let g = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let rh = testbot::bot::nat_register(&h, nat, nat_proto::probe_flags::WANT_RELAY, &host.name, host.nat_ticket).await?;
+    let rg = testbot::bot::nat_register(&g, nat, 0, &guest.name, guest.nat_ticket).await?;
+    ensure!(rh.relayed && !rg.relayed, "relayed: host {}, guest {}", rh.relayed, rg.relayed);
+    // A public match (a private one needs an invitation).
+    let room = host.create_session("113 => 0;3 => 8;4 => 0;102 => 7").await?;
+    host.add_participants(room, &[host.pid], &[]).await?;
+    guest.add_participants(room, &[guest.pid], &[]).await?;
+    let got = guest.room_connections(0).await.map_err(|s| eyre!("the guest's ask: {}", s.message()))?;
+    ensure!(got.room == room, "the guest's match room is {room}, the answer's {}", got.room);
+    let of = |name: &str| got.players.iter().find(|p| p.name == name).cloned();
+    let (Some(ph), Some(pg)) = (of(&host.name), of(&guest.name)) else {
+        return Err(eyre!("the room's players: {:?}", got.players.iter().map(|p| &p.name).collect::<Vec<_>>()));
+    };
+    ensure!(ph.host && !pg.host, "the host: {} and {}", ph.host, pg.host);
+    ensure!(ph.known && ph.relayed && ph.relay.is_empty(), "the host's connection: {ph:?}");
+    ensure!(pg.known && !pg.relayed, "the guest's connection: {pg:?}");
+    ensure!(host.room_connections(room).await.is_ok_and(|r| r.players.len() == 2), "the host's ask by the room");
+    match outsider.room_connections(room).await {
+        Err(s) if s.code() == tonic::Code::PermissionDenied => {}
+        other => return Err(eyre!("someone not in the room was answered: {other:?}")),
+    }
+    ensure!(outsider.room_connections(0).await.is_ok_and(|r| r.room == 0 && r.players.is_empty()), "no room, no players");
+    host.disconnect().await?;
+    guest.disconnect().await?;
+    outsider.disconnect().await
+}
+
 /// A probe between players of a public match goes ahead only with its host, or when both
 /// games asked to reach each other (as two players really in the match do): anyone may be
 /// counted in a public match without playing in it, and a probe hands each side the other's
@@ -4766,6 +4802,7 @@ const SCENARIOS: &[&str] = &[
     "login-lockout",
     "outdated-client",
     "refused-game-retries",
+    "room-connections",
     "report",
     "client-log",
     "name-check",
@@ -4999,6 +5036,7 @@ async fn run() -> Result<()> {
                 "login-lockout" => login_lockout(&mut ctx).await,
                 "outdated-client" => outdated_client(&mut ctx).await,
                 "refused-game-retries" => refused_game_retries(&mut ctx).await,
+                "room-connections" => room_connections(&mut ctx).await,
                 "report" => report(&mut ctx).await,
                 "client-log" => client_log(&mut ctx).await,
                 "name-check" => name_check(&mut ctx).await,

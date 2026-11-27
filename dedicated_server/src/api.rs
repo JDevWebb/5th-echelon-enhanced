@@ -2643,6 +2643,50 @@ impl Misc for MyMisc {
         }))
     }
 
+    /// Each player's connection in a room the caller is in (0.5.7, for a lobby list): host or
+    /// member, else refused; room 0 is the caller's match room, else their party's.
+    async fn room_connections(&self, request: Request<misc::RoomConnectionsRequest>) -> Result<Response<misc::RoomConnectionsResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let wanted = request.into_inner().room;
+        let mut rooms = self.storage.find_host_sessions_async(user_id).await.map_err(internal)?;
+        rooms.extend(self.storage.member_sessions_async(user_id).await.map_err(internal)?);
+        let is_match = |g: &crate::storage::GameSession| crate::game_session::attribute_value(&g.attributes, 113) == Some(0);
+        let at = if wanted == 0 {
+            rooms.iter().position(|g| is_match(g)).or_else(|| (!rooms.is_empty()).then_some(0))
+        } else {
+            rooms.iter().position(|g| g.session_id == wanted)
+        };
+        let Some(room) = at.map(|i| rooms.swap_remove(i)) else {
+            if wanted == 0 {
+                return Ok(Response::new(misc::RoomConnectionsResponse::default()));
+            }
+            return Err(Status::permission_denied("Not a room you're in"));
+        };
+        let host = room.creator_id;
+        let session = room.session_id;
+        let with = self.storage.with_participants_async(vec![room], crate::storage::UrlsFor::Hosts).await.map_err(internal)?;
+        let players = with
+            .into_iter()
+            .flat_map(|g| g.participants)
+            .map(|p| {
+                let c = crate::nat_helper::connection_of(&p.name);
+                misc::RoomConnection {
+                    id: p.user_id.to_string(),
+                    host: p.user_id == host,
+                    known: c.is_some(),
+                    relayed: c.as_ref().is_some_and(|c| c.0),
+                    relay: c.as_ref().and_then(|c| c.1.as_deref()).map(crate::relays::name_of).unwrap_or_default(),
+                    ping_ms: c.and_then(|c| c.2).map_or(0, u32::from),
+                    name: p.name,
+                }
+            })
+            .collect();
+        Ok(Response::new(misc::RoomConnectionsResponse { room: session, players }))
+    }
+
     /// Match hours and stone of up to 16 players by account name (R2): for the names the game
     /// shows. Unknown names are left out.
     /// A beta's switches for the room starting (BP18), for the dedicated host: noted with the

@@ -377,6 +377,20 @@ pub fn beta_info() -> Result<server_api::misc::BetaInfoResponse, Error> {
     }))
 }
 
+/// Each player's connection in a room this game is in (0.5.7, for a lobby list): relayed or
+/// direct, through which relay, and their round trip to the server; room 0 is the match room,
+/// else the party's. Not used by the overlay yet: for the lobby list of builds that show it.
+#[allow(dead_code)]
+pub fn room_connections(room: u32) -> Result<server_api::misc::RoomConnectionsResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client
+            .room_connections(tonic::Request::new(server_api::misc::RoomConnectionsRequest { room }))
+            .await?
+            .into_inner())
+    }))
+}
+
 /// A beta tester's bug report or a match's quick questions (0.5.7's BP13, BP15).
 pub fn beta_report(request: server_api::misc::BetaReportRequest) -> Result<(), Error> {
     run(signed_in(|| async {

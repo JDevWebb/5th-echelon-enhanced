@@ -775,6 +775,11 @@ const RELAY_EVENTS: [(&str, &[&str]); 5] = [
     ("nat_lost", &["probe_secs"]),
 ];
 
+/// A relay's name, by its id (the network's list from the coordinator); its id when not listed.
+pub fn name_of(id: &str) -> String {
+    network().iter().find(|r| r.id == id).map_or_else(|| id.to_string(), |r| r.name.clone())
+}
+
 /// A player's registration with a relay elsewhere, as last reported: the relay's id, where it
 /// sees them, whether it relays them, and their ping to it.
 pub fn remote_entry(name: &str) -> Option<(String, std::net::SocketAddrV4, bool, Option<u16>)> {
