@@ -1824,6 +1824,17 @@ pub struct MyMisc {
     debug_config: Arc<DebugConfig>,
 }
 
+/// The match room `user` is in now (hosting or a member), if any: a room whose attribute 113
+/// is 0 (as session_events tells them).
+async fn match_room_now(storage: &Storage, user: u32) -> Option<u32> {
+    let mut rooms = storage.find_host_sessions_async(user).await.ok()?;
+    rooms.extend(storage.member_sessions_async(user).await.ok()?);
+    rooms
+        .into_iter()
+        .find(|g| crate::game_session::attribute_value(&g.attributes, 113) == Some(0))
+        .map(|g| g.session_id)
+}
+
 #[tonic::async_trait]
 impl Misc for MyMisc {
     /// Handles event requests, primarily for retrieving pending friend invites.
@@ -2705,14 +2716,21 @@ impl Misc for MyMisc {
         if kind == "beta_bug" && r.text.trim().is_empty() {
             return Err(Status::invalid_argument("Say what happened"));
         }
+        // The match: the game's number is its own party's session (0.5.7's gamebox run: 7 and 9
+        // for room 8), so the match room the player is in, or was in last, from here; the
+        // game's kept as `game_room`.
+        let room = match match_room_now(&self.storage, user_id).await.or_else(|| crate::session_events::last_match(user_id)) {
+            Some(room) => room,
+            None => r.room,
+        };
         let detail = if kind == "beta_bug" {
             serde_json::json!({
-                "build": r.build, "room": r.room, "round": r.round, "text": printable(&r.text, 200), "category": printable(&r.category, 20),
+                "build": r.build, "room": room, "game_room": r.room, "round": r.round, "text": printable(&r.text, 200), "category": printable(&r.category, 20),
                 "severity": printable(&r.severity, 20), "replay_at": r.replay_at.is_finite().then_some(r.replay_at), "dx": printable(&r.dx, 8),
                 "files_ok": crate::beta::files_ok(user_id, "").is_ok(),
             })
         } else {
-            serde_json::json!({ "build": r.build, "room": r.room, "lag": printable(&r.lag, 10), "hits": printable(&r.hits, 10), "broke": printable(&r.broke, 10) })
+            serde_json::json!({ "build": r.build, "room": room, "game_room": r.room, "lag": printable(&r.lag, 10), "hits": printable(&r.hits, 10), "broke": printable(&r.broke, 10) })
         };
         crate::session_events::note(crate::session_events::Who::Id(user_id), kind, detail);
         Ok(Response::new(misc::BetaReportResponse {}))

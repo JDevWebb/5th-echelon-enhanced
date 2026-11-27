@@ -185,8 +185,42 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs().try_into().unwrap_or(i64::MAX))
 }
 
+/// How long a player's last match room is kept after they left it (see [`last_match`]).
+const LAST_MATCH_FOR: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn last_matches() -> std::sync::MutexGuard<'static, HashMap<u32, (u32, std::time::Instant)>> {
+    static LAST: std::sync::LazyLock<Mutex<HashMap<u32, (u32, std::time::Instant)>>> = std::sync::LazyLock::new(Mutex::default);
+    LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The match room a player was last in (joined, made or left), within [`LAST_MATCH_FOR`]: a beta
+/// report or after-match answers name it (the game's own number is its party's, 0.5.7's
+/// gamebox run).
+pub fn last_match(user: u32) -> Option<u32> {
+    last_matches().get(&user).filter(|(_, at)| at.elapsed() < LAST_MATCH_FOR).map(|(room, _)| *room)
+}
+
+/// Notes `user`'s match room `room` now (see [`last_match`]).
+fn note_match(user: u32, room: u32) {
+    let mut last = last_matches();
+    if last.len() >= 10_000 && !last.contains_key(&user) {
+        last.retain(|_, (_, at)| at.elapsed() < LAST_MATCH_FOR);
+        if last.len() >= 10_000 {
+            return;
+        }
+    }
+    last.insert(user, (room, std::time::Instant::now()));
+}
+
 /// Notes an event; [`run`] saves it in a moment.
 pub fn note(who: Who, kind: &'static str, detail: Value) {
+    if let (Who::Id(user), "join" | "room" | "leave") = (&who, kind) {
+        if detail["room_kind"] == "match" {
+            if let Some(room) = detail["room"].as_u64().and_then(|r| u32::try_from(r).ok()) {
+                note_match(*user, room);
+            }
+        }
+    }
     // A relay alone keeps no events: its players' go to the matchmaking server (relays.rs).
     if let Who::Name(name) = &who {
         if crate::relays::forward_event(name, kind, &detail) {
@@ -438,6 +472,16 @@ pub fn watch_request_failures() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_players_last_match_room_is_kept_for_their_beta_reports() {
+        assert_eq!(super::last_match(990_001), None);
+        super::note_match(990_001, 8);
+        super::note_match(990_002, 12);
+        assert_eq!((super::last_match(990_001), super::last_match(990_002)), (Some(8), Some(12)));
+        super::note_match(990_001, 9);
+        assert_eq!(super::last_match(990_001), Some(9), "the latest");
+    }
+
     #[test]
     fn rooms_are_described_by_their_attributes() {
         let coop_private = "113 => 0;3 => 0;4 => 2;101 => 3578398534;102 => 3;103 => 0;105 => 2";
