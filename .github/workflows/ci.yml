@@ -62,9 +62,9 @@ jobs:
       - name: Shell scripts (ShellCheck comes with the runner)
         run: |
           shellcheck -S warning scripts/install-server.sh scripts/harden-host.sh scripts/bots.sh \
-            scripts/federation-test.sh scripts/relay-test.sh scripts/proxy-test.sh scripts/ops-test.sh \
+            scripts/federation-test.sh scripts/relay-test.sh scripts/proxy-test.sh scripts/ops-test.sh scripts/beta-test.sh \
             scripts/release.sh scripts/sign-release.sh build/build.sh
-      - name: Servers sharing friends, a relay elsewhere, a server behind a proxy, and what the installer runs as root
+      - name: Servers sharing friends, a relay elsewhere, a server behind a proxy, what the installer runs as root, and a beta end to end
         run: |
           cargo build --locked -p coordinator
           # A small image with what the tests use inside their containers; the programs
@@ -79,6 +79,7 @@ jobs:
           scripts/relay-test.sh /ci-bin
           scripts/proxy-test.sh /ci-bin
           scripts/ops-test.sh /ci-bin
+          scripts/beta-test.sh /ci-bin
       - name: The Linux launcher builds (launcher-slint)
         run: cargo build --locked --manifest-path launcher-slint/Cargo.toml
 

@@ -1336,6 +1336,26 @@ impl Bot {
     }
 
     /// Sends a match recording (the replay research): the server's id for it.
+    /// The beta's info, as the overlay's Beta tab asks it (BP16).
+    pub async fn beta_info(&self) -> std::result::Result<server_api::misc::BetaInfoResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .beta_info(self.authed(server_api::misc::BetaInfoRequest::default()))
+            .await?
+            .into_inner())
+    }
+
+    /// A bug report or after-match answers from the game (BP13, BP15).
+    pub async fn beta_report(&self, report: server_api::misc::BetaReportRequest) -> std::result::Result<(), tonic::Status> {
+        MiscClient::new(self.api.clone()).beta_report(self.authed(report)).await?;
+        Ok(())
+    }
+
+    /// A crash of the game, as its add-on tells it at the next start.
+    pub async fn crash(&self, crash: server_api::misc::CrashRequest) -> std::result::Result<(), tonic::Status> {
+        MiscClient::new(self.api.clone()).crash(self.authed(crash)).await?;
+        Ok(())
+    }
+
     pub async fn recording(&self, data: Vec<u8>) -> std::result::Result<String, tonic::Status> {
         let answer = MiscClient::new(self.api.clone())
             .recording(self.authed(server_api::misc::RecordingRequest { data }))

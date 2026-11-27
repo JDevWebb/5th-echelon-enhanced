@@ -21,6 +21,7 @@ use testbot::bot::Variant;
 use testbot::bot::LOBBY;
 use testbot::bot::PRIVATE_MATCH;
 
+mod beta_cmd;
 mod migration_scenarios;
 
 const PASSWORD: &str = "testbot-password";
@@ -4879,6 +4880,9 @@ async fn run() -> Result<()> {
     }
     if args.first().map(String::as_str) == Some("queue") {
         return queue_as(server, &args[1..]).await;
+    }
+    if args.first().map(String::as_str) == Some("beta") {
+        return beta_cmd::run(server, &args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("new-match") {
         return new_match_as(server, &args[1..]).await;

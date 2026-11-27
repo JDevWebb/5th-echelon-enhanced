@@ -31,6 +31,9 @@
 #   build/build.sh federation-test
 #                            two servers sharing friends through a coordinator
 #                            (docs/friends.md)
+#   build/build.sh beta-test
+#                            the beta programme end to end: a staged rollout, an automatic pull,
+#                            a bug report with its replay and a playtest, with test players
 #   build/build.sh relay-test
 #                            global matchmaking: a matchmaking server and a relay
 #                            elsewhere, players across it
@@ -96,7 +99,7 @@ ui() {
 
 mkdir -p dist
 case "${1:-test}" in
-  test|server|linux|federation-test|relay-test|notices) ui ;;
+  test|server|linux|federation-test|relay-test|beta-test|notices) ui ;;
 esac
 case "${1:-test}" in
   ui)
@@ -196,6 +199,10 @@ case "${1:-test}" in
   relay-test)
     run "$IMAGE" cargo build -q -p dedicated_server -p testbot -p coordinator
     IMAGE="$IMAGE" scripts/relay-test.sh /target/native/debug
+    ;;
+  beta-test)
+    run "$IMAGE" cargo build -q -p dedicated_server -p testbot -p coordinator
+    IMAGE="$IMAGE" scripts/beta-test.sh /target/native/debug
     ;;
   load)
     shift
