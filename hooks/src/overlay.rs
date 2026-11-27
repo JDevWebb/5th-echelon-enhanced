@@ -704,6 +704,11 @@ fn describe_error(err: &crate::api::Error) -> (&'static str, String) {
         // A maintenance window that keeps all but testers out (0.5.2): it said "sign in again".
         crate::api::Error::Refused(why) if why.starts_with("Closed for maintenance") => ("Closed for maintenance", why.clone()),
         crate::api::Error::Refused(why) => ("The server refused this game", why.clone()),
+        // Refused after signing in: a beta's test server that no longer takes this tester (removed
+        // or paused by its admins), or a ban. The server's words say why; it isn't lost.
+        crate::api::Error::GRPCStatus(e) if e.code() == tonic::Code::PermissionDenied && !e.message().is_empty() => {
+            ("The server refused this game", hooks_config::text::clip(e.message(), 300))
+        }
         _ => ("Lost the 5th Echelon server", format!("Reconnecting now. Invites are paused until it's back. {fix}")),
     }
 }

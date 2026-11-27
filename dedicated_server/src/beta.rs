@@ -307,7 +307,11 @@ pub fn wears_tag(global_id: &str) -> bool {
 
 /// What a player kept out is told.
 pub fn message(programme: &str) -> String {
-    format!("This is a test server for the {programme} beta: only its testers can play here. Ask to join it in the launcher's Settings › Beta testing.")
+    // Also what a tester removed or paused mid-game reads (the overlay shows it, 0.5.7's gamebox
+    // run): the launcher's page has the admins' reason, and takes the game back to normal play.
+    format!(
+        "This is a test server for the {programme} beta, for its testers only, and this account isn't one (or no longer is). The launcher's Settings › Beta testing says why, asks to join, or goes back to normal play."
+    )
 }
 
 /// The server's gate (see [`Gate`]).
