@@ -404,6 +404,11 @@ fn font_scale_for(s: f32) -> f32 {
     (s / FONT_SCALE_STEP).round() * FONT_SCALE_STEP
 }
 
+/// The characters the fonts carry: Latin-1, and the punctuation and arrows the overlay's own
+/// text uses (dashes, curly quotes, "…", "›" as in "Settings › Beta testing") and arrows. imgui's default
+/// is Latin-1 alone, and drew those as "?" (0.5.7's gamebox run). Pairs, zero-terminated.
+static GLYPHS: [u32; 7] = [0x0020, 0x00FF, 0x2010, 0x203A, 0x2190, 0x2193, 0];
+
 /// Adds the fonts at `scale` times their 1080p size. The atlas still has to be
 /// built and uploaded.
 fn add_fonts(ctx: &mut imgui::Context, scale: f32) -> Fonts {
@@ -413,6 +418,7 @@ fn add_fonts(ctx: &mut imgui::Context, scale: f32) -> Fonts {
             size_pixels: (px * scale).round(),
             config: Some(imgui::FontConfig {
                 name: Some(String::from(name)),
+                glyph_ranges: imgui::FontGlyphRanges::from_slice(&GLYPHS),
                 ..imgui::FontConfig::default()
             }),
         }])
