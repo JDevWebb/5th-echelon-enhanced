@@ -315,6 +315,9 @@ struct Peer {
     probed_at: Instant,
     /// The game's round trip to this server, as it last measured it.
     rtt_ms: Option<u16>,
+    /// The share of the game's recent pings to this server that never came back, in tenths of
+    /// a percent (0.5.7's R11); none from a game before it.
+    loss: Option<u16>,
     /// Other ports on `real`'s address this player's relayed data came from, with its tag:
     /// the game's second Storm socket, or a NAT that gives each socket (or destination) its
     /// own port. Relayed data from them is theirs.
@@ -760,6 +763,7 @@ impl Table {
             received: old.as_ref().map_or(0, |(_, o)| o.received),
             probed_at: now,
             rtt_ms: old.as_ref().and_then(|(_, o)| o.rtt_ms),
+            loss: old.as_ref().and_then(|(_, o)| o.loss),
             // The other ports stay theirs while the address does.
             aliases: old
                 .as_ref()
@@ -1098,11 +1102,16 @@ impl Table {
         }
     }
 
-    /// Notes `name`'s round trip to this server, as its game measured it.
-    pub fn note_rtt(&mut self, name: &str, rtt_ms: Option<u16>) {
-        let Some(ms) = rtt_ms else { return };
+    /// Notes `name`'s round trip to this server, and the share of its pings lost, as its game
+    /// measured them.
+    pub fn note_rtt(&mut self, name: &str, rtt_ms: Option<u16>, loss: Option<u16>) {
         if let Some(p) = self.by_name.get(&identity::name_key(name)).and_then(|id| self.peers.get_mut(id)) {
-            p.rtt_ms = Some(ms);
+            if rtt_ms.is_some() {
+                p.rtt_ms = rtt_ms;
+            }
+            if loss.is_some() {
+                p.loss = loss;
+            }
         }
     }
 
@@ -1588,6 +1597,7 @@ pub fn registrations() -> Vec<crate::link::Reg> {
             advertise: p.advertise,
             relayed: p.relayed,
             rtt_ms: p.rtt_ms,
+            loss: p.loss,
         })
         .collect()
 }
@@ -1603,16 +1613,36 @@ pub fn relay_range() -> Option<(Ipv4Addr, (u16, u16))> {
 /// A player's connection, as a lobby list shows it (0.5.7's RoomConnections): relayed or not,
 /// the relay they're registered with (None: this server's helper) and their game's round trip
 /// to the server; from this helper, else from a relay elsewhere's report. Never their address.
-pub fn connection_of(name: &str) -> Option<(bool, Option<String>, Option<u16>)> {
+pub fn connection_of(name: &str) -> Option<Connection> {
     let here = TABLE.get().and_then(|t| {
         let t = t.lock().ok()?;
         let p = t.peers.get(t.by_name.get(&identity::name_key(name))?)?;
-        Some((p.relayed, p.rtt_ms))
+        Some(Connection {
+            relayed: p.relayed,
+            relay: None,
+            rtt_ms: p.rtt_ms,
+            loss: p.loss,
+        })
     });
-    if let Some((relayed, rtt)) = here {
-        return Some((relayed, None, rtt));
-    }
-    crate::relays::remote_entry(name).map(|(relay, _, relayed, rtt)| (relayed, Some(relay), rtt))
+    here.or_else(|| {
+        crate::relays::remote_connection(name).map(|(relay, relayed, rtt_ms, loss)| Connection {
+            relayed,
+            relay: Some(relay),
+            rtt_ms,
+            loss,
+        })
+    })
+}
+
+/// A player's connection (see [`connection_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub relayed: bool,
+    /// The relay elsewhere they're registered with, by id; None: this server.
+    pub relay: Option<String>,
+    pub rtt_ms: Option<u16>,
+    /// The share of their game's pings to the server lost lately, in tenths of a percent.
+    pub loss: Option<u16>,
 }
 
 /// `name`'s round trip to this server, as their game last measured it.
@@ -2416,6 +2446,7 @@ fn main_loop(logger: &Logger, socket: &UdpSocket, table: &Mutex<Table>, asks: &s
             cookie,
             rtt_ms,
             reach,
+            loss,
         }) = Message::decode(data)
         {
             if flags & probe_flags::SECOND_PORT != 0 {
@@ -2465,7 +2496,7 @@ fn main_loop(logger: &Logger, socket: &UdpSocket, table: &Mutex<Table>, asks: &s
                     }
                     continue;
                 };
-                t.note_rtt(&name, rtt_ms);
+                t.note_rtt(&name, rtt_ms, loss);
                 if let Message::ProbeReply { cookie: c, .. } = &mut reply {
                     *c = cookie_for(keys, src, &name, bucket);
                 }
@@ -2682,12 +2713,12 @@ mod tests {
         let now = Instant::now();
         let (guest, host) = (a("203.0.113.4:61000"), a("198.51.100.7:13000"));
         t.probe(guest, 0, 1, None, "Tui", now);
-        t.note_rtt("Tui", Some(38));
+        t.note_rtt("Tui", Some(38), None);
         t.probe(host, probe_flags::HAS_MAPPING, 1, Some(host), "Kiwi", now);
-        t.note_rtt("kiwi", Some(41));
+        t.note_rtt("kiwi", Some(41), None);
         // A probe without one (a hook from before) keeps what was measured.
         t.probe(guest, 0, 2, None, "Tui", now);
-        t.note_rtt("Tui", None);
+        t.note_rtt("Tui", None, None);
 
         let path = t.path("tui", "Kiwi").unwrap();
         assert_eq!((path.ping_ms, path.host_ping_ms, path.relayed), (Some(38), Some(41), true));
@@ -2708,7 +2739,7 @@ mod tests {
         // Both direct: only the pings.
         let mut d = table(RelayMode::Off);
         d.probe(guest, 0, 1, None, "Tui", now);
-        d.note_rtt("Tui", Some(38));
+        d.note_rtt("Tui", Some(38), None);
         d.probe(host, 0, 1, None, "Kiwi", now);
         assert_eq!(d.path("Tui", "Kiwi").unwrap().detail(km), serde_json::json!({ "relayed": false, "ping_ms": 38 }));
         // A guest the helper doesn't know: nothing to say.

@@ -295,6 +295,7 @@ pub async fn run(server: IpAddr, o: Options) -> Result<()> {
                                 cookie,
                                 rtt_ms: None,
                                 reach: None,
+                                loss: None,
                             };
                             let _ = socket.send_to(&signed(again.encode(), nonce, &cookie, &name), nat).await;
                         }
@@ -353,6 +354,7 @@ pub async fn run(server: IpAddr, o: Options) -> Result<()> {
                             cookie: reg.cookie,
                             rtt_ms: None,
                             reach: None,
+                            loss: None,
                         };
                         let _ = socket.send_to(&signed(msg.encode(), seq | 1, &reg.cookie, &name), nat).await;
                     }

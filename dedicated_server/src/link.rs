@@ -39,8 +39,9 @@ pub const VERSION: u8 = 1;
 pub const FRESH: i64 = 30;
 /// The longest server id or player name carried.
 pub const MAX_TEXT: usize = 32;
-/// The most registrations in one report (each at most 48 bytes: under 1300 in all).
-pub const MAX_REGS: usize = 25;
+/// The most registrations in one report (each at most 48 bytes, and 2 for its loss after the
+/// list: under 1300 in all).
+pub const MAX_REGS: usize = 24;
 const MAC: usize = 16;
 
 const OP_REPORT: u8 = 1;
@@ -65,6 +66,9 @@ pub struct Reg {
     pub relayed: bool,
     /// Their game's round trip to the relay, if it said.
     pub rtt_ms: Option<u16>,
+    /// The share of their game's pings to the relay lost lately, in tenths of a percent (0.5.7's
+    /// R11). After the list in a report, so a relay from before it reads the rest as before.
+    pub loss: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,6 +191,10 @@ pub fn seal(key: &[u8; 32], from: &str, time: i64, body: &Body) -> Vec<u8> {
                 put_addr(&mut out, r.advertise);
                 out.push(u8::from(r.relayed));
                 out.extend_from_slice(&r.rtt_ms.unwrap_or(0).to_be_bytes());
+            }
+            // Each one's loss, one more than the tenths (0: not said), after the list.
+            for r in regs {
+                out.extend_from_slice(&r.loss.map_or(0, |l| l.min(1000) + 1).to_be_bytes());
             }
         }
         Body::Ask { nonce, a, b } => {
@@ -320,7 +328,13 @@ pub fn open(data: &[u8], key: &[u8; 32], now: i64) -> Option<(String, Body)> {
                     advertise,
                     relayed,
                     rtt_ms: (rtt > 0).then_some(rtt),
+                    loss: None,
                 });
+            }
+            // A relay from before 0.5.7 sends no loss: the list ends the report.
+            for reg in &mut regs {
+                let Some(b) = r.take(2) else { break };
+                reg.loss = u16::from_be_bytes([b[0], b[1]]).checked_sub(1).map(|l| l.min(1000));
             }
             Body::Report(regs)
         }
@@ -402,6 +416,7 @@ mod tests {
             advertise: "5.6.7.8:40012".parse().unwrap(),
             relayed: true,
             rtt_ms: Some(31),
+            loss: Some(25),
         }]);
         let sealed = seal(&key, "syd", 1_000, &report);
         assert_eq!(sender(&sealed).as_deref(), Some("syd"));
@@ -472,6 +487,7 @@ mod tests {
             advertise: "1.2.3.4:1".parse().unwrap(),
             relayed: false,
             rtt_ms: None,
+            loss: None,
         };
         assert!(seal(&[0; 32], &"y".repeat(MAX_TEXT), 0, &Body::Report(vec![reg; MAX_REGS])).len() <= 1300);
     }

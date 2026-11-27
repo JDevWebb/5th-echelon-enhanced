@@ -29,6 +29,7 @@ async fn probe(socket: &UdpSocket, to: SocketAddr, second: bool) -> Result<Socke
         cookie: [0; 16],
         rtt_ms: None,
         reach: None,
+        loss: None,
     }
     .encode();
     let mut buf = [0u8; 256];

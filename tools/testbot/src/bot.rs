@@ -303,6 +303,20 @@ pub async fn nat_register_with_key(
     ticket: nat_proto::Ticket,
     key: Option<&identity::Identity>,
 ) -> Result<NatRegistration> {
+    nat_register_saying_loss(socket, nat, flags, name, ticket, key, None).await
+}
+
+/// [`nat_register_with_key`], each probe saying `loss` (tenths of a percent of the game's pings
+/// lost lately), as a 0.5.7 game does.
+pub async fn nat_register_saying_loss(
+    socket: &tokio::net::UdpSocket,
+    nat: std::net::SocketAddrV4,
+    flags: u8,
+    name: &str,
+    ticket: nat_proto::Ticket,
+    key: Option<&identity::Identity>,
+    loss: Option<u16>,
+) -> Result<NatRegistration> {
     use nat_proto::Message;
     let mut cookie = [0u8; 16];
     let mut buf = [0u8; 256];
@@ -323,6 +337,7 @@ pub async fn nat_register_with_key(
             cookie,
             rtt_ms,
             reach: None,
+            loss,
         }
         .encode();
         if let Some(k) = key {
@@ -1336,6 +1351,30 @@ impl Bot {
     }
 
     /// Sends a match recording (the replay research): the server's id for it.
+    /// This player's Quick match search as the server sees it (0.5.7's R9).
+    pub async fn search_status(&self) -> std::result::Result<server_api::misc::SearchStatusResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .search_status(self.authed(server_api::misc::SearchStatusRequest {}))
+            .await?
+            .into_inner())
+    }
+
+    /// Players online and in matches (0.5.7's R15).
+    pub async fn online_counts(&self) -> std::result::Result<server_api::misc::OnlineCountsResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .online_counts(self.authed(server_api::misc::OnlineCountsRequest {}))
+            .await?
+            .into_inner())
+    }
+
+    /// Match hours and stones of players by name, with the server's bands (R2, 0.5.7's R16).
+    pub async fn player_hours(&self, names: Vec<String>) -> std::result::Result<server_api::misc::PlayerHoursResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .player_hours(self.authed(server_api::misc::PlayerHoursRequest { names }))
+            .await?
+            .into_inner())
+    }
+
     /// Each player's connection in a room this player is in (0.5.7, for a lobby list).
     pub async fn room_connections(&self, room: u32) -> std::result::Result<server_api::misc::RoomConnectionsResponse, tonic::Status> {
         Ok(MiscClient::new(self.api.clone())

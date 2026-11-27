@@ -627,6 +627,7 @@ struct Remote {
     advertise: std::net::SocketAddrV4,
     relayed: bool,
     rtt_ms: Option<u16>,
+    loss: Option<u16>,
     at: std::time::Instant,
 }
 
@@ -685,6 +686,7 @@ fn remote_report(link: &Link, regs: Vec<crate::link::Reg>) {
                 advertise: reg.advertise,
                 relayed: reg.relayed,
                 rtt_ms: reg.rtt_ms,
+                loss: reg.loss,
                 at: now,
             },
         );
@@ -778,6 +780,16 @@ const RELAY_EVENTS: [(&str, &[&str]); 5] = [
 /// A relay's name, by its id (the network's list from the coordinator); its id when not listed.
 pub fn name_of(id: &str) -> String {
     network().iter().find(|r| r.id == id).map_or_else(|| id.to_string(), |r| r.name.clone())
+}
+
+/// A player registered with a relay elsewhere, as a lobby list shows them (0.5.7's
+/// RoomConnections): the relay's id, relayed or not, their round trip and pings lost.
+pub fn remote_connection(name: &str) -> Option<(String, bool, Option<u16>, Option<u16>)> {
+    let remote = REMOTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    remote
+        .get(&identity::name_key(name))
+        .filter(|r| r.at.elapsed() < REMOTE_FRESH)
+        .map(|r| (r.relay.clone(), r.relayed, r.rtt_ms, r.loss))
 }
 
 /// A player's registration with a relay elsewhere, as last reported: the relay's id, where it
@@ -955,6 +967,7 @@ mod tests {
             advertise: advertise.parse().unwrap(),
             relayed,
             rtt_ms: None,
+            loss: None,
         };
         assert!(plausible(&syd, &reg("a", "5.6.7.8:40012", true)));
         assert!(!plausible(&syd, &reg("a", "5.6.7.8:22", true)), "outside its range");

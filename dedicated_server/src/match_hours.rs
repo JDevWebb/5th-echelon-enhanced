@@ -29,6 +29,12 @@ pub fn stone(hours: u32) -> &'static str {
     STONES.get().copied().unwrap_or_default().stone(hours)
 }
 
+/// Each stone and the hours it starts at, lowest first (0.5.7's R16: clients show the
+/// server's own bands).
+pub fn bands() -> [(&'static str, u32); 7] {
+    STONES.get().copied().unwrap_or_default().bands()
+}
+
 /// Whole hours in `seconds`, rounded down.
 pub fn hours(seconds: i64) -> u32 {
     u32::try_from(seconds.max(0) / 3600).unwrap_or(u32::MAX)

@@ -472,6 +472,19 @@ impl StonesConfig {
         *self == Self::default()
     }
 
+    /// Each stone and the hours it starts at, lowest first (Quartz at 0).
+    pub fn bands(&self) -> [(&'static str, u32); 7] {
+        [
+            ("Quartz", 0),
+            ("Amethyst", self.amethyst),
+            ("Topaz", self.topaz),
+            ("Emerald", self.emerald),
+            ("Sapphire", self.sapphire),
+            ("Ruby", self.ruby),
+            ("Diamond", self.diamond),
+        ]
+    }
+
     /// The stone `hours` in matches reach: the highest band at or under them (Quartz from 0).
     pub fn stone(&self, hours: u32) -> &'static str {
         [

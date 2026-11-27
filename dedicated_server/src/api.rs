@@ -2673,18 +2673,83 @@ impl Misc for MyMisc {
             .flat_map(|g| g.participants)
             .map(|p| {
                 let c = crate::nat_helper::connection_of(&p.name);
+                // Loss only for a relayed player (R11): their game traffic takes the route the
+                // pings measure; a direct player's goes straight to the other games.
+                let loss = c.as_ref().filter(|c| c.relayed).and_then(|c| c.loss);
                 misc::RoomConnection {
                     id: p.user_id.to_string(),
                     host: p.user_id == host,
                     known: c.is_some(),
-                    relayed: c.as_ref().is_some_and(|c| c.0),
-                    relay: c.as_ref().and_then(|c| c.1.as_deref()).map(crate::relays::name_of).unwrap_or_default(),
-                    ping_ms: c.and_then(|c| c.2).map_or(0, u32::from),
+                    relayed: c.as_ref().is_some_and(|c| c.relayed),
+                    relay: c.as_ref().and_then(|c| c.relay.as_deref()).map(crate::relays::name_of).unwrap_or_default(),
+                    ping_ms: c.and_then(|c| c.rtt_ms).map_or(0, u32::from),
+                    loss_known: loss.is_some(),
+                    loss_tenths: loss.map_or(0, u32::from),
                     name: p.name,
                 }
             })
             .collect();
         Ok(Response::new(misc::RoomConnectionsResponse { room: session, players }))
+    }
+
+    /// The caller's Quick match search (0.5.7's R9): searching while their game searched in the
+    /// last 30 s and they aren't in a match room; the run's length and the last search's counts.
+    async fn search_status(&self, request: Request<misc::SearchStatusRequest>) -> Result<Response<misc::SearchStatusResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let now = std::time::Instant::now();
+        let Some(run) = crate::search_status::of(user_id, now) else {
+            return Ok(Response::new(misc::SearchStatusResponse::default()));
+        };
+        let in_match = match_room_now(&self.storage, user_id).await.is_some();
+        let name = self.storage.find_username_by_user_id_async(user_id).await.map_err(internal)?.unwrap_or_default();
+        let relay = crate::nat_helper::connection_of(&name)
+            .and_then(|c| c.relay)
+            .map(|id| crate::relays::name_of(&id))
+            .unwrap_or_default();
+        let c = run.counts;
+        Ok(Response::new(misc::SearchStatusResponse {
+            searching: run.searching(now) && !in_match,
+            seconds: u32::try_from(now.saturating_duration_since(run.first).as_secs()).unwrap_or(u32::MAX),
+            searches: run.searches,
+            found: c.found,
+            turned_away: c.turned_away,
+            held_for_queue: c.held_for_queue,
+            blocked: c.blocked,
+            too_far: c.too_far,
+            new_match: c.new_match,
+            relay,
+        }))
+    }
+
+    /// Players online on this server and in match rooms (0.5.7's R15), counted at most every
+    /// few seconds for everyone.
+    async fn online_counts(&self, request: Request<misc::OnlineCountsRequest>) -> Result<Response<misc::OnlineCountsResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        static COUNTED: std::sync::Mutex<Option<(std::time::Instant, u32, u32)>> = std::sync::Mutex::new(None);
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(5);
+        let cached = *COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (online, in_matches) = match cached.filter(|(at, ..)| at.elapsed() < FRESH) {
+            Some((_, online, in_matches)) => (online, in_matches),
+            None => {
+                let (online, _) = self.storage.player_counts().await.map_err(internal)?;
+                let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
+                let in_matches = sessions
+                    .iter()
+                    .filter(|s| crate::game_session::attribute_value(&s.attributes, 113) == Some(0))
+                    .map(|s| s.players.len())
+                    .sum::<usize>();
+                let in_matches = u32::try_from(in_matches).unwrap_or(u32::MAX);
+                *COUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), online, in_matches));
+                (online, in_matches)
+            }
+        };
+        Ok(Response::new(misc::OnlineCountsResponse { online, in_matches }))
     }
 
     /// Match hours and stone of up to 16 players by account name (R2): for the names the game
@@ -2802,6 +2867,10 @@ impl Misc for MyMisc {
                         stone: crate::match_hours::stone(hours).into(),
                     }
                 })
+                .collect(),
+            bands: crate::match_hours::bands()
+                .into_iter()
+                .map(|(stone, from_hours)| misc::StoneBand { stone: stone.into(), from_hours })
                 .collect(),
         }))
     }

@@ -515,6 +515,7 @@ mod tests {
             cookie,
             rtt_ms: None,
             reach: None,
+            loss: None,
         }
         .encode();
         nat_proto::add_key(&mut probe, &key.public_key(), &key.sign_bytes(&nat_proto::probe_message(nonce, &cookie, name)));

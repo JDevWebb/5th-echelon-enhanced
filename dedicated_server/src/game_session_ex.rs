@@ -158,6 +158,7 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
         // Nor a match whose free seats are promised to the players waiting for it
         // (match_queue.rs): they're let in first. An invitation goes where it was asked to.
         let now = std::time::Instant::now();
+        let before_queue = scanned.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count();
         let scanned: Vec<_> = scanned
             .into_iter()
             .filter(|(session, attrs)| {
@@ -173,6 +174,7 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                 !crate::match_queue::holds_seats(session.session_id, user_id, (seats as usize).saturating_sub(members.len()), now)
             })
             .collect();
+        let held_for_queue = before_queue.saturating_sub(scanned.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count());
         // The player asked for a new match (search_steer.rs): nothing is found, so their game
         // hosts one, and none of what's open is theirs to hear about.
         let steered = !invitation_search && crate::search_steer::wants_new(user_id);
@@ -355,6 +357,19 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
         }
         crate::session_events::note(crate::session_events::Who::Id(user_id), "search", detail);
         if !invitation_search {
+            let n = |c: usize| u32::try_from(c).unwrap_or(u32::MAX);
+            crate::search_status::searched(
+                user_id,
+                crate::search_status::Counts {
+                    found: n(sessions.len()),
+                    turned_away: n(started),
+                    held_for_queue: n(held_for_queue),
+                    blocked: n(avoided),
+                    too_far: n(far),
+                    new_match: steered,
+                },
+                std::time::Instant::now(),
+            );
             crate::join_targets::searched(user_id, sessions.iter().map(|s| (s.session_id, s.creator_id)));
         }
         Ok(SearchSessionsResponse {

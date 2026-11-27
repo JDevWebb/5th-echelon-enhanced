@@ -184,6 +184,8 @@ struct State {
     /// The round trip to the server (see [`round_trip`]), and when it was last measured.
     rtt_ms: Option<u16>,
     rtt_at: Option<Instant>,
+    /// The last [`LOSS_WINDOW`] measurements' pings: (sent, answered) each (0.5.7's R11).
+    pings: std::collections::VecDeque<(u8, u8)>,
     /// When the game signed in (took its ticket), and when the helper last forgot this game:
     /// registering normally takes a second, so only after [`GRACE`] from either is not being
     /// registered a problem.
@@ -238,6 +240,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     send_failing: false,
     rtt_ms: None,
     rtt_at: None,
+    pings: std::collections::VecDeque::new(),
     signed_in_at: None,
     lost_at: None,
     use_pass: false,
@@ -511,6 +514,7 @@ pub(crate) fn tunnel_proof() -> Option<Vec<u8>> {
         cookie,
         rtt_ms: None,
         reach: None,
+        loss: None,
     }
     .encode();
     let key = session_key();
@@ -1321,9 +1325,24 @@ fn echo_send(engine: *mut c_void) {
 /// The round trip to the NAT helper, in ms: the best of three probes that only
 /// ask for an address, from a socket of its own. Answers on the Storm socket wait until the
 /// game reads them, which would add up to a frame.
-fn round_trip(server: SocketAddrV4) -> Option<u16> {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+/// How many measurements the loss is over: ten, about 3½ minutes of keepalives (30 pings).
+const LOSS_WINDOW: usize = 10;
+
+/// The share of the window's pings that never came back, in tenths of a percent; none
+/// before a ping was sent.
+fn loss_of(pings: &std::collections::VecDeque<(u8, u8)>) -> Option<u16> {
+    let (sent, answered) = pings.iter().fold((0u32, 0u32), |(s, a), (ps, pa)| (s + u32::from(*ps), a + u32::from(*pa)));
+    (sent > 0).then(|| u16::try_from(sent.saturating_sub(answered) * 1000 / sent).unwrap_or(1000))
+}
+
+fn round_trip(server: SocketAddrV4) -> (Option<u16>, u8, u8) {
+    let Ok(socket) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return (None, 0, 0);
+    };
+    if socket.set_read_timeout(Some(Duration::from_secs(1))).is_err() {
+        return (None, 0, 0);
+    }
+    let (mut sent, mut answered) = (0u8, 0u8);
     let mut buf = [0u8; 256];
     let mut best: Option<Duration> = None;
     for _ in 0..3 {
@@ -1337,16 +1356,19 @@ fn round_trip(server: SocketAddrV4) -> Option<u16> {
             cookie: [0; 16],
             rtt_ms: None,
             reach: None,
+            loss: None,
         }
         .encode();
         let started = Instant::now();
         if socket.send_to(&probe, server).is_err() {
             continue;
         }
+        sent += 1;
         while let Ok((n, from)) = socket.recv_from(&mut buf) {
             if from == std::net::SocketAddr::V4(server) && matches!(Message::decode(&buf[..n]), Some(Message::ProbeReply { nonce: got, .. }) if got == nonce) {
                 let took = started.elapsed();
                 best = Some(best.map_or(took, |b| b.min(took)));
+                answered += 1;
                 break;
             }
             if started.elapsed() > Duration::from_secs(1) {
@@ -1354,7 +1376,7 @@ fn round_trip(server: SocketAddrV4) -> Option<u16> {
             }
         }
     }
-    best.map(|b| u16::try_from(b.as_millis()).unwrap_or(u16::MAX).max(1))
+    (best.map(|b| u16::try_from(b.as_millis()).unwrap_or(u16::MAX).max(1)), sent, answered)
 }
 
 fn resolve(host: &str, port: u16) -> Option<SocketAddrV4> {
@@ -1519,6 +1541,7 @@ fn worker(host: String, port: u16) {
                         cookie: st.cookie,
                         rtt_ms: st.rtt_ms,
                         reach: st.reach_seen,
+                        loss: loss_of(&st.pings),
                     }
                     .encode();
                     // With a ticket: signed with the session key it names.
@@ -1544,11 +1567,28 @@ fn worker(host: String, port: u16) {
         if let Some(server) = measure {
             // Tunnelled, the helper is reached through the WebSocket: its ping is the round
             // trip (0.5.5's T); UDP probes to it never come back.
-            let rtt = crate::tunnel::round_trip_for(server).unwrap_or_else(|| round_trip(server));
+            let (rtt, pings) = match crate::tunnel::round_trip_for(server) {
+                Some(ms) => (ms, None),
+                None => {
+                    let (ms, sent, answered) = round_trip(server);
+                    (ms, Some((sent, answered)))
+                }
+            };
             let mut st = state();
             st.rtt_at = Some(Instant::now());
             if rtt.is_some() {
                 st.rtt_ms = rtt;
+            }
+            // Tunnelled, the pings aren't UDP: no loss to count.
+            match pings {
+                Some(p) if p.0 > 0 => {
+                    st.pings.push_back(p);
+                    while st.pings.len() > LOSS_WINDOW {
+                        st.pings.pop_front();
+                    }
+                }
+                Some(_) => {}
+                None => st.pings.clear(),
             }
         }
         for (data, to) in probes {
@@ -1738,6 +1778,16 @@ pub unsafe fn deinit_hooks() {
 
 #[cfg(test)]
 mod tests {
+    /// R11: the window's lost pings as tenths of a percent; none before any was sent.
+    #[test]
+    fn loss_is_the_windows_unanswered_share() {
+        let w = |v: &[(u8, u8)]| v.iter().copied().collect::<std::collections::VecDeque<_>>();
+        assert_eq!(super::loss_of(&w(&[])), None);
+        assert_eq!(super::loss_of(&w(&[(3, 3), (3, 3)])), Some(0));
+        assert_eq!(super::loss_of(&w(&[(3, 2), (3, 3), (3, 3)])), Some(111));
+        assert_eq!(super::loss_of(&w(&[(3, 0)])), Some(1000));
+    }
+
     #[test]
     fn a_relays_range_reads_as_written() {
         assert_eq!(relay_range("5.6.7.8:40000-40999"), Some((Ipv4Addr::new(5, 6, 7, 8), 40000, 40999)));

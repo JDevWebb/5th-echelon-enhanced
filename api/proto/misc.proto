@@ -38,6 +38,11 @@ service Misc {
     // list): relayed or direct, through which relay, and their round trip to the server as their
     // game measured it. Nothing about addresses.
     rpc RoomConnections(RoomConnectionsRequest) returns (RoomConnectionsResponse);
+    // The caller's Quick match search as their game runs it (0.5.7's R9, for a matchmaking
+    // board): how long, how many searches, and what the last one found and left out.
+    rpc SearchStatus(SearchStatusRequest) returns (SearchStatusResponse);
+    // Players online on this server and in matches (0.5.7's R15). Counted every few seconds.
+    rpc OnlineCounts(OnlineCountsRequest) returns (OnlineCountsResponse);
     // Match hours and stone of up to 16 players by account name, for the names the game shows
     // (lists, scoreboard, HUD). Unknown names are left out.
     rpc PlayerHours(PlayerHoursRequest) returns (PlayerHoursResponse);
@@ -203,6 +208,13 @@ message PlayerHoursRequest {
 }
 message PlayerHoursResponse {
     repeated PlayerHours players = 1;
+    // This server's stone bands (0.5.7's R16), lowest first: the hours each stone starts at
+    // ("Quartz" at 0, then Amethyst .. Diamond as service.toml's [stones] has them).
+    repeated StoneBand bands = 2;
+}
+message StoneBand {
+    string stone = 1;
+    uint32 from_hours = 2;
 }
 message PlayerHours {
     string name = 1;    // as stored (the account's own spelling)
@@ -298,6 +310,39 @@ message RoomConnection {
     string relay = 6;
     // Their round trip to the server, as their game measured it (0: not measured yet).
     uint32 ping_ms = 7;
+    // The share of their game's recent pings to the server that were lost, in tenths of a
+    // percent (0..1000; 0.5.7's R11), when loss_known: only for a relayed player (whose game
+    // traffic takes that route) whose game measures it (from 0.5.7).
+    bool loss_known = 8;
+    uint32 loss_tenths = 9;
+}
+
+message SearchStatusRequest {}
+message SearchStatusResponse {
+    // A search in the last 30 s, and the caller isn't in a match room.
+    bool searching = 1;
+    // Since the first search of this run (searches less than a minute apart are one run).
+    uint32 seconds = 2;
+    uint32 searches = 3;
+    // The last search: matches it answered with, and those it left out because their host is
+    // turning joiners away, their free seats are promised to players queued for them, someone
+    // the caller blocked is in them, or their host is too far.
+    uint32 found = 4;
+    uint32 turned_away = 5;
+    uint32 held_for_queue = 6;
+    uint32 blocked = 7;
+    uint32 too_far = 8;
+    // The caller asked for a new match: their searches find nothing, so their game hosts.
+    bool new_match = 9;
+    // The relay their game is registered with, by name (empty: this server, or not registered).
+    string relay = 10;
+}
+
+message OnlineCountsRequest {}
+message OnlineCountsResponse {
+    // Players signed in to this server, and those in a match room (public or private).
+    uint32 online = 1;
+    uint32 in_matches = 2;
 }
 
 message ReportPlayerRequest {

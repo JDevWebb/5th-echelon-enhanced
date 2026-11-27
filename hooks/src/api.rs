@@ -391,6 +391,39 @@ pub fn room_connections(room: u32) -> Result<server_api::misc::RoomConnectionsRe
     }))
 }
 
+/// This player's Quick match search as the server sees it (0.5.7's R9): searching, for how
+/// long, and what the last search found and left out. Not used by the overlay yet: for builds
+/// that show it.
+#[allow(dead_code)]
+pub fn search_status() -> Result<server_api::misc::SearchStatusResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.search_status(tonic::Request::new(server_api::misc::SearchStatusRequest {})).await?.into_inner())
+    }))
+}
+
+/// Players online on the server and in matches (0.5.7's R15). Not used by the overlay yet.
+#[allow(dead_code)]
+pub fn online_counts() -> Result<server_api::misc::OnlineCountsResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.online_counts(tonic::Request::new(server_api::misc::OnlineCountsRequest {})).await?.into_inner())
+    }))
+}
+
+/// Match hours and stones of up to 16 players by name, with the server's stone bands (R2,
+/// 0.5.7's R16). Not used by the overlay yet.
+#[allow(dead_code)]
+pub fn player_hours(names: Vec<String>) -> Result<server_api::misc::PlayerHoursResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client
+            .player_hours(tonic::Request::new(server_api::misc::PlayerHoursRequest { names: names.clone() }))
+            .await?
+            .into_inner())
+    }))
+}
+
 /// A beta tester's bug report or a match's quick questions (0.5.7's BP13, BP15).
 pub fn beta_report(request: server_api::misc::BetaReportRequest) -> Result<(), Error> {
     run(signed_in(|| async {

@@ -3190,6 +3190,7 @@ async fn nat_probe_scenario(ctx: &mut Ctx) -> Result<()> {
             cookie: [0; 16],
             rtt_ms: None,
             reach: None,
+            loss: None,
         }
         .encode()
     };
@@ -4215,6 +4216,60 @@ async fn room_connections(ctx: &mut Ctx) -> Result<()> {
     outsider.disconnect().await
 }
 
+/// 5ee-dedicated's lobby board (0.5.7's R9, R11, R15, R16): a searcher's Quick match search as
+/// the server saw it, until they're in a match; loss told for a relayed player only; online and
+/// in-match counts; and the server's stone bands with match hours.
+async fn lobby_board(ctx: &mut Ctx) -> Result<()> {
+    let nat = nat_addr(ctx.server, false)?;
+    let (mut host, mut seeker) = (ctx.player("BoardHost").await?, ctx.player("BoardSeek").await?);
+    let h = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let g = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+    let key = |name: &str| testbot::bot::session_key(name);
+    let rh = testbot::bot::nat_register_saying_loss(&h, nat, nat_proto::probe_flags::WANT_RELAY, &host.name, host.nat_ticket, Some(&key(&host.name)), Some(25)).await?;
+    let rg = testbot::bot::nat_register_saying_loss(&g, nat, 0, &seeker.name, seeker.nat_ticket, Some(&key(&seeker.name)), Some(40)).await?;
+    ensure!(rh.relayed && !rg.relayed, "relayed: host {}, seeker {}", rh.relayed, rg.relayed);
+
+    let before = seeker.search_status().await.map_err(|s| eyre!("search status: {}", s.message()))?;
+    ensure!(!before.searching && before.searches == 0, "before any search: {before:?}");
+    host.register_urls(&["prudp:/address=127.0.0.1;port=3074;sid=15;type=3"]).await?;
+    // A map no other scenario's rooms have.
+    let attrs = format!("113 => 0;103 => 0;102 => 7;101 => {}", 950_000 + ctx.run);
+    let room = host.create_session(&format!("{attrs};3 => 8;4 => 0")).await?;
+    host.add_participants(room, &[host.pid], &[]).await?;
+    for _ in 0..2 {
+        seeker.search_sessions(&attrs).await?;
+    }
+    let s = seeker.search_status().await.map_err(|s| eyre!("search status: {}", s.message()))?;
+    ensure!(s.searching && s.searches == 2 && s.found >= 1 && !s.new_match, "after two searches: {s:?}");
+    seeker.add_participants(room, &[seeker.pid], &[]).await?;
+    let s = seeker.search_status().await.map_err(|s| eyre!("search status: {}", s.message()))?;
+    ensure!(!s.searching, "in a match, not searching: {s:?}");
+
+    let got = seeker.room_connections(0).await.map_err(|s| eyre!("room connections: {}", s.message()))?;
+    let of = |name: &str| got.players.iter().find(|p| p.name == name).cloned();
+    let (Some(ph), Some(pg)) = (of(&host.name), of(&seeker.name)) else {
+        return Err(eyre!("the room's players: {:?}", got.players.iter().map(|p| &p.name).collect::<Vec<_>>()));
+    };
+    ensure!(ph.loss_known && ph.loss_tenths == 25, "the relayed host's loss: {ph:?}");
+    ensure!(!pg.loss_known, "a direct player's loss isn't told: {pg:?}");
+
+    let counts = seeker.online_counts().await.map_err(|s| eyre!("online counts: {}", s.message()))?;
+    ensure!(counts.online >= 2 && counts.in_matches >= 2, "online counts: {counts:?}");
+    let hours = seeker.player_hours(vec![host.name.clone()]).await.map_err(|s| eyre!("player hours: {}", s.message()))?;
+    let bands: Vec<(&str, u32)> = hours.bands.iter().map(|b| (b.stone.as_str(), b.from_hours)).collect();
+    ensure!(
+        bands.len() == 7 && bands[0] == ("Quartz", 0) && bands[6].0 == "Diamond" && bands.windows(2).all(|w| w[0].1 <= w[1].1),
+        "the stone bands: {bands:?}"
+    );
+    ensure!(
+        hours.players.iter().any(|p| p.name.eq_ignore_ascii_case(&host.name) && p.stone == "Quartz"),
+        "the host's hours: {:?}",
+        hours.players
+    );
+    host.disconnect().await?;
+    seeker.disconnect().await
+}
+
 /// A probe between players of a public match goes ahead only with its host, or when both
 /// games asked to reach each other (as two players really in the match do): anyone may be
 /// counted in a public match without playing in it, and a probe hands each side the other's
@@ -4803,6 +4858,7 @@ const SCENARIOS: &[&str] = &[
     "outdated-client",
     "refused-game-retries",
     "room-connections",
+    "lobby-board",
     "report",
     "client-log",
     "name-check",
@@ -5037,6 +5093,7 @@ async fn run() -> Result<()> {
                 "outdated-client" => outdated_client(&mut ctx).await,
                 "refused-game-retries" => refused_game_retries(&mut ctx).await,
                 "room-connections" => room_connections(&mut ctx).await,
+                "lobby-board" => lobby_board(&mut ctx).await,
                 "report" => report(&mut ctx).await,
                 "client-log" => client_log(&mut ctx).await,
                 "name-check" => name_check(&mut ctx).await,

@@ -58,6 +58,8 @@ const ADDR: usize = 6;
 const PROBE_RTT: usize = HEADER + 1 + 4 + ADDR + 16 + 16 + 1 + MAX_NAME;
 /// Where a probe's `reach` is: in the padding, after `rtt_ms` (0.5.2's J1).
 const PROBE_REACH: usize = PROBE_RTT + 2;
+/// Where a probe's `loss` is: in the padding, after `reach` (0.5.7's R11).
+const PROBE_LOSS: usize = PROBE_REACH + 4;
 
 /// Proves a probe's name: the server's MAC of it, handed to the player when
 /// they sign in.
@@ -172,6 +174,9 @@ pub enum Message {
         /// The nonce of the last [`Message::Reach`] that got through to this socket (0.5.2's
         /// J1): proof that its port mapping lets other addresses in. In the padding too.
         reach: Option<u32>,
+        /// Of the hook's recent round-trip pings to the server, the share that never came
+        /// back, in tenths of a percent (0..=1000; 0.5.7's R11). In the padding too.
+        loss: Option<u16>,
     },
     /// Server → hook.
     ProbeReply {
@@ -253,6 +258,7 @@ impl Message {
                 cookie,
                 rtt_ms,
                 reach,
+                loss,
             } => {
                 out.push(OP_PROBE);
                 out.push(*flags);
@@ -266,6 +272,9 @@ impl Message {
                 out.resize(PROBE_SIZE, 0);
                 out[PROBE_RTT..PROBE_RTT + 2].copy_from_slice(&rtt_ms.unwrap_or(0).to_be_bytes());
                 out[PROBE_REACH..PROBE_REACH + 4].copy_from_slice(&reach.unwrap_or(0).to_be_bytes());
+                // One more than the tenths, so 0 stays "not said" (a hook from before it).
+                let loss = loss.map_or(0, |l| l.min(1000) + 1);
+                out[PROBE_LOSS..PROBE_LOSS + 2].copy_from_slice(&loss.to_be_bytes());
             }
             Message::ProbeReply {
                 nonce,
@@ -336,6 +345,7 @@ impl Message {
                 let name = body.get(fixed..fixed + len)?;
                 let rtt_ms = Some(u16::from_be_bytes([data[PROBE_RTT], data[PROBE_RTT + 1]])).filter(|ms| *ms > 0);
                 let reach = Some(u32::from_be_bytes(data[PROBE_REACH..PROBE_REACH + 4].try_into().ok()?)).filter(|n| *n != 0);
+                let loss = u16::from_be_bytes([data[PROBE_LOSS], data[PROBE_LOSS + 1]]).checked_sub(1).map(|l| l.min(1000));
                 Some(Message::Probe {
                     flags,
                     nonce,
@@ -345,6 +355,7 @@ impl Message {
                     cookie,
                     rtt_ms,
                     reach,
+                    loss,
                 })
             }
             OP_PROBE_REPLY => {
@@ -537,6 +548,7 @@ mod tests {
             cookie: [2; 16],
             rtt_ms: Some(40),
             reach: None,
+            loss: None,
         };
         let mut data = probe.encode();
         assert_eq!(key_of(&data), None, "none yet");
@@ -588,6 +600,7 @@ mod tests {
                 cookie: [2; 16],
                 rtt_ms: Some(187),
                 reach: None,
+                loss: None,
             },
             Message::Probe {
                 flags: 0,
@@ -598,6 +611,7 @@ mod tests {
                 cookie: [0; 16],
                 rtt_ms: None,
                 reach: None,
+                loss: None,
             },
             reply(7),
             Message::DataTo {
@@ -628,6 +642,7 @@ mod tests {
             cookie: [0; 16],
             rtt_ms: Some(u16::MAX),
             reach: None,
+            loss: None,
         }
         .encode();
         assert_eq!(probe.len(), PROBE_SIZE);
@@ -649,6 +664,7 @@ mod tests {
             cookie: [0; 16],
             rtt_ms,
             reach: None,
+            loss: None,
         };
         let long = "n".repeat(MAX_NAME);
         assert_eq!(Message::decode(&probe(&long, Some(42)).encode()), Some(probe(&long, Some(42))));
@@ -731,6 +747,7 @@ mod tests {
             cookie: [2; 16],
             rtt_ms: Some(40),
             reach: Some(99),
+            loss: None,
         };
         let encoded = probe.encode();
         assert_eq!(encoded.len(), PROBE_SIZE);
@@ -738,6 +755,32 @@ mod tests {
         let mut old = encoded.clone();
         old[PROBE_REACH..PROBE_REACH + 4].fill(0);
         assert!(matches!(Message::decode(&old), Some(Message::Probe { reach: None, .. })));
+    }
+
+    /// R11: a probe's loss in the padding, 0% told apart from not said (a hook from before it).
+    #[test]
+    fn a_probes_loss_round_trips() {
+        let probe = |loss| Message::Probe {
+            flags: 0,
+            nonce: 7,
+            mapping: None,
+            name: "Kiwi".into(),
+            ticket: [1; 16],
+            cookie: [2; 16],
+            rtt_ms: Some(40),
+            reach: None,
+            loss,
+        };
+        for loss in [None, Some(0), Some(333), Some(1000)] {
+            assert_eq!(Message::decode(&probe(loss).encode()), Some(probe(loss)));
+        }
+        assert!(
+            matches!(Message::decode(&probe(Some(5000)).encode()), Some(Message::Probe { loss: Some(1000), .. })),
+            "at most 100%"
+        );
+        let mut old = probe(Some(0)).encode();
+        old[PROBE_LOSS..PROBE_LOSS + 2].fill(0);
+        assert!(matches!(Message::decode(&old), Some(Message::Probe { loss: None, .. })));
     }
 
     /// T: a tunnel message is a service byte and the datagram.
