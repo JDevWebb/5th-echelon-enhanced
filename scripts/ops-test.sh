@@ -279,6 +279,10 @@ echo "exec sleep infinity" > /tmp/svc-5th-echelon.cmd
 systemctl start 5th-echelon
 systemctl start eu1-coord
 for _ in $(seq 50); do [ -s /var/lib/eu1-coord/join-token.txt ] && break; sleep 0.2; done
+# The token is written at its start, before it listens (it has more to do first since 0.5.7):
+# until it answers, or its log.
+for _ in $(seq 150); do curl -s -o /dev/null http://127.0.0.2:8700/v1/info && break; sleep 0.2; done
+curl -s -o /dev/null http://127.0.0.2:8700/v1/info || { echo "eu1's coordinator didn't answer:"; tail -20 /tmp/svc-eu1-coord.log; exit 1; }
 token="$(cat /var/lib/eu1-coord/join-token.txt)"
 curl -fs -X POST http://127.0.0.2:8700/v1/join -H 'content-type: application/json' -d "{\"token\":\"$token\",\"server_id\":\"testserver1\"}" >/dev/null
 mkdir -p /var/lib/eu1-coord/reports/1 && echo "a report" > /var/lib/eu1-coord/reports/1/report.txt
