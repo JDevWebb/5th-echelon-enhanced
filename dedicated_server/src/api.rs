@@ -2320,8 +2320,9 @@ impl Misc for MyMisc {
 
     /// What a tester's game saw of the others moving (F9 witness reports, research): the
     /// counts as a `witness` event on them, and each player they shared a room with lately seen
-    /// over the game's speed for [`WITNESS_OVER`] s or more as a `witnessed` event on that
-    /// player, naming the witness (the Sessions page counts independent witnesses).
+    /// well over the game's speed for [`WITNESS_OVER`] s or more, by two witnesses or more in
+    /// the room (speed_witness.rs), as a `witnessed` event on that player, naming the witness
+    /// (the Sessions page counts independent witnesses).
     async fn witness(&self, request: Request<misc::WitnessRequest>) -> Result<Response<misc::WitnessResponse>, Status> {
         const WITNESS_OVER: u32 = 3;
         // A report covers a minute: more over seconds than that aren't a game's.
@@ -2381,16 +2382,21 @@ impl Misc for MyMisc {
                     );
                 }
             }
-            if seen.over_seconds < WITNESS_OVER || !seen.max_speed.is_finite() {
+            if seen.over_seconds < WITNESS_OVER || !crate::speed_witness::fast_enough(seen.max_speed, seen.ground_speed) {
                 continue;
             }
             over.push(name.clone());
+            // Noted only once another player's game in the room saw it too (0.5.7): one game
+            // catching up on a lagging character looks the same.
+            let Some(witnesses) = crate::speed_witness::sighted(*id, *room, user_id, std::time::Instant::now()) else {
+                continue;
+            };
             crate::session_events::note(
                 crate::session_events::Who::Id(*id),
                 "witnessed",
                 serde_json::json!({
                     "by": user_id, "room": room, "max_speed": seen.max_speed.round(),
-                    "ground_speed": seen.ground_speed.round(), "over_seconds": seen.over_seconds,
+                    "ground_speed": seen.ground_speed.round(), "over_seconds": seen.over_seconds, "witnesses": witnesses,
                 }),
             );
         }
@@ -2433,7 +2439,7 @@ impl Misc for MyMisc {
     async fn fair_play_check(&self, request: Request<misc::FairPlayCheckRequest>) -> Result<Response<misc::FairPlayCheckResponse>, Status> {
         let user_id = caller(&request)?;
         let r = request.into_inner();
-        if !matches!(r.check.as_str(), "speed" | "code" | "self" | "heartbeat" | "weapon" | "pawn" | "name") {
+        if !matches!(r.check.as_str(), "speed" | "code" | "mods" | "self" | "heartbeat" | "weapon" | "pawn" | "name") {
             return Err(Status::invalid_argument("Not a check"));
         }
         // The add-on's heartbeat in a match (0.5.2's H): kept, not an event of its own.

@@ -193,7 +193,7 @@ pub fn start() {
             None
         };
         if let Some(file) = &original {
-            tell(&foreign(text, file, &before[..file.len()], None, mine), "since the game started", wine);
+            tell(&foreign(text, file, &before[..file.len()], None, mine), When::Start, wine);
         }
         info!("Code check: watching {} KB of the game's code", size / 1024);
         loop {
@@ -201,7 +201,7 @@ pub fn start() {
             #[cfg(feature = "test-commands")]
             test_poke(text, &before);
             let now = snapshot();
-            tell(&foreign(text, &before, &now, original.as_deref(), mine), "while it ran", wine);
+            tell(&foreign(text, &before, &now, original.as_deref(), mine), When::Running, wine);
             before = now;
         }
     });
@@ -236,14 +236,44 @@ fn test_poke(text: usize, code: &[u8]) {
     }
 }
 
+/// When the changes were found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// At the first look, against the file: mods and tools loaded with the game (texture and
+    /// file mods, translations, controller wrappers, overlays). 0.5.6's notes: 89 players' were
+    /// only these, the same few sets shared by up to 60 players; told as `mods`, not evidence.
+    Start,
+    /// Since the look before, while the game ran: what a trainer does (0.5.6: 8 players, every
+    /// one a change in gameplay code). Told as `code`, saying whether a match was under way.
+    Running,
+}
+
+impl When {
+    fn check(self) -> &'static str {
+        match self {
+            When::Start => "mods",
+            When::Running => "code",
+        }
+    }
+
+    fn words(self, in_match: bool) -> &'static str {
+        match (self, in_match) {
+            (When::Start, _) => "since the game started",
+            (When::Running, true) => "while it ran, in a match under way",
+            (When::Running, false) => "while it ran, outside a match",
+        }
+    }
+}
+
 /// Tells the server of changes to the game's code no one known made, if any.
-fn tell(found: &[(usize, String)], when: &str, wine: bool) {
+fn tell(found: &[(usize, String)], when: When, wine: bool) {
     if found.is_empty() {
         return;
     }
+    let when_said = when.words(crate::round_state::current().1);
     let said: Vec<String> = found.iter().take(MOST_SAID).map(|(off, who)| format!("+{off:#x} ({who})")).collect();
     let detail = format!(
-        "{} change{} (set {:08x}) to the game's code {when} not made by 5th Echelon or Fusion Fix: {}{}",
+        "{} change{} (set {:08x}) to the game's code {when_said} not made by 5th Echelon or Fusion Fix: {}{}",
         found.len(),
         if found.len() == 1 { "" } else { "s" },
         fingerprint(found.iter().map(|(off, _)| *off)),
@@ -252,7 +282,7 @@ fn tell(found: &[(usize, String)], when: &str, wine: bool) {
     );
     warn!("Code check: {detail}");
     #[allow(clippy::cast_precision_loss)]
-    crate::api::fair_play_check("code", &detail, found.len() as f64, wine);
+    crate::api::fair_play_check(when.check(), &detail, found.len() as f64, wine);
 }
 
 #[cfg(test)]

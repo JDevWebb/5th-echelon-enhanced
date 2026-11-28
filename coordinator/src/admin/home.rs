@@ -151,11 +151,12 @@ impl Coordinator {
             })
             .collect();
 
-        // The last 24 hours.
+        // The last 24 hours (mods loaded with the game left out: not evidence).
         let day_ago = now - 86_400;
         let fair_play: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT COALESCE(json_extract(detail, '$.check'), '?') AS c, COALESCE(SUM(count), 0), COUNT(DISTINCT name)
-               FROM session_events WHERE kind = 'fair_play' AND at >= ? GROUP BY c ORDER BY 2 DESC",
+               FROM session_events WHERE kind = 'fair_play' AND at >= ?
+                 AND COALESCE(json_extract(detail, '$.check'), '') != 'mods' GROUP BY c ORDER BY 2 DESC",
         )
         .bind(day_ago)
         .fetch_all(&self.pool)

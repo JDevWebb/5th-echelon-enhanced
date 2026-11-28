@@ -132,6 +132,7 @@ mod secure;
 mod self_update;
 mod session_events;
 mod simple_http;
+mod speed_witness;
 mod storage;
 mod support;
 mod ticket;

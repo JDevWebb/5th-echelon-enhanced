@@ -1196,11 +1196,13 @@ fn describe(e: &Event) -> String {
             match e.detail["check"].as_str() {
                 Some("speed") => "speed",
                 Some("code") => "game code",
+                Some("mods") => "mods",
                 Some("self") => "own code",
                 Some("heartbeat") => "heartbeat",
                 Some("rules") => "rules",
                 Some("weapon") => "weapons",
                 Some("pawn") => "character",
+                Some("name") => "name",
                 _ => "fair play",
             },
             e.detail["detail"].as_str().unwrap_or("?"),
@@ -1471,6 +1473,9 @@ fn mark_level(e: &Event) -> Option<&'static str> {
         // F4: the host changed the match's settings, or removed someone, during the match.
         "room_update" if e.detail["under_way"] == true && !settings_changed(e).is_empty() => Some("warn"),
         "leave" if e.detail["under_way"] == true && e.str("how") == "removed" => Some("warn"),
+        // Mods loaded with the game (0.5.7) are noted, not a warning: overlays, texture and
+        // file mods, translations.
+        "fair_play" if e.detail["check"] == "mods" => None,
         "fair_play" => Some("warn"),
         "witnessed" => Some("warn"),
         "round_settings" if e.detail["during"] == true => Some("warn"),

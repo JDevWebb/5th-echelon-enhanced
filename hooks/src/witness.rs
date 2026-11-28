@@ -16,8 +16,9 @@ use crate::pawns;
 const REPORT: Duration = Duration::from_secs(60);
 /// Moving more than this (game units) between two samples is a teleport (a respawn), not speed.
 const TELEPORT: f32 = 1500.0;
-/// Speeds this many times a character's GroundSpeed count as over.
-const OVER: f32 = 1.5;
+/// Speeds this many times a character's GroundSpeed count as over: 1.75 from 0.5.7 (the game's own
+/// sprint went 600-650 at a GroundSpeed of 400, over the 1.5 before).
+const OVER: f32 = 1.75;
 
 /// One character's movement, watched.
 #[derive(Default)]

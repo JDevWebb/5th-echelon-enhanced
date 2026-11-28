@@ -423,6 +423,20 @@ static OWN_NAME: std::sync::Mutex<(Option<String>, u32, Option<String>)> = std::
 #[cfg(feature = "test-commands")]
 pub static SELF_NAME_TEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Whether `name` is another player's in the room, as the server named them, and not this
+/// account's.
+fn another_players(name: &str) -> bool {
+    let name = name.trim();
+    if crate::api::username().is_some_and(|me| me.trim().eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    PEER_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(_, n)| n.trim().eq_ignore_ascii_case(name))
+}
+
 /// Whether `shown` isn't the account name `account` (case and spaces at the ends aside).
 fn other_name(shown: &str, account: &str) -> bool {
     !shown.trim().is_empty() && !account.trim().is_empty() && !shown.trim().eq_ignore_ascii_case(account.trim())
@@ -499,7 +513,11 @@ fn sample(t: &Tables, object: usize, class: &'static str) -> Option<Sample> {
     // names come from the server by their numbers (peer_names on the server).
     let peer = peer_of(t, object);
     let mut control = control_of(t, object);
-    if control.as_ref().is_some_and(|c| c.name.is_some()) {
+    // A nickname that's another room member's isn't this player's own character, though the
+    // game gave it one (0.5.6's name notes came in pairs, each naming the other: JAYZ and
+    // Pissmaster_Perry, Z and Gbane, 26-28 Nov): not taken as the own number, team or name.
+    let anothers = control.as_ref().and_then(|c| c.name.as_deref()).is_some_and(another_players);
+    if control.as_ref().is_some_and(|c| c.name.is_some()) && !anothers {
         // The own character (DX9's carries no number: own_peer() then asks the session's list).
         if let Some(p) = peer {
             if OWN_PEER.swap(p, std::sync::atomic::Ordering::Relaxed) != p {
@@ -731,6 +749,17 @@ pub fn start(mut watchers: Vec<Box<dyn Watcher>>) {
 
 #[cfg(test)]
 mod tests {
+    /// A nickname that's another room member's isn't the own character's (0.5.6's paired name
+    /// notes); one nobody in the room has is.
+    #[test]
+    fn another_room_members_nickname_isnt_ours() {
+        super::set_peer_names(vec![(1, "Tea_bag".into()), (2, "JAYZ".into())]);
+        assert!(super::another_players("tea_bag "));
+        assert!(super::another_players("JAYZ"));
+        assert!(!super::another_players("Totally_Renamed"));
+        super::set_peer_names(Vec::new());
+    }
+
     use super::by_elimination;
     use super::nickname;
 
