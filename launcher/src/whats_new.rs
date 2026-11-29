@@ -39,6 +39,11 @@ pub const RELEASES: &[Release] = &[
         thanks: &[],
         new: &[
             Item {
+                title: "Dedicated servers, in beta",
+                text: "The first beta puts Spies vs Mercs matches on servers instead of a player's PC: no host advantage, no host migration, and every hit refereed by the server. Ask to join from the Play screen or Settings › Beta testing.",
+                community: true,
+            },
+            Item {
                 title: "Test what's coming",
                 text: "When a beta is taking testers, the Play screen says so: Ask to join opens the form in Settings › Beta testing, and a dot on Settings tells you when you're answered. Once you're in, beta mode plays the beta's build on its own test server and puts your normal files back when you turn it off.",
                 community: true,
