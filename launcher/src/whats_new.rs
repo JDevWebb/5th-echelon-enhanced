@@ -44,8 +44,8 @@ pub const RELEASES: &[Release] = &[
                 community: true,
             },
             Item {
-                title: "Your time in matches is counted",
-                text: "Each account now has its hours in matches of two players or more, with a stone for how far you've come: Quartz, then Amethyst at 10 hours, up to Diamond at 1000.",
+                title: "Match hours and stones, for beta testers",
+                text: "The servers now count your hours in matches of two players or more. Beta testers see them in the beta's lobby lists, with a stone for how far each player has come: Quartz, then Amethyst at 10 hours, up to Diamond at 1000.",
                 community: true,
             },
             Item {
