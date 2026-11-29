@@ -130,10 +130,6 @@ const recent = computed(() => {
 .feed li { display: flex; flex-direction: column; gap: 2px; padding: 8px 6px; border-bottom: 1px solid var(--line); border-radius: 6px; }
 .feed li:last-child { border-bottom: none; }
 .tile-link { display: contents; color: inherit; text-decoration: none; }
-.alerts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.alerts li { display: flex; gap: 12px; align-items: center; padding: 10px 12px; border-radius: 8px; background: var(--panel-2); }
-.alerts li.bad { background: var(--bad-soft); }
-.alerts li.warn { background: var(--warn-soft); }
 .grow { flex: 1; min-width: 0; }
 .nowrap { white-space: nowrap; }
 </style>

@@ -29,7 +29,7 @@ const max = computed(() => {
   const step = 10 ** Math.floor(Math.log10(m));
   return Math.ceil(m / step) * step;
 });
-const grid = computed(() => [0.5, 1].map(f => ({ v: Math.round(max.value * f), y: BASE - (BASE - TOP) * f })));
+const grid = computed(() => [0.5, 1].filter(f => Number.isInteger(max.value * f)).map(f => ({ v: max.value * f, y: BASE - (BASE - TOP) * f })));
 const day = t => new Date(t * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
 const bars = computed(() => {
   const n = props.days.length;

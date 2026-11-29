@@ -41,7 +41,7 @@
       </div>
     </form>
     <form v-if="pid !== NEW" class="settings" @submit.prevent="saveSwitches">
-      <label class="wide">Switches for the test server's host, one <span class="mono">name = value</span> a line (read at each room's start; noted with its matches)
+      <label class="wide"><span>Switches for the test server's host, one <span class="mono">name = value</span> a line (read at each room's start; noted with its matches)</span>
         <textarea v-model="switchText" rows="3" placeholder="referee = on&#10;timeout_s = 30" />
       </label>
       <div class="row">
@@ -272,7 +272,7 @@
       <label>Fewest players <input v-model.number="pt.min_players" type="number" min="0" max="64" /></label>
       <label>Bots fill seats to <input v-model.number="pt.bots" type="number" min="0" max="16" /></label>
       <label class="wide">What to test <input v-model="pt.what" maxlength="1000" /></label>
-      <label class="wide">Switches for it (<span class="mono">name = value</span> a line, over the beta's) <textarea v-model="pt.switches" rows="2" /></label>
+      <label class="wide"><span>Switches for it (<span class="mono">name = value</span> a line, over the beta's)</span> <textarea v-model="pt.switches" rows="2" /></label>
       <div class="row"><button class="primary small" type="submit" :disabled="busy">Schedule</button><span class="small muted">Testers see it in their own time; Discord is told now, a day and 15 minutes before.</span></div>
     </form>
     <ul v-if="playtests?.playtests?.length" class="cards">

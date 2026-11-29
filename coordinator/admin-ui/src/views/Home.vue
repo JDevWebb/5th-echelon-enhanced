@@ -119,7 +119,13 @@ const up = computed(() => servers.value.filter(sv => sv.online));
 const playing = computed(() => up.value.reduce((n, sv) => n + (sv.metrics?.players?.online || 0), 0));
 const onRelease = computed(() => servers.value.filter(sv => o.value.rollout?.target && sv.listing?.version === o.value.rollout.target).length);
 const waiting = computed(() => (o.value.support_open || 0) + (o.value.open_reports || 0) + (o.value.chat_reports || 0) + (o.value.alerts || []).length);
-const waitingLine = computed(() => [`${fmt.n(o.value.support_open || 0)} support`, `${fmt.n(o.value.open_reports || 0)} reports`, o.value.chat_reports ? `${fmt.n(o.value.chat_reports)} chat` : ''].filter(Boolean).join(' · '));
+// What's waiting, by kind: the kinds with any.
+const waitingLine = computed(() => {
+  const parts = [[o.value.support_open, 'support'], [o.value.open_reports, 'reports'], [o.value.chat_reports, 'chat'], [(o.value.alerts || []).length, 'alerts']]
+    .filter(([n]) => n)
+    .map(([n, what]) => `${fmt.n(n)} ${what}`);
+  return parts.join(' · ') || 'nothing waiting';
+});
 const health = computed(() => {
   const down = servers.value.length - up.value.length;
   if (!servers.value.length) return { tone: '', text: 'No servers yet' };
