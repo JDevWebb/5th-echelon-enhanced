@@ -591,6 +591,9 @@ struct MyRenderLoop {
     new_invites: crossbeam_channel::Receiver<Result<Option<InviteEvent>, crate::api::Error>>,
     active_invites: Vec<Invite>,
     connection_error: Option<crate::api::Error>,
+    /// Where this frame's error banner ends, an f32's bits (0: none shown): lines drawn under it start below,
+    /// not on top of it (a refused game's reason was hidden by "taking you online", 0.5.7).
+    error_bottom: std::sync::atomic::AtomicU32,
     /// When the start toast goes: from the player's first key or click (past the game's intro
     /// videos, at its title), or [`INITIAL_POPUP_LATEST`] after the game started; `None` until
     /// then. Counted from the DLL's start it ran out during the intro, unseen.
@@ -1204,6 +1207,7 @@ impl MyRenderLoop {
     }
 
     fn show_error_banner(&self, ui: &Ui) {
+        self.error_bottom.store(0, std::sync::atomic::Ordering::Relaxed);
         // The server can't be reached at all: that says it. Otherwise, other players not
         // reaching this PC: their matches won't connect, and nothing else would say why.
         let (title, detail, colour) = match &self.connection_error {
@@ -1236,6 +1240,7 @@ impl MyRenderLoop {
             .build(|| {
                 let pos = ui.window_pos();
                 let size = ui.window_size();
+                self.error_bottom.store((pos[1] + size[1]).to_bits(), std::sync::atomic::Ordering::Relaxed);
                 ui.get_window_draw_list()
                     .add_rect(pos, [pos[0] + self.s(4.0), pos[1] + size[1]], colour)
                     .filled(true)
@@ -1328,7 +1333,14 @@ impl MyRenderLoop {
             .movable(false)
             .focus_on_appearing(false)
             .always_auto_resize(true)
-            .position([win[0] / 2.0, self.s(28.0)], Condition::Always)
+            // Under the error banner when one shows (drawn first, this frame).
+            .position(
+                [
+                    win[0] / 2.0,
+                    self.s(28.0).max(f32::from_bits(self.error_bottom.load(std::sync::atomic::Ordering::Relaxed)) + self.s(8.0)),
+                ],
+                Condition::Always,
+            )
             .position_pivot([0.5, 0.0])
             .build(|| {
                 ui.text_colored(
@@ -3505,6 +3517,7 @@ fn init_hudhook<T: hudhook::Hooks + 'static>(invites: crossbeam_channel::Receive
             new_invites: invites,
             active_invites: Vec::new(),
             connection_error: None,
+            error_bottom: std::sync::atomic::AtomicU32::new(0),
             initial_popup: None,
             started: Instant::now(),
             fonts: None,

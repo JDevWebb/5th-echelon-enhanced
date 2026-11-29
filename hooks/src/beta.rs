@@ -161,12 +161,24 @@ pub fn want_info(shown: bool) {
     }
 }
 
-/// A playtest starting within [`PLAYTEST_SOON`]: a toast, once for each playtest.
+/// A playtest starting within [`PLAYTEST_SOON`]: a toast, once for each playtest; and another
+/// as it starts, once (the gamebox, 0.5.7: a tester in the game heard of it only from the Beta
+/// tab once it began).
 fn tell_playtest_soon(info: &Info) {
     static TOLD: Mutex<i64> = Mutex::new(0);
+    static TOLD_STARTED: Mutex<i64> = Mutex::new(0);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    if info.beta && info.playtest_now && info.playtest_at != 0 {
+        let mut told = TOLD_STARTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *told != info.playtest_at {
+            *told = info.playtest_at;
+            drop(told);
+            crate::community::tell("Playtest started", &playtest_line(info, now));
+        }
+        return;
+    }
     let left = info.playtest_at - now;
     if !info.beta || info.playtest_now || info.playtest_at == 0 || !(0..=PLAYTEST_SOON).contains(&left) {
         return;
