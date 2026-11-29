@@ -21,6 +21,14 @@
 //! game closing. Every caller copes with that (they test the result, or carry on with the body as
 //! set up). A good list runs the function unchanged.
 //!
+//! 0.5.7: in 0.5.6 it stopped 50-200 lists a day in Spies vs Mercs, where this crash was never
+//! seen (all six were co-op, one evening): lists the game would have read without crashing, so
+//! a character got no physics body and wasn't drawn (only its weapon and goggle lights: players'
+//! "invisible characters", 27-29 Nov). The merge builds every character's body, not only a
+//! ragdoll's. Now it stands down outside co-op, the list is checked only for what would fault
+//! (readable across memory regions; a slot's `[+0x40]` and `[[+0x40]+0x34]`, not whether it looks
+//! like a game object), and the log names the caller.
+//!
 //! The site is found by the function's entry with its first statement (`or [edi+0x1c],0x80004`)
 //! and the crash's loop at `+0x620`, unique in both executables. The stub counts what it
 //! stopped, and a thread logs the count when it changes.
@@ -39,9 +47,15 @@ use tracing::warn;
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 /// Why the last one failed ([`Why`]), and the entry and slot.
 static LAST_WHY: AtomicU32 = AtomicU32::new(0);
-/// The game's `.rdata`, where a game object's first word (its vtable) points.
-static RDATA_START: AtomicU32 = AtomicU32::new(0);
-static RDATA_END: AtomicU32 = AtomicU32::new(0);
+/// Where the last one was called from (the call's return address).
+static LAST_CALLER: AtomicU32 = AtomicU32::new(0);
+/// Lists that would have been stopped outside co-op, let through.
+static LET_THROUGH: AtomicU32 = AtomicU32::new(0);
+/// The test build's `ragdollstop N`: the next N lists stopped as stale, whatever they hold.
+static FORCED: AtomicU32 = AtomicU32::new(0);
+/// The test build's `ragdollfail N`: the next N lists fail the check, and the match decides
+/// (outside co-op they go through).
+static FAIL_CHECK: AtomicU32 = AtomicU32::new(0);
 
 /// The most entries a parts list is believed to have (a character has a few dozen bones).
 const MOST_ENTRIES: u32 = 512;
@@ -58,14 +72,6 @@ fn word(at: u32) -> u32 {
     unsafe { std::ptr::read_unaligned(at as usize as *const u32) }
 }
 
-/// Whether `obj` is a game object: readable for `len` bytes, its first word in the game's `.rdata`.
-fn game_object(obj: u32, len: u32) -> bool {
-    readable(obj, len) && {
-        let vtable = word(obj);
-        (RDATA_START.load(Ordering::Relaxed)..RDATA_END.load(Ordering::Relaxed)).contains(&vtable)
-    }
-}
-
 /// Why a list failed, for the log: the kind in the low byte, the entry in the next 16 bits, the
 /// slot in the top byte.
 #[derive(Clone, Copy)]
@@ -77,6 +83,7 @@ enum Why {
     BodyPart = 4,
     Slot = 5,
     SlotTarget = 6,
+    Forced = 7,
 }
 
 fn why_text(code: u32) -> String {
@@ -86,8 +93,9 @@ fn why_text(code: u32) -> String {
         2 => "its entries not readable",
         3 => "an entry's body not readable",
         4 => "an entry's body part not readable",
-        5 => "a part slot that isn't a game object",
+        5 => "a part slot not readable",
         6 => "a part slot pointing at nothing readable",
+        7 => "stopped by the test command",
         _ => "?",
     };
     format!("{what} (entry {entry}, slot {slot})")
@@ -133,7 +141,8 @@ fn check(list: u32) -> Result<(), u32> {
             if slot == 0 {
                 continue;
             }
-            if !game_object(slot, 0x44) {
+            // What the loop reads: [slot+0x40], then [[slot+0x40]+0x34].
+            if !readable(slot.wrapping_add(0x40), 4) {
                 return fail(Why::Slot, i, k);
             }
             if !readable(word(slot.wrapping_add(0x40)).wrapping_add(0x34), 4) {
@@ -144,12 +153,49 @@ fn check(list: u32) -> Result<(), u32> {
     Ok(())
 }
 
-/// The stub's check: 1 when the list is fine, 0 when it's stale (and why is noted).
-extern "stdcall" fn parts_ok(list: u32) -> u32 {
-    match std::panic::catch_unwind(|| check(list)) {
+/// Whether the match is co-op, the only place the crash was seen: a co-op mission's state, or
+/// the co-op match manager. A versus round's state, or another manager, isn't (by the time
+/// characters spawn the gamebox's copies knew both). Nothing known yet counts as co-op.
+fn in_coop((state, _, manager): &(String, bool, String)) -> bool {
+    if state.starts_with("CoopMissionState") {
+        return true;
+    }
+    if state.starts_with("RoundState_") {
+        return false;
+    }
+    manager.is_empty() || manager == "ECooperativeMatchManager"
+}
+
+/// The stub's check: 1 when the list is fine, 0 when it's stale (and why is noted). `caller` is
+/// the merge's return address.
+extern "stdcall" fn parts_ok(list: u32, caller: u32) -> u32 {
+    let verdict = std::panic::catch_unwind(|| {
+        if FORCED.load(Ordering::Relaxed) > 0 {
+            FORCED.fetch_sub(1, Ordering::Relaxed);
+            return Err(Why::Forced as u32);
+        }
+        let checked = if FAIL_CHECK.load(Ordering::Relaxed) > 0 {
+            FAIL_CHECK.fetch_sub(1, Ordering::Relaxed);
+            Err(Why::Forced as u32)
+        } else {
+            check(list)
+        };
+        match checked {
+            Err(why) if !in_coop(&crate::round_state::current()) => {
+                // Not co-op: the game reads it as it always did.
+                LET_THROUGH.fetch_add(1, Ordering::Relaxed);
+                LAST_WHY.store(why, Ordering::Relaxed);
+                LAST_CALLER.store(caller, Ordering::Relaxed);
+                Ok(())
+            }
+            other => other,
+        }
+    });
+    match verdict {
         Ok(Ok(())) => 1,
         Ok(Err(why)) => {
             LAST_WHY.store(why, Ordering::Relaxed);
+            LAST_CALLER.store(caller, Ordering::Relaxed);
             0
         }
         // Never unwind into the game: a check that went wrong lets the game run as it would.
@@ -163,8 +209,9 @@ fn assemble(stub: u32, check: u32, cont: u32, counter: u32) -> Vec<u8> {
     let mut code = Vec::with_capacity(48);
     let rel = |code: &Vec<u8>, target: u32| target.wrapping_sub(stub + code.len() as u32 + 4).to_le_bytes();
     code.extend_from_slice(&[0x50, 0x51, 0x52]); // push eax / push ecx (this) / push edx
-    code.extend_from_slice(&[0xFF, 0x74, 0x24, 0x10]); // push dword [esp+0x10] (the parts list)
-    code.push(0xE8); // call parts_ok (stdcall: it pops the list)
+    code.extend_from_slice(&[0xFF, 0x74, 0x24, 0x0C]); // push dword [esp+0xC] (the return address)
+    code.extend_from_slice(&[0xFF, 0x74, 0x24, 0x14]); // push dword [esp+0x14] (the parts list)
+    code.push(0xE8); // call parts_ok (stdcall: it pops both)
     let r = rel(&code, check);
     code.extend_from_slice(&r);
     code.extend_from_slice(&[0x85, 0xC0]); // test eax,eax
@@ -195,9 +242,7 @@ pub unsafe fn guard_ragdoll_parts() {
             return;
         }
     };
-    let rdata = image.rdata_range();
-    RDATA_START.store(rdata.start as u32, Ordering::Relaxed);
-    RDATA_END.store(rdata.end as u32, Ordering::Relaxed);
+    let base = image.image.start as u32;
     let (hook, cont) = (site.hook as u32, site.cont as u32);
 
     let Ok(alloc) = region::alloc(64, region::Protection::READ_WRITE_EXECUTE) else {
@@ -222,20 +267,56 @@ pub unsafe fn guard_ragdoll_parts() {
         stub as u32
     );
 
-    std::thread::spawn(|| {
-        let mut logged = 0;
+    std::thread::spawn(move || {
+        let (mut logged, mut logged_through) = (0, 0);
+        let caller = || format!("+{:#x}", LAST_CALLER.load(Ordering::Relaxed).wrapping_sub(base));
         loop {
             std::thread::sleep(Duration::from_secs(5));
+            #[cfg(feature = "test-commands")]
+            test_command();
             let stopped = STOPPED.load(Ordering::Relaxed);
             if stopped != logged {
                 info!(
-                    "ragdoll-fix: a character's ragdoll had a freed parts list ({stopped} so far; the last: {}): the game would have crashed",
-                    why_text(LAST_WHY.load(Ordering::Relaxed))
+                    "ragdoll-fix: a character's body had a freed parts list ({stopped} so far; the last: {}, from {}): the game would have crashed",
+                    why_text(LAST_WHY.load(Ordering::Relaxed)),
+                    caller()
                 );
                 logged = stopped;
             }
+            let through = LET_THROUGH.load(Ordering::Relaxed);
+            if through != logged_through {
+                info!(
+                    "ragdoll-fix: not co-op, so a parts list it would have stopped went to the game as it is ({through} so far; the last: {}, from {})",
+                    why_text(LAST_WHY.load(Ordering::Relaxed)),
+                    caller()
+                );
+                logged_through = through;
+            }
         }
     });
+}
+
+/// The gamebox's `ragdollstop N` (a test build only): the next N parts lists stopped as stale,
+/// to see what a stopped one does to a character; `ragdollfail N`: the next N fail the check as
+/// a stale one would, and only co-op stops them.
+#[cfg(feature = "test-commands")]
+fn test_command() {
+    let Some(file) = crate::LOG_PATH.get().and_then(|p| p.parent()).map(|d| d.join("gamebox-command")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let text = text.trim();
+    let (counter, what, rest) = if let Some(rest) = text.strip_prefix("ragdollstop") {
+        (&FORCED, "stopped", rest)
+    } else if let Some(rest) = text.strip_prefix("ragdollfail") {
+        (&FAIL_CHECK, "failing the check (stopped in co-op only)", rest)
+    } else {
+        return;
+    };
+    let Ok(n) = rest.trim().parse::<u32>() else { return };
+    let _ = std::fs::remove_file(&file);
+    counter.store(n, Ordering::Relaxed);
+    info!("ragdoll-fix: test: the next {n} parts lists {what}");
 }
 
 #[cfg(test)]
@@ -249,22 +330,33 @@ mod tests {
         let code = assemble(stub, 0x1100_0000, 0x9bd515, 0x2000_0000);
         let target = |at: usize| (stub + at as u32 + 4).wrapping_add(u32::from_le_bytes(code[at..at + 4].try_into().unwrap()));
         assert_eq!(
-            &code[0..7],
-            &[0x50, 0x51, 0x52, 0xFF, 0x74, 0x24, 0x10],
-            "saves, then pushes the list (past 3 saves and the return)"
+            &code[0..11],
+            &[0x50, 0x51, 0x52, 0xFF, 0x74, 0x24, 0x0C, 0xFF, 0x74, 0x24, 0x14],
+            "saves, then pushes the return address and the list (each past 3 saves, the list past the return too)"
         );
-        assert_eq!(code[7], 0xE8);
-        assert_eq!(target(8), 0x1100_0000, "calls the check");
-        assert_eq!(&code[12..17], &[0x85, 0xC0, 0x5A, 0x59, 0x58]);
-        assert_eq!(&code[17..19], &[0x75, 0x0F], "a good list skips the 15 bytes that null it");
-        assert_eq!(&code[19..27], &[0xC7, 0x44, 0x24, 0x04, 0, 0, 0, 0]);
-        assert_eq!(&code[27..30], &[0xF0, 0xFF, 0x05]);
-        assert_eq!(u32::from_le_bytes(code[30..34].try_into().unwrap()), 0x2000_0000);
-        // jnz lands at 19 + 0x0F = 34: the replaced bytes.
-        assert_eq!(&code[34..39], &REPLACED);
-        assert_eq!(code[39], 0xE9);
-        assert_eq!(target(40), 0x9bd515, "back after the replaced bytes");
-        assert_eq!(code.len(), 44);
+        assert_eq!(code[11], 0xE8);
+        assert_eq!(target(12), 0x1100_0000, "calls the check");
+        assert_eq!(&code[16..21], &[0x85, 0xC0, 0x5A, 0x59, 0x58]);
+        assert_eq!(&code[21..23], &[0x75, 0x0F], "a good list skips the 15 bytes that null it");
+        assert_eq!(&code[23..31], &[0xC7, 0x44, 0x24, 0x04, 0, 0, 0, 0]);
+        assert_eq!(&code[31..34], &[0xF0, 0xFF, 0x05]);
+        assert_eq!(u32::from_le_bytes(code[34..38].try_into().unwrap()), 0x2000_0000);
+        // jnz lands at 23 + 0x0F = 38: the replaced bytes.
+        assert_eq!(&code[38..43], &REPLACED);
+        assert_eq!(code[43], 0xE9);
+        assert_eq!(target(44), 0x9bd515, "back after the replaced bytes");
+        assert_eq!(code.len(), 48);
+    }
+
+    #[test]
+    fn only_coop_is_guarded() {
+        let at = |state: &str, manager: &str| in_coop(&(state.to_string(), false, manager.to_string()));
+        assert!(at("CoopMissionState_InGame", "EExtractionMatchManager"), "a co-op mission");
+        assert!(at("", "ECooperativeMatchManager"));
+        assert!(at("", ""), "nothing known yet");
+        assert!(!at("RoundState_Started", "ESpyVSMercMatchManager"), "Spies vs Mercs");
+        assert!(!at("RoundState_PreRound", ""), "a versus round, its manager not read yet");
+        assert!(!at("", "EClassicSvMMatchManager"));
     }
 
     #[test]

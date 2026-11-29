@@ -404,9 +404,19 @@ unsafe fn readable_until(address: usize) -> Option<usize> {
     (info.state == MEM_COMMIT && info.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.protect != 0).then(|| info.base + info.size)
 }
 
-/// Whether `length` bytes at `address` are committed and readable (one region).
+/// Whether `length` bytes at `address` are committed and readable, across as many regions as
+/// they take (a buffer that runs on into the next allocation is readable: the ragdoll fix took
+/// such lists for freed ones, 0.5.6).
 pub(crate) unsafe fn readable(address: usize, length: usize) -> bool {
-    readable_until(address).is_some_and(|end| address.checked_add(length).is_some_and(|last| last <= end))
+    let Some(last) = address.checked_add(length) else { return false };
+    let mut at = address;
+    while at < last {
+        match readable_until(at) {
+            Some(end) if end > at => at = end,
+            _ => return false,
+        }
+    }
+    readable_until(address).is_some()
 }
 
 unsafe fn is_code(address: usize) -> bool {
@@ -770,5 +780,23 @@ mod tests {
         let mut line = Line::new();
         let _ = write!(line, "at {:#x}", 0x5b9b03);
         assert_eq!(line.bytes(), b"at 0x5b9b03\n");
+    }
+
+    #[test]
+    fn readable_runs_across_regions() {
+        // Two pages: read-write, then read-only. Two regions to VirtualQuery, all readable.
+        let page = region::page::size();
+        let mem = region::alloc(page * 2, region::Protection::READ_WRITE).unwrap();
+        let base = mem.as_ptr::<u8>() as usize;
+        unsafe { region::protect((base + page) as *const u8, page, region::Protection::READ).unwrap() };
+        unsafe {
+            assert!(readable(base + page - 16, 32), "a buffer over the regions' edge");
+            assert!(readable(base, page * 2));
+            assert!(!readable(base, page * 2 + 1), "one byte past the allocation");
+            // The second page made unreadable: the same buffer isn't.
+            region::protect((base + page) as *const u8, page, region::Protection::NONE).unwrap();
+            assert!(!readable(base + page - 16, 32));
+            assert!(readable(base, page));
+        }
     }
 }
