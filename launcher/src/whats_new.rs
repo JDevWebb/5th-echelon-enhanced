@@ -35,6 +35,51 @@ pub struct Release {
 /// Newest first. A release with nothing a player would notice has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.5.7",
+        thanks: &[],
+        new: &[
+            Item {
+                title: "Test what's coming",
+                text: "Settings › Beta testing lists the betas taking requests. Ask to join, and once you're in, beta mode plays the beta's build on its own test server and puts your normal files back when you turn it off.",
+                community: true,
+            },
+            Item {
+                title: "Your time in matches is counted",
+                text: "Each account now has its hours in matches of two players or more, with a stone for how far you've come: Quartz, then Amethyst at 10 hours, up to Diamond at 1000.",
+                community: true,
+            },
+            Item {
+                title: "Fair play without the noise",
+                text: "Mods that load with the game are no longer counted as cheating, sprinting isn't taken for speeding, and another player's nickname isn't taken for yours. All checks are still report only.",
+                community: false,
+            },
+            Item {
+                title: "Two relays retired",
+                text: "Few players were using Silicon Valley and Sydney. Players on the US West Coast now play through Beauharnois, and players in Oceania through Singapore, picked by the launcher's pings as before.",
+                community: true,
+            },
+            Item {
+                title: "Match data kept for fair play",
+                text: "Match data, including replays and play time, is kept only for fair play reviews and to improve the network, and deleted when no longer needed: the admins review it every three months. Ask through Support to have your account and its data deleted.",
+                community: true,
+            },
+        ],
+        fixed: &[
+            Fix {
+                lead: "An outdated launcher",
+                rest: " turned away by a server now installs the update straight away, instead of only showing a banner.",
+            },
+            Fix {
+                lead: "The overlay",
+                rest: " draws dashes, curly quotes and arrows: \"Settings › Beta testing\" showed as \"Settings ? Beta testing\".",
+            },
+            Fix {
+                lead: "Every player in a match is named",
+                rest: " in recordings and fair-play notes: a character whose game hadn't been given a player number was left out.",
+            },
+        ],
+    },
+    Release {
         version: "0.5.6",
         thanks: &["Tea_bag", "TrustInDemon", "Glacio1", "Cloud", "CoolPeaceMaker", "GhostReacher"],
         new: &[
