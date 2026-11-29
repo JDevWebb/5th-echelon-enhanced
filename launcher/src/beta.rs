@@ -422,6 +422,49 @@ pub fn target(system: &Path, manifest_path: &str) -> Option<PathBuf> {
     relative(manifest_path).map(|r| system.join(r))
 }
 
+// --- Finding the betas (0.5.7: the Play screen's invitation, Settings' dot) -----------------
+
+/// The beta the Play screen invites the player to: one taking requests that they've never asked
+/// to join nor been in, and haven't put off with Not now (`put_off`, by its `invite_key`).
+pub fn invitation(status: &setup::beta::Status, now: i64, put_off: impl Fn(&str) -> bool) -> Option<&setup::beta::Programme> {
+    status
+        .programmes
+        .iter()
+        .find(|p| p.may_ask(now) && p.request.is_none() && p.member.is_none() && !put_off(&invite_key(&p.id)))
+}
+
+/// What Not now on a beta's invitation is kept as (Prefs' closed notices).
+pub fn invite_key(programme: &str) -> String {
+    format!("beta-invite:{programme}")
+}
+
+/// Where the player stands in the betas, as far as it's news to them: an answer to a request
+/// (in line, a place offered, declined, lapsed) or their place (in, paused, removed). A request
+/// still waiting for its answer, or one they withdrew, is their own doing and not news.
+pub fn standing_key(status: &setup::beta::Status) -> String {
+    let mut parts = Vec::new();
+    for p in &status.programmes {
+        let request = p
+            .request
+            .as_ref()
+            .map(|r| r.state.as_str())
+            .filter(|s| matches!(*s, "waiting" | "offered" | "declined" | "lapsed"));
+        let member = p.member.as_ref().map(|m| m.state.as_str()).filter(|s| matches!(*s, "active" | "paused" | "removed"));
+        if request.is_some() || member.is_some() {
+            parts.push(format!("{}:{}:{}", p.id, request.unwrap_or(""), member.unwrap_or("")));
+        }
+    }
+    parts.join(";")
+}
+
+/// Settings' dot: a place is offered (taken within days, or it goes to the next in line), or
+/// something changed since the player last saw Settings › Beta testing (`seen`, a standing_key).
+pub fn news(status: &setup::beta::Status, seen: Option<&str>) -> bool {
+    let offered = status.programmes.iter().any(|p| p.request.as_ref().is_some_and(|r| r.state == "offered"));
+    let key = standing_key(status);
+    offered || (!key.is_empty() && seen != Some(key.as_str()))
+}
+
 // --- Requests to the coordinator (BP3) ------------------------------------------------------
 
 /// The player's betas on the community network.
@@ -562,6 +605,67 @@ pub fn fetch(system: &Path, programme: &str) -> Result<Ready, String> {
 
 #[cfg(test)]
 mod tests {
+
+    fn programme(id: &str, state: &str, request: Option<&str>, member: Option<&str>) -> setup::beta::Programme {
+        setup::beta::Programme {
+            id: id.into(),
+            name: id.into(),
+            state: state.into(),
+            request: request.map(|r| setup::beta::Request {
+                state: r.into(),
+                ..Default::default()
+            }),
+            member: member.map(|m| setup::beta::Member {
+                state: m.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_play_screen_invites_to_an_open_beta_the_player_never_asked_to_join() {
+        let status = setup::beta::Status {
+            programmes: vec![
+                programme("closed", "closed", None, None),
+                programme("asked", "open", Some("pending"), None),
+                programme("declined", "open", Some("declined"), None),
+                programme("left", "open", None, Some("left")),
+                programme("dedicated", "open", None, None),
+            ],
+        };
+        assert_eq!(invitation(&status, 0, |_| false).map(|p| p.id.as_str()), Some("dedicated"));
+        assert_eq!(invitation(&status, 0, |k| k == invite_key("dedicated")), None, "Not now: not again");
+        assert_eq!(invite_key("dedicated"), "beta-invite:dedicated");
+    }
+
+    #[test]
+    fn settings_dot_for_an_answer_or_an_offer_not_the_players_own_request() {
+        let mut status = setup::beta::Status {
+            programmes: vec![programme("dedicated", "open", Some("pending"), None)],
+        };
+        assert!(!news(&status, None), "waiting for an answer: nothing new");
+        status.programmes[0].request = Some(setup::beta::Request {
+            state: "waiting".into(),
+            ..Default::default()
+        });
+        let key = standing_key(&status);
+        assert_eq!(key, "dedicated:waiting:");
+        assert!(news(&status, None), "approved, in line");
+        assert!(!news(&status, Some(&key)), "seen");
+        status.programmes[0].request = Some(setup::beta::Request {
+            state: "offered".into(),
+            ..Default::default()
+        });
+        assert!(news(&status, Some("dedicated:offered:")), "a place offered stays news until it's taken");
+        status.programmes[0].request = None;
+        status.programmes[0].member = Some(setup::beta::Member {
+            state: "active".into(),
+            ..Default::default()
+        });
+        assert!(news(&status, Some(&key)), "in");
+        assert!(!news(&status, Some("dedicated::active")));
+    }
     use super::*;
 
     const NO_MEMBER: Member<'static> = Member {

@@ -178,6 +178,12 @@ pub fn run(dir: PathBuf) -> Result<(), slint::PlatformError> {
             set: settings_about,
             size: Some((1280, 1900)),
         },
+        // Last, so the invitation stays off the shots before it.
+        Shot {
+            name: "play-beta",
+            set: play_beta,
+            size: None,
+        },
     ]);
     // Every shot in each look and size, one after another on the window's own clock; or only
     // some while working on a screen: FE_SHOTS (names starting so, comma-separated),
@@ -619,6 +625,19 @@ fn play_fix(w: &AppWindow) {
         ]),
         waiting: 1,
     });
+}
+
+/// Play with a beta taking testers (0.5.7), and Settings' dot for an answered request.
+fn play_beta(w: &AppWindow) {
+    w.set_screen(s("play"));
+    play_ready(w);
+    w.set_beta_invite(crate::BetaInvite {
+        shown: true,
+        programme: s("next"),
+        heading: s("Next release preview is taking testers"),
+        text: s("Help test what's coming before it's released. Unfinished builds of the next release, played on their own test server."),
+    });
+    w.set_beta_news(true);
 }
 
 fn play_notice(w: &AppWindow) {

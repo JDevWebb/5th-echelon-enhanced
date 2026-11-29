@@ -365,6 +365,7 @@ impl Ui {
                 }
             }
             "update" => self.load_banner(),
+            "beta" => self.load_beta(),
             "setup-done" => self.check_dialogs(false),
             "checks" => self.reload_play(),
             _ => {}

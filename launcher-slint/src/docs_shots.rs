@@ -613,6 +613,7 @@ pub fn run(dir: PathBuf) -> Result<(), slint::PlatformError> {
     let app = crate::tauri::Builder::new()
         .manage(Launcher(core.clone()))
         .manage(crate::feedback::Feedback::default())
+        .manage(crate::beta_watch::BetaWatch::default())
         .manage(crate::whats_new::WhatsNew::default())
         .manage(crate::intel::Intel::default())
         .manage(crate::support::Support::default())

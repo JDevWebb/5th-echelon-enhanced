@@ -193,6 +193,10 @@ pub struct Prefs {
     /// The newest support answer the player was told of (support.rs), by its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     support_seen: Option<i64>,
+    /// Where the player stood in the betas when they last saw Settings › Beta testing
+    /// (beta::standing_key): Settings' dot is for a change since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beta_seen: Option<String>,
     /// The player closed the notice that a Uplay emulator isn't a supported setup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     uplay_emulator_told: bool,
@@ -637,6 +641,18 @@ impl Prefs {
         let mut prefs = Self::load();
         prefs.replies_seen = Some(at);
         prefs.save();
+    }
+
+    pub fn beta_seen() -> Option<String> {
+        Self::load().beta_seen
+    }
+
+    pub fn set_beta_seen(key: &str) {
+        let mut prefs = Self::load();
+        if prefs.beta_seen.as_deref() != Some(key) {
+            prefs.beta_seen = Some(key.to_string());
+            prefs.save();
+        }
     }
 
     pub fn support_seen() -> Option<i64> {

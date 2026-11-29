@@ -40,7 +40,7 @@ pub const RELEASES: &[Release] = &[
         new: &[
             Item {
                 title: "Test what's coming",
-                text: "Settings › Beta testing lists the betas taking requests. Ask to join, and once you're in, beta mode plays the beta's build on its own test server and puts your normal files back when you turn it off.",
+                text: "When a beta is taking testers, the Play screen says so: Ask to join opens the form in Settings › Beta testing, and a dot on Settings tells you when you're answered. Once you're in, beta mode plays the beta's build on its own test server and puts your normal files back when you turn it off.",
                 community: true,
             },
             Item {

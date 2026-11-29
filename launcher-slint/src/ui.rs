@@ -593,6 +593,31 @@ impl Ui {
         });
     }
 
+    /// The Play screen's invitation to a beta and Settings' dot (0.5.7), from what the betas
+    /// were last seen to be.
+    pub fn load_beta(self: &Arc<Self>) {
+        self.spawn("beta", |ui| {
+            use crate::tauri::Manager as _;
+            let app = ui.app();
+            let watch = app.state::<crate::beta_watch::BetaWatch>();
+            let invite = watch.invitation().map_or_else(crate::BetaInvite::default, |i| crate::BetaInvite {
+                shown: true,
+                programme: s(i.programme),
+                heading: s(format!("{} is taking testers", i.name)),
+                text: s(if i.description.is_empty() {
+                    "Help test what's coming before it's released. Ask to join, and the admins answer in the launcher.".to_string()
+                } else {
+                    format!("Help test what's coming before it's released. {}", i.description)
+                }),
+            });
+            let news = watch.news();
+            ui.show(move |w| {
+                w.set_beta_invite(invite);
+                w.set_beta_news(news);
+            });
+        });
+    }
+
     pub fn load_notice(self: &Arc<Self>) {
         self.spawn("notice", |ui| {
             let n = core::notice(&ui.core);
@@ -1050,6 +1075,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     let app = crate::tauri::Builder::new()
         .manage(crate::commands::Launcher(core))
         .manage(crate::feedback::Feedback::default())
+        .manage(crate::beta_watch::BetaWatch::default())
         .manage(crate::whats_new::WhatsNew::default())
         .manage(crate::intel::Intel::default())
         .manage(crate::support::Support::default())
@@ -1081,6 +1107,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     crate::shell::wire(&window, &ui);
     crate::feedback::start(&app);
     crate::support::start(&app);
+    crate::beta_watch::start(&app);
     crate::chat::start(&app);
     crate::update::start(&app);
     told_once(&ui);
@@ -1592,6 +1619,27 @@ fn wire(w: &AppWindow, ui: &Arc<Ui>) {
                 }
             });
             ui.spawn("urgent-close", move |_| core::close_urgent(&key));
+        }
+    });
+    w.on_beta_ask({
+        let ui = ui.clone();
+        move |programme| {
+            // Settings › Beta testing with this beta's form open (off the window's thread: the
+            // page may be busy asking the network).
+            let programme = programme.to_string();
+            ui.spawn("beta-ask", move |ui| {
+                let app = ui.app();
+                ui.with_page("settings", |p| p.pressed(&app, &format!("beta:ask:{programme}")));
+                ui.go("settings:beta");
+            });
+        }
+    });
+    w.on_beta_not_now({
+        let ui = ui.clone();
+        move |programme| {
+            ui.show(|w| w.set_beta_invite(crate::BetaInvite::default()));
+            let programme = programme.to_string();
+            ui.spawn("beta-not-now", move |ui| crate::beta_watch::put_off(&ui.app(), &programme));
         }
     });
     w.on_dismiss_emulator({

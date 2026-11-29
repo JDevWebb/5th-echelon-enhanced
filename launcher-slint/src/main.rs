@@ -4,6 +4,7 @@
 
 slint::include_modules!();
 
+mod beta_watch;
 mod chat;
 mod commands;
 mod core;

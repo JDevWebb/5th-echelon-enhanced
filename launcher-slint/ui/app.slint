@@ -14,9 +14,9 @@ import { PlayScreen } from "play.slint";
 import { MatchesScreen } from "matches.slint";
 import { ChatScreen } from "chat.slint";
 import { Page, Dialog, Row, RowButton } from "rows.slint";
-import { InfoView, PlayButton, ServerCard, ServerRow, CheckRow, FriendRow, OtherRow, ElsewhereRow, ModeItem, NoticeView, NoticeRow, UrgentRow, LobbyRow, PersonRow, SettingRow, ChatView, ChatTab, ChatLine, RosterRow, ChatNote, ChatPick } from "types.slint";
+import { InfoView, PlayButton, ServerCard, ServerRow, CheckRow, FriendRow, OtherRow, ElsewhereRow, ModeItem, NoticeView, NoticeRow, UrgentRow, BetaInvite, LobbyRow, PersonRow, SettingRow, ChatView, ChatTab, ChatLine, RosterRow, ChatNote, ChatPick } from "types.slint";
 
-export { Row, RowButton, Theme, ThemeChoice, InfoView, PlayButton, ServerCard, ServerRow, CheckRow, FriendRow, OtherRow, ElsewhereRow, ModeItem, NoticeView, NoticeRow, UrgentRow, LobbyRow, PersonRow, SettingRow, ActivityView, ActionItem, ChatView, ChatTab, ChatLine, RosterRow, ChatNote, ChatPick }
+export { Row, RowButton, Theme, ThemeChoice, InfoView, PlayButton, ServerCard, ServerRow, CheckRow, FriendRow, OtherRow, ElsewhereRow, ModeItem, NoticeView, NoticeRow, UrgentRow, BetaInvite, LobbyRow, PersonRow, SettingRow, ActivityView, ActionItem, ChatView, ChatTab, ChatLine, RosterRow, ChatNote, ChatPick }
 
 export component AppWindow inherits Window {
     title: "5th Echelon Enhanced " + release;
@@ -59,6 +59,10 @@ export component AppWindow inherits Window {
     in property <bool> chat-unread;
     // An answer from the admins not read yet: Support's dot.
     in property <bool> support-unread;
+    // A beta request answered or a place offered, not seen yet: Settings' dot (0.5.7).
+    in property <bool> beta-news;
+    // A beta taking testers, for the Play screen.
+    in property <BetaInvite> beta-invite;
     // A watched match has a seat ("Ranked · Station"), or "".
     in property <string> seat-open;
 
@@ -157,6 +161,8 @@ export component AppWindow inherits Window {
     callback switch-to-friend(string);
     callback dismiss-emulator();
     callback close-urgent(string);
+    callback beta-ask(string);
+    callback beta-not-now(string);
     callback ask-review();
     // Matches.
     callback set-filter(string);
@@ -274,6 +280,7 @@ export component AppWindow inherits Window {
                 current: root.screen == "setup" ? "play" : root.screen == "host" ? "servers" : root.screen;
                 unread: root.chat-unread;
                 support-unread: root.support-unread;
+                beta-news: root.beta-news;
                 compact: root.rail-compact;
                 community: root.info.community;
                 requests: root.info.requests;
@@ -320,6 +327,7 @@ export component AppWindow inherits Window {
                         notice: root.notice;
                         news: root.news;
                         urgent: root.urgent;
+                        beta-invite: root.beta-invite;
                         art: root.art;
                         has-art: root.has-art;
                         choose-offered: root.choose-offered;
@@ -343,6 +351,8 @@ export component AppWindow inherits Window {
                         switch-to-friend(h) => { root.switch-to-friend(h); }
                         dismiss-emulator => { root.dismiss-emulator(); }
                         close-urgent(key) => { root.close-urgent(key); }
+                        beta-ask(id) => { root.beta-ask(id); }
+                        beta-not-now(id) => { root.beta-not-now(id); }
                         ask-review => { root.ask-review(); }
                     }
                     if root.screen == "matches": MatchesScreen {

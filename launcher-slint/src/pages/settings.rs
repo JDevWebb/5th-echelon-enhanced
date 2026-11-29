@@ -1061,9 +1061,12 @@ impl SettingsPage {
                 r.add(note(e.clone()));
             }
             Some(Ok(status)) if status.programmes.is_empty() => {
+                app.state::<crate::beta_watch::BetaWatch>().shown(app, status);
                 r.add(note("No beta is taking requests now."));
             }
             Some(Ok(status)) => {
+                // Seen here: Settings' dot goes, and the Play screen hears of a request sent.
+                app.state::<crate::beta_watch::BetaWatch>().shown(app, status);
                 for p in &status.programmes {
                     r.card(&p.name);
                     r.add_if(!p.description.is_empty(), || text(p.description.clone()));
