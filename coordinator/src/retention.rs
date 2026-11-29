@@ -43,7 +43,7 @@ impl Deleted {
 
 impl Coordinator {
     /// Recordings (server, id, R2 key) of a match: the ones its players' games sent between its
-    /// start and 15 minutes after its end, as the Match page counts them.
+    /// start and 15 minutes after its end that began in it, as the Match page counts them.
     async fn match_recordings(&self, server: &str, room: i64, since: i64) -> sqlx::Result<Vec<(String, Option<String>)>> {
         let span: Option<(i64, Option<i64>, i64)> = sqlx::query_as("SELECT first_at, ended_at, last_at FROM played_matches WHERE server_id = ? AND room = ? AND since = ?")
             .bind(server)
@@ -52,16 +52,18 @@ impl Coordinator {
             .fetch_optional(&self.pool)
             .await?;
         let Some((first_at, ended_at, last_at)) = span else { return Ok(vec![]) };
-        sqlx::query_as(
+        sqlx::query_as(&crate::matches::in_match(
             "SELECT DISTINCT json_extract(e.detail, '$.id'), json_extract(e.detail, '$.key') FROM session_events e
               WHERE e.server_id = ?1 AND e.kind = 'recording' AND e.at BETWEEN ?2 AND ?3
-                AND e.player IN (SELECT player FROM played_players WHERE server_id = ?1 AND room = ?4 AND since = ?5)",
-        )
+                AND e.player IN (SELECT player FROM played_players WHERE server_id = ?1 AND room = ?4 AND since = ?5)
+                AND RECORDING_BEGAN BETWEEN ?2 - BEGAN_EARLY AND ?6",
+        ))
         .bind(server)
         .bind(first_at)
         .bind(ended_at.unwrap_or(last_at) + 900)
         .bind(room)
         .bind(since)
+        .bind(ended_at.unwrap_or(last_at))
         .fetch_all(&self.pool)
         .await
     }
@@ -141,22 +143,23 @@ impl Coordinator {
     pub(crate) async fn forget_player(&self, server: &str, player: i64) -> sqlx::Result<Deleted> {
         let mut done = Deleted::default();
         // Their own game's recordings of matches nobody else was in.
-        let own: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT DISTINCT json_extract(detail, '$.id'), json_extract(detail, '$.key'), at FROM session_events WHERE server_id = ? AND player = ? AND kind = 'recording'",
-        )
+        let own: Vec<(String, Option<String>, i64)> = sqlx::query_as(&crate::matches::in_match(
+            "SELECT DISTINCT json_extract(e.detail, '$.id'), json_extract(e.detail, '$.key'), RECORDING_BEGAN FROM session_events e
+              WHERE e.server_id = ? AND e.player = ? AND e.kind = 'recording'",
+        ))
         .bind(server)
         .bind(player)
         .fetch_all(&self.pool)
         .await?;
-        for (id, key, at) in own {
-            let others: i64 = sqlx::query_scalar(
+        for (id, key, began) in own {
+            let others: i64 = sqlx::query_scalar(&crate::matches::in_match(
                 "SELECT COUNT(*) FROM played_players o JOIN played_players me ON me.server_id = o.server_id AND me.room = o.room AND me.since = o.since
                   JOIN played_matches m ON m.server_id = me.server_id AND m.room = me.room AND m.since = me.since
-                 WHERE me.server_id = ?1 AND me.player = ?2 AND o.player != ?2 AND ?3 BETWEEN m.first_at AND COALESCE(m.ended_at, m.last_at) + 900",
-            )
+                 WHERE me.server_id = ?1 AND me.player = ?2 AND o.player != ?2 AND ?3 BETWEEN m.first_at - BEGAN_EARLY AND COALESCE(m.ended_at, m.last_at)",
+            ))
             .bind(server)
             .bind(player)
-            .bind(at)
+            .bind(began)
             .fetch_one(&self.pool)
             .await?;
             if others == 0 {

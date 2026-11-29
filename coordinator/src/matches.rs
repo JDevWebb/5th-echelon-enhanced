@@ -239,6 +239,22 @@ async fn add_result(
     Ok(())
 }
 
+/// When a recording began by the server's clock: the time its `recording` event (`e`) came, less
+/// its length (games send one as soon as it ends; the player's own clock, its `started`, can be
+/// off). A recording sent while its player's next match had begun is that match's no more.
+pub(crate) const RECORDING_BEGAN: &str = "CAST(e.at - COALESCE(json_extract(e.detail, '$.seconds'), 0) AS INTEGER)";
+
+/// A match's recordings are those that began between its first sighting, less this (its room may
+/// be seen a heartbeat late), and its end. Not later: a game sends only recordings of a minute or
+/// more, ended half a minute after the last character went, so one begins by the match's end
+/// unless its send took half a minute; a later start is the next match's.
+const BEGAN_EARLY: i64 = 90;
+
+/// `sql` with RECORDING_BEGAN and BEGAN_EARLY filled in.
+pub(crate) fn in_match(sql: &str) -> String {
+    sql.replace("RECORDING_BEGAN", RECORDING_BEGAN).replace("BEGAN_EARLY", &BEGAN_EARLY.to_string())
+}
+
 /// What the Matches page asks for.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct MatchesQuery {
@@ -322,22 +338,24 @@ impl Coordinator {
                     .fetch_all(&self.pool)
                     .await?;
             let end = ended_at.unwrap_or(last_at);
-            // Recordings: a player's sent within 15 minutes of the match's end (the events'
-            // live ones: recording events stay out of the archive).
-            let recording_list: Vec<(i64, String, Option<String>, Option<f64>)> = sqlx::query_as(
+            // Recordings: a player's sent within 15 minutes of the match's end that began in it
+            // (the events' live ones: recording events stay out of the archive).
+            let recording_list: Vec<(i64, String, Option<String>, Option<f64>)> = sqlx::query_as(&in_match(
                 "SELECT e.player, json_extract(e.detail, '$.id') AS rid,
                         (SELECT pp.name FROM played_players pp WHERE pp.server_id = ?1 AND pp.room = ?4 AND pp.since = ?5 AND pp.player = e.player),
                         json_extract(e.detail, '$.seconds')
                    FROM session_events e
                   WHERE e.server_id = ?1 AND e.kind = 'recording' AND e.at BETWEEN ?2 AND ?3 AND rid IS NOT NULL
                     AND e.player IN (SELECT player FROM played_players WHERE server_id = ?1 AND room = ?4 AND since = ?5)
+                    AND RECORDING_BEGAN BETWEEN ?2 - BEGAN_EARLY AND ?6
                   GROUP BY rid ORDER BY MIN(e.at)",
-            )
+            ))
             .bind(&server)
             .bind(first_at)
             .bind(end + 900)
             .bind(room)
             .bind(since)
+            .bind(end)
             .fetch_all(&self.pool)
             .await?;
             let recordings = i64::try_from(recording_list.len()).unwrap_or(i64::MAX);

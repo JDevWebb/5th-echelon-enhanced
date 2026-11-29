@@ -6974,7 +6974,7 @@ async fn matches_and_players_are_deleted_on_purpose_and_reviewed() {
             .bind(room)
             .bind(since + 610)
             .bind(since + 610)
-            .bind(json!({ "id": format!("rec{room}"), "key": format!("recordings/x/rec{room}.fer") }).to_string())
+            .bind(json!({ "id": format!("rec{room}"), "key": format!("recordings/x/rec{room}.fer"), "seconds": 580.0 }).to_string())
             .execute(&t.c.pool)
             .await
             .unwrap();
@@ -7060,6 +7060,72 @@ async fn matches_and_players_are_deleted_on_purpose_and_reviewed() {
     );
     let (_, v) = admin_call(&r, "GET", "/api/retention/review", &cookie, None).await;
     assert_eq!((v["due"].as_bool(), v["last_by"].as_str()), (Some(false), Some("admin1")), "{v}");
+}
+
+/// A recording belongs to the match it began in: back-to-back matches of the same players, the
+/// first's recording sent once the next had begun (the lab's 0.5.7 admin check: the Replays page
+/// gave a match its neighbour's recordings, "4 of 2 recorded"), and deleting one match leaves the
+/// other's recording.
+#[tokio::test]
+async fn a_recording_is_its_own_matchs_only() {
+    let t = start("recording-own-match").await;
+    let r = admin_router(&t);
+    let cookie = admin_cookie(&t, "admin1", 3600).await;
+    let fresh = admin_cookie(&t, "admin2", 0).await;
+    let _a = t.join("server-a").await;
+    let s = identity::now() - 7200;
+    // (room, since, end, recording sent at, its seconds): the second match began 10 s after the
+    // first ended; the first's recording came 20 s into it.
+    for (room, since, end, sent, seconds) in [(1, s, s + 300, s + 330, 280.0), (2, s + 310, s + 600, s + 605, 280.0)] {
+        sqlx::query("INSERT INTO played_matches (server_id, room, since, first_at, last_at, ended_at, host) VALUES ('server-a', ?, ?, ?, ?, ?, 7)")
+            .bind(room)
+            .bind(since)
+            .bind(since)
+            .bind(end)
+            .bind(end)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+        for p in [7, 8] {
+            sqlx::query("INSERT INTO played_players (server_id, room, since, player, first_at, last_at) VALUES ('server-a', ?, ?, ?, ?, ?)")
+                .bind(room)
+                .bind(since)
+                .bind(p)
+                .bind(since)
+                .bind(end)
+                .execute(&t.c.pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Oni', 'recording', ?)")
+            .bind(room)
+            .bind(sent)
+            .bind(sent)
+            .bind(json!({ "id": format!("rec{room}"), "seconds": seconds }).to_string())
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let (status, v) = admin_call(&r, "GET", &format!("/api/matches?from={}&recordings=true", s - 10), &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ids = |room: i64| -> Vec<String> {
+        v["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["room"] == room)
+            .flat_map(|m| m["recording_list"].as_array().cloned().unwrap_or_default())
+            .filter_map(|r| r["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!((ids(1), ids(2)), (vec!["rec1".to_string()], vec!["rec2".to_string()]), "{v}");
+    let (status, v) = admin_call(&r, "DELETE", &format!("/api/matches/server-a/1/{s}"), &fresh, None).await;
+    assert_eq!((status, v["recordings"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+    let left: Vec<String> = sqlx::query_scalar("SELECT json_extract(detail, '$.id') FROM session_events WHERE kind = 'recording'")
+        .fetch_all(&t.c.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["rec2"], "the next match's recording stays");
 }
 
 /// 0.5.7's BP7: members send feedback on the build they're on, admins read and answer it (in the
