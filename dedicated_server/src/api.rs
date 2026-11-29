@@ -741,6 +741,14 @@ impl Friends for MyFriends {
             Relation::BlockedBy => return reply(JoinStatus::NotFound, GONE),
             _ => {}
         }
+        // Everyone else in it too, as the list and Quick match go (0.5.7): someone they blocked
+        // is named; someone who blocked them is the same "gone".
+        if !self.storage.with_blocked_among_async(me, &[room]).await.map_err(internal)?.is_empty() {
+            return reply(JoinStatus::NotFriends, "You've blocked a player in that match.");
+        }
+        if !self.storage.with_blocker_among_async(me, &[room]).await.map_err(internal)?.is_empty() {
+            return reply(JoinStatus::NotFound, GONE);
+        }
         if crate::match_started::refusing(room) {
             if crate::match_queue::of(room, me, std::time::Instant::now()).1 > 0 {
                 queue_event(me, serde_json::json!({ "room": room, "host": host, "told": "refusing" }));

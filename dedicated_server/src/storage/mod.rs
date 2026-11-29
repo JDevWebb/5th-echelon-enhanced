@@ -1060,26 +1060,50 @@ impl Storage {
     /// Which of `session_ids` have someone `me` blocked in them (a participant, the host among
     /// them, or a guest): quick match leaves them out (the 0.5.0 plan's L2).
     pub fn with_blocked_among(&self, me: u32, session_ids: &[u32]) -> Result<Vec<u32>> {
+        run(self.with_block_among_async(me, session_ids, false))?
+    }
+
+    /// [`Self::with_blocked_among`], from async code (JoinRoom).
+    pub async fn with_blocked_among_async(&self, me: u32, session_ids: &[u32]) -> Result<Vec<u32>> {
+        self.with_block_among_async(me, session_ids, false).await
+    }
+
+    /// Which of `session_ids` have someone in them who blocked `me`: quick match leaves them out
+    /// too, without a word (0.5.7: a blocked player's search found the blocker's lobby and joined
+    /// it, Tea_bag's report of 29 Nov; the Matches tab already left such matches out).
+    pub fn with_blocker_among(&self, me: u32, session_ids: &[u32]) -> Result<Vec<u32>> {
+        run(self.with_block_among_async(me, session_ids, true))?
+    }
+
+    /// [`Self::with_blocker_among`], from async code (JoinRoom).
+    pub async fn with_blocker_among_async(&self, me: u32, session_ids: &[u32]) -> Result<Vec<u32>> {
+        self.with_block_among_async(me, session_ids, true).await
+    }
+
+    /// The sessions with a block between `me` and someone in them: `me`'s own (`me` blocked
+    /// them), or `theirs` (they blocked `me`).
+    async fn with_block_among_async(&self, me: u32, session_ids: &[u32], theirs: bool) -> Result<Vec<u32>> {
         if session_ids.is_empty() {
             return Ok(vec![]);
         }
-        let mut query = sqlx::QueryBuilder::new(
+        let (mine_col, member_col) = if theirs { ("r.other_id", "r.user_id") } else { ("r.user_id", "r.other_id") };
+        let mut query = sqlx::QueryBuilder::new(format!(
             "SELECT g.id FROM game_sessions g WHERE EXISTS (
-               SELECT 1 FROM relationships r WHERE r.user_id = ",
-        );
+               SELECT 1 FROM relationships r WHERE {mine_col} = "
+        ));
         query.push_bind(me);
-        query.push(
+        query.push(format!(
             " AND r.kind = 'block' AND (
-                 r.other_id IN (SELECT p.user_id FROM participants p WHERE p.game_id = g.id)
-                 OR r.other_id IN (SELECT gu.user_id FROM guests gu WHERE gu.game_id = g.id)))
-             AND g.id IN (",
-        );
+                 {member_col} IN (SELECT p.user_id FROM participants p WHERE p.game_id = g.id)
+                 OR {member_col} IN (SELECT gu.user_id FROM guests gu WHERE gu.game_id = g.id)))
+             AND g.id IN ("
+        ));
         let mut ids = query.separated(",");
         for id in session_ids {
             ids.push_bind(*id);
         }
         query.push(") ORDER BY g.id");
-        Ok(run(query.build_query_scalar().fetch_all(&self.pool))??)
+        Ok(query.build_query_scalar().fetch_all(&self.pool).await?)
     }
 
     pub fn add_participants(&self, _type_id: u32, session_id: u32, private_participants: Vec<u32>, public_participants: Vec<u32>) -> Result<()> {

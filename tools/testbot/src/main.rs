@@ -1555,7 +1555,7 @@ async fn join_now_match(ctx: &mut Ctx) -> Result<()> {
 /// the lobby browser is joined by its room (`JoinRoom`, the requested invitation from its
 /// host); a private match, a party, or a host who blocked the caller answer NOT_FOUND alike,
 /// and the caller's own block of the host is named. A match with someone the searcher blocked
-/// in it is left out of their searches.
+/// in it is left out of their searches, and one with someone who blocked the searcher too.
 /// The launcher's Matches tab (Lobbies): a public match in full (its host, a party, a friend,
 /// its state, round and sides from the host's game), one hosted by someone the viewer blocked
 /// left out and counted, a private one only counted.
@@ -1675,13 +1675,34 @@ async fn choose_match(ctx: &mut Ctx) -> Result<()> {
     member.join_session(fresh).await?;
     other.friend_change("block", &member.name).await?;
     ensure!(other.search_sessions(&open).await?.is_empty(), "a match with a blocked player in it was offered");
+    // And the other way (0.5.7, Tea_bag's report: a blocked player's Quick match put them in the
+    // blocker's lobby): a match the blocker is in is left out of the blocked player's searches.
+    let theirs = other.create_session(&open).await?;
+    other.add_participants(theirs, &[other.pid], &[]).await?;
+    let found = member.search_sessions(&open).await?;
+    ensure!(!finds(&found, theirs), "the blocker's match was offered to a player they blocked: {found:?}");
     let mut bystander = ctx.player("Guest").await?;
     bystander.register_urls(&["prudp:/address=127.0.0.1;port=3095;sid=15;type=3"]).await?;
     let found = bystander.search_sessions(&open).await?;
     ensure!(
-        finds(&found, fresh) && finds(&found, camped),
+        finds(&found, fresh) && finds(&found, camped) && finds(&found, theirs),
         "someone else's block hid matches from another player: {found:?}"
     );
+    other.delete_session(theirs).await?;
+    // And picked from the Matches tab: the blocker a guest in someone else's match is the same
+    // "gone" to the player they blocked (Join checked the host only).
+    let side = bystander.create_session(&open).await?;
+    bystander.add_participants(side, &[bystander.pid], &[]).await?;
+    other.join_session(side).await?;
+    let refused = member.join_room(side).await?;
+    ensure!(
+        refused.status() == JoinStatus::NotFound,
+        "a match with a guest who blocked the picker answered {:?}: {}",
+        refused.status(),
+        refused.detail
+    );
+    other.leave_session(side).await?;
+    bystander.delete_session(side).await?;
     bystander.disconnect().await?;
     other.friend_change("unblock", &camper.name).await?;
     other.friend_change("unblock", &member.name).await?;

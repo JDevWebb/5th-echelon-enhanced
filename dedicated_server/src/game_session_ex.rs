@@ -191,6 +191,18 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
             })
         };
         let (scanned, avoided): (Vec<_>, Vec<_>) = scanned.into_iter().partition(|(s, _)| !blocked.contains(&s.session_id));
+        // And one with someone who blocked them, left out without counting (nobody learns who
+        // blocked them; the Matches tab does the same).
+        let blocker = if invitation_search {
+            Vec::new()
+        } else {
+            let ids: Vec<u32> = scanned.iter().map(|(s, _)| s.session_id).collect();
+            self.storage.with_blocker_among(user_id, &ids).unwrap_or_else(|e| {
+                warn!(logger, "couldn't check the sessions for players who blocked {user_id}: {e}");
+                Vec::new()
+            })
+        };
+        let scanned: Vec<_> = scanned.into_iter().filter(|(s, _)| !blocker.contains(&s.session_id)).collect();
         let avoided = avoided.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count();
         let hidden = if invitation_search {
             None
