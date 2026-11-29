@@ -8,6 +8,7 @@
 //! (never on live servers: the file is written only on a beta's test server), reads it every 15
 //! seconds and keeps that many bots running: `<command> --name Bot-1`, `Bot-2`... started as seats
 //! are short and stopped (the highest first) as players come, all stopped when the playtest ends.
+//! On Linux each bot is also stopped (SIGTERM) when the manager itself ends.
 
 use std::process::Child;
 
@@ -94,6 +95,19 @@ pub fn run(command: &str) -> eyre::Result<()> {
                 cmd.env("FE_PLAYTEST", w.playtest.to_string())
                     .env("FE_PLAYTEST_MODES", &w.modes)
                     .env("FE_PLAYTEST_MAPS", &w.maps);
+            }
+            // A bot ends with the manager, however the manager ends (the gamebox, 0.5.7: the
+            // manager stopped mid-playtest and its bots ran on, holding their seats).
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::process::CommandExt as _;
+                // SAFETY: only an async-signal-safe call, in the child before exec.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        Ok(())
+                    });
+                }
             }
             match cmd.spawn() {
                 Ok(child) => {
