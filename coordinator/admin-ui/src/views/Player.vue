@@ -204,7 +204,7 @@
                 <tbody>
                   <tr v-for="(r, i) in reports" :key="i">
                     <td class="nowrap">{{ fmt.when(r.last) }}<div v-if="r.times > 1" class="small faint">first {{ fmt.when(r.first) }}</div></td>
-                    <td class="nowrap">{{ checkName(r.check) }}<div v-if="r.wine" class="small faint">under Wine or Proton</div></td>
+                    <td class="nowrap">{{ checkName(r.check) }}<div v-if="r.with_others" class="small"><span class="pill warn">{{ r.with_others === r.times ? 'in a match with others' : `${r.with_others} of ${r.times} in a match with others` }}</span></div><div v-if="r.wine" class="small faint">under Wine or Proton</div></td>
                     <td class="found">
                       <span v-if="expanded.has(i) || (r.detail || '').length <= CLIP">{{ r.detail }}</span>
                       <span v-else>{{ r.detail.slice(0, CLIP) }}… <button type="button" class="link" @click="expanded.add(i)">show all</button></span>
@@ -215,6 +215,7 @@
               </table>
             </div>
             <p v-if="reports.some(r => r.wine)" class="small muted">Wine and Proton change some of the game's code and clocks themselves: weigh their reports so.</p>
+            <p v-if="reports.length" class="small muted">Reports from a match with other players come first: cheating alone (single-player co-op) hurts no one; in a match with others it does.</p>
           </section>
         </template>
 
@@ -359,8 +360,9 @@ const flags = computed(() => [...evasions.value, ...hwMatches.value, ...(d.value
 const reports = computed(() => d.value?.fair_play || []);
 const reportTimes = computed(() => reports.value.reduce((n, r) => n + (r.times || 1), 0));
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
-const fairPill = computed(() => [flags.value.length && plural(flags.value.length, 'flag'), reports.value.length && plural(reportTimes.value, 'report')].filter(Boolean).join(', '));
-const CHECKS = { code: 'Game code changed while it ran', mods: 'Mods at the game\'s start (not evidence)', speed: 'Clock speed', self: "The add-on's own code", heartbeat: 'Checks stopped', rules: 'Match rules', weapon: 'Weapons', pawn: 'Character', names: 'Names' };
+const sharedReports = computed(() => reports.value.reduce((n, r) => n + (r.with_others || 0), 0));
+const fairPill = computed(() => [flags.value.length && plural(flags.value.length, 'flag'), reports.value.length && plural(reportTimes.value, 'report'), sharedReports.value && `${sharedReports.value} in matches with others`].filter(Boolean).join(', '));
+const CHECKS = { code: 'Game code changed while it ran', trainer: 'A known trainer (its functions changed)', tools: 'Known cheat tools running with the game', ammo: 'Ammo held while firing', teleport: 'Teleporting (own character jumped)', held: 'Health, execute meter or gadgets held', mods: 'Mods at the game\'s start (not evidence)', speed: 'Clock speed', self: "The add-on's own code", heartbeat: 'Checks stopped', rules: 'Match rules', weapon: 'Weapons', pawn: 'Character', names: 'Names' };
 const checkName = c => CHECKS[c] || c || 'Fair play';
 const CLIP = 140;
 const expanded = reactive(new Set());

@@ -42,7 +42,12 @@ mod camera;
 mod chat;
 mod chat_relay;
 mod code_cave;
+mod cheat_catalogue;
+mod ammo_watch;
+mod held_values;
+mod teleport_watch;
 mod code_check;
+mod tool_scan;
 mod community;
 mod crash;
 mod crash_report;
@@ -470,6 +475,8 @@ fn init(hmodule: Option<HMODULE>) {
         speed_check::start();
         // Whether the game's code is as it shipped, but for our own changes (F8, report only).
         code_check::start();
+        // Known cheat tools running beside the game (0.5.8, report only; the launcher says so).
+        tool_scan::start();
         // The checks' heartbeat in a match, and the add-on's check of its own code (H).
         fair_play_beat::start();
         // The characters, sampled for witness reports (F9) and match recordings (replays),

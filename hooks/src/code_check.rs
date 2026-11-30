@@ -8,6 +8,12 @@
 //! * Fusion Fix or another ASI mod: a jump into its module;
 //! * something else: told the server (`Misc.FairPlayCheck`, a session event for the admins),
 //!   with where. Casual tools only: the add-on is open source.
+//!
+//! A change at a known cheat's site (`cheat_catalogue`: public tables' and trainers' patches) is
+//! told again as its own check, `trainer`, saying what it does and whose it is, with the modules
+//! loaded from outside Windows (name, size and SHA-256 of the file, those that came after the
+//! add-on first): so the next injected DLL is named by its hash, which crash reports (names
+//! only) couldn't (0.5.8).
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -42,6 +48,64 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> usize;
     fn GetModuleHandleExW(flags: u32, address: usize, module: *mut usize) -> i32;
     fn GetModuleFileNameW(module: usize, name: *mut u16, size: u32) -> u32;
+    fn K32EnumProcessModules(process: isize, modules: *mut usize, size: u32, needed: *mut u32) -> i32;
+    fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+/// The modules loaded now: their file paths.
+pub(crate) fn modules() -> Vec<String> {
+    let mut handles = vec![0usize; 1024];
+    let mut needed = 0u32;
+    // SAFETY: the current process (the pseudo handle -1), into a buffer of its size.
+    let ok = unsafe { K32EnumProcessModules(-1, handles.as_mut_ptr(), (handles.len() * 4) as u32, &mut needed) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    handles.truncate((needed as usize / 4).min(handles.len()));
+    handles
+        .into_iter()
+        .filter_map(|h| {
+            let mut name = [0u16; 520];
+            let n = unsafe { GetModuleFileNameW(h, name.as_mut_ptr(), 520) } as usize;
+            (n > 0).then(|| String::from_utf16_lossy(&name[..n.min(520)]))
+        })
+        .collect()
+}
+
+fn windows_dir() -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), 260) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(260)]).to_lowercase()
+}
+
+/// The modules from outside Windows, those loaded after `first` first: "name size sha256" (the
+/// file's, its first 16 hex digits), and whether it came later. Paths stay on the PC.
+fn modules_said(first: &[String]) -> Vec<String> {
+    use sha2::Digest as _;
+    let windows = windows_dir();
+    let mine = module_at(modules_said as usize).map(|(_, _, f)| f.to_lowercase());
+    let mut out: Vec<(bool, String)> = modules()
+        .into_iter()
+        .filter(|path| !path.to_lowercase().starts_with(&windows))
+        .filter_map(|path| {
+            let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+            if mine.as_deref() == Some(&name.to_lowercase()) {
+                return None;
+            }
+            let later = !first.iter().any(|f| f.eq_ignore_ascii_case(&path));
+            let said = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let hash = sha2::Sha256::digest(&bytes);
+                    format!("{name} {} KB {:x}{}", bytes.len() / 1024, hash.iter().take(8).fold(0u64, |a, b| a << 8 | u64::from(*b)), if later { " (later)" } else { "" })
+                }
+                Err(_) => format!("{name} (unreadable){}", if later { " (later)" } else { "" }),
+            };
+            Some((later, said))
+        })
+        .collect();
+    // Those that came later first: an injected DLL comes after the game's own.
+    out.sort_by_key(|(later, _)| !*later);
+    out.into_iter().map(|(_, s)| s).collect()
 }
 
 /// The loaded image at `base`: (`.text`'s address, its size in memory, its offset and size in
@@ -99,6 +163,10 @@ fn who_changed(at: usize, now: &[u8], mine: (usize, usize)) -> Option<String> {
                 return Some(String::from("Fusion Fix"));
             }
             if lower.ends_with(".asi") {
+                return Some(format!("the ASI mod {file}"));
+            }
+            // A content unlocker (SCB Unlocker's DLLs): nothing to do with online play.
+            if lower.starts_with("blacklist_unlock") || lower.starts_with("blacklist_tool") {
                 return Some(format!("the ASI mod {file}"));
             }
             return Some(format!("unknown ({file})"));
@@ -172,6 +240,8 @@ fn foreign(text: usize, before: &[u8], now: &[u8], original: Option<&[u8]>, mine
 
 pub fn start() {
     let wine = hooks_config::running_under_wine();
+    // What was loaded as the add-on started: a module after it came later (an injected one).
+    let first = modules();
     let spawned = std::thread::Builder::new().name("fe-code-check".into()).spawn(move || {
         std::thread::sleep(SETTLE);
         let game = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -180,6 +250,14 @@ pub fn start() {
             return;
         };
         let mine = module_at(start as usize).map_or((0, 0), |(base, size, _)| (base, size));
+        // Known cheats' sites, found in the executable as shipped (on disk: a tool may already
+        // have patched the code in memory), wherever it was loaded.
+        let sites = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|d| d.get(raw_at..raw_at + raw_size.min(size)).map(crate::cheat_catalogue::sites))
+            .unwrap_or_default();
+        info!("Code check: {} known cheats' sites found in the game's code", sites.len());
         let snapshot = || unsafe { std::slice::from_raw_parts(text as *const u8, size) }.to_vec();
         let mut before = snapshot();
         // First against the file, where it was loaded at its own base (no relocations moved it).
@@ -193,15 +271,31 @@ pub fn start() {
             None
         };
         if let Some(file) = &original {
-            tell(&foreign(text, file, &before[..file.len()], None, mine), When::Start, wine);
+            let found = crate::cheat_catalogue::without_harmless(foreign(text, file, &before[..file.len()], None, mine), &sites);
+            tell(&found, When::Start, wine);
+            tell_trainer(&found, &sites, &first, wine);
         }
         info!("Code check: watching {} KB of the game's code", size / 1024);
+        let mut in_match = crate::round_state::current().1;
         loop {
-            std::thread::sleep(EVERY);
+            // Every EVERY, and at once when a match gets under way (0.5.8): a change found then is
+            // told "in a match under way", so it's tied to the match, not just to the game.
+            let since = std::time::Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now_in = crate::round_state::current().1;
+                let started = now_in && !in_match;
+                in_match = now_in;
+                if started || since.elapsed() >= EVERY {
+                    break;
+                }
+            }
             #[cfg(feature = "test-commands")]
             test_poke(text, &before);
             let now = snapshot();
-            tell(&foreign(text, &before, &now, original.as_deref(), mine), When::Running, wine);
+            let found = crate::cheat_catalogue::without_harmless(foreign(text, &before, &now, original.as_deref(), mine), &sites);
+            tell(&found, When::Running, wine);
+            tell_trainer(&found, &sites, &first, wine);
             before = now;
         }
     });
@@ -285,9 +379,57 @@ fn tell(found: &[(usize, String)], when: When, wine: bool) {
     crate::api::fair_play_check(when.check(), &detail, found.len() as f64, wine);
 }
 
+/// What the known cheats among `found` are: each one's words and tools, once, with where.
+fn known_said(found: &[(usize, String)], sites: &[crate::cheat_catalogue::Site]) -> Vec<String> {
+    let mut said: Vec<(&str, &str, Vec<String>)> = Vec::new();
+    for (off, _) in found {
+        let Some(site) = crate::cheat_catalogue::site_of(sites, *off) else { continue };
+        let (what, tools) = (site.known.what, site.known.tools);
+        match said.iter_mut().find(|(w, t, _)| *w == what && *t == tools) {
+            Some((_, _, at)) => at.push(format!("+{off:#x}")),
+            None => said.push((what, tools, vec![format!("+{off:#x}")])),
+        }
+    }
+    said.into_iter().map(|(what, tools, at)| format!("{what} ({tools}; {})", at.join(" "))).collect()
+}
+
+/// Tells the server of known cheats' changes among `found`, once a game each time new ones show,
+/// with the modules.
+fn tell_trainer(found: &[(usize, String)], sites: &[crate::cheat_catalogue::Site], first: &[String], wine: bool) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let known = known_said(found, sites);
+    if known.is_empty() {
+        return;
+    }
+    {
+        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.iter().all(|k| said.contains(k)) {
+            return;
+        }
+        said.extend(known.iter().cloned());
+    }
+    let modules = modules_said(first);
+    // The server keeps 600 characters of these: the cheats first, then the modules, later ones first.
+    let detail = format!("known cheats' changes: {}; modules: {}", known.join(", "), modules.join("; "));
+    warn!("Code check: {detail}");
+    #[allow(clippy::cast_precision_loss)]
+    crate::api::fair_play_check("trainer", &detail, known.len() as f64, wine);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_cheats_are_named_once_with_where() {
+        let mut text = vec![0xccu8; 0x400];
+        let recoil = [0xF3, 0x0F, 0x11, 0x86, 0x6C, 0x15, 0x00, 0x00, 0x5E, 0x8B, 0xE5, 0x5D, 0xC2];
+        text[0x200..0x200 + recoil.len()].copy_from_slice(&recoil);
+        let sites = crate::cheat_catalogue::sites(&text);
+        let found = vec![(0x200, String::from("a jump to memory no module owns")), (0x205, String::from("bytes changed")), (0x50, String::from("bytes changed"))];
+        assert_eq!(known_said(&found, &sites), ["no recoil (FLiNG; LinGon; +0x200 +0x205)"]);
+        assert!(known_said(&found[2..], &sites).is_empty());
+    }
 
     #[test]
     fn the_same_set_of_changes_has_the_same_fingerprint() {

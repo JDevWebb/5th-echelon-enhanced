@@ -2447,8 +2447,18 @@ impl Misc for MyMisc {
     async fn fair_play_check(&self, request: Request<misc::FairPlayCheckRequest>) -> Result<Response<misc::FairPlayCheckResponse>, Status> {
         let user_id = caller(&request)?;
         let r = request.into_inner();
-        if !matches!(r.check.as_str(), "speed" | "code" | "mods" | "self" | "heartbeat" | "weapon" | "pawn" | "name") {
+        if !matches!(r.check.as_str(), "speed" | "code" | "mods" | "self" | "heartbeat" | "weapon" | "pawn" | "name" | "trainer" | "tools" | "ammo" | "teleport" | "held") {
             return Err(Status::invalid_argument("Not a check"));
+        }
+        // W2 before 0.5.7 read the cheat switches on every firing component, templates in their
+        // packages included ("Package", "None": about 200 players flagged); 0.5.7 reads only the
+        // weapons characters hold, and players flagged dozens of times on 0.5.6 went silent on
+        // it (1 Dec 2026). An older game's weapon report is noise: dropped.
+        if r.check == "weapon" {
+            let client = self.storage.last_client(user_id).await.ok().flatten().unwrap_or_default();
+            if !weapon_check_trusted(&client) {
+                return Ok(Response::new(misc::FairPlayCheckResponse {}));
+            }
         }
         // The add-on's heartbeat in a match (0.5.2's H): kept, not an event of its own.
         if r.check == "heartbeat" {
@@ -2470,7 +2480,8 @@ impl Misc for MyMisc {
             }
             last.insert(key, std::time::Instant::now());
         }
-        let detail = printable(&r.detail, 300);
+        // A known trainer's report carries the modules' hashes after it: room for them (0.5.8).
+        let detail = printable(&r.detail, if r.check == "trainer" { 600 } else { 300 });
         let value = if r.value.is_finite() { (r.value * 100.0).round() / 100.0 } else { 0.0 };
         warn!(
             self.logger,
@@ -3156,6 +3167,15 @@ impl GamesAdmin for MyGamesAdmin {
     }
 }
 
+/// Whether a game's `weapon` fair-play reports mean anything: from 0.5.7's add-on on (see
+/// `fair_play_check`); an unknown client is taken (a sign-in always names one).
+fn weapon_check_trusted(client: &str) -> bool {
+    match client.strip_prefix("game/").and_then(crate::clients::parse) {
+        Some(v) => v >= [0, 5, 7],
+        None => !client.starts_with("game/"),
+    }
+}
+
 /// Whether a client not (yet) one of a beta server's testers signs in for linking only: the
 /// launcher, which links the player's identity (the gate knows testers by it). Not the game's
 /// add-on (`game/<release>`), which never links: it's refused as it always was.
@@ -3539,6 +3559,9 @@ mod tests {
     #[test]
     fn only_the_launcher_signs_in_to_link_on_a_betas_server() {
         assert!(super::beta_links_only("launcher/0.5.7"));
+        assert!(super::weapon_check_trusted("game/0.5.7") && super::weapon_check_trusted("game/0.5.8-dev"));
+        assert!(!super::weapon_check_trusted("game/0.5.6") && !super::weapon_check_trusted("game/0.4.9"));
+        assert!(!super::weapon_check_trusted("game/nonsense") && super::weapon_check_trusted(""));
         assert!(!super::beta_links_only("game/0.5.7"));
         assert!(!super::beta_links_only("game/0.5.7-ded.1"));
     }

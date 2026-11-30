@@ -1196,6 +1196,11 @@ fn describe(e: &Event) -> String {
             match e.detail["check"].as_str() {
                 Some("speed") => "speed",
                 Some("code") => "game code",
+                Some("trainer") => "known trainer",
+                Some("tools") => "cheat tools",
+                Some("ammo") => "ammo held",
+                Some("teleport") => "teleporting",
+                Some("held") => "value held",
                 Some("mods") => "mods",
                 Some("self") => "own code",
                 Some("heartbeat") => "heartbeat",

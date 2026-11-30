@@ -164,6 +164,13 @@ pub struct PawnSwitches {
     looks: u32,
     read: Option<Instant>,
     said: bool,
+    /// Ammo held while firing (0.5.8, `ammo_watch`).
+    ammo: crate::ammo_watch::AmmoWatch,
+    /// The own character teleporting (0.5.8, `teleport_watch`), timed from `started`.
+    teleport: crate::teleport_watch::TeleportWatch,
+    /// Health, the execute meter and gadgets held (0.5.8, `held_values`).
+    held: crate::held_values::HeldValues,
+    started: Instant,
     #[cfg(feature = "test-commands")]
     logged: Option<Instant>,
 }
@@ -180,6 +187,10 @@ impl PawnSwitches {
             looks: 0,
             read: None,
             said: false,
+            ammo: crate::ammo_watch::AmmoWatch::default(),
+            teleport: crate::teleport_watch::TeleportWatch::default(),
+            held: crate::held_values::HeldValues::default(),
+            started: Instant::now(),
             #[cfg(feature = "test-commands")]
             logged: None,
         }
@@ -208,7 +219,53 @@ impl pawns::Watcher for PawnSwitches {
         let (state, under_way, _) = rs::current();
         if !under_way {
             self.said = false;
+            self.ammo.reset();
+            self.teleport.reset();
+            self.held = crate::held_values::HeldValues::default();
             return;
+        }
+        // Health, the execute meter and gadgets held (every sample).
+        if let Some(own) = characters.iter().find(|c| self.own(c)) {
+            for detail in self.held.sample(now.duration_since(self.started).as_secs_f32(), own.object) {
+                warn!("Character switches: {detail}");
+                let spawned = std::thread::Builder::new().name("fe-held-check".into()).spawn(move || {
+                    crate::api::fair_play_check("held", &detail, 1.0, hooks_config::running_under_wine());
+                });
+                if let Err(e) = spawned {
+                    warn!("Character switches: couldn't report ({e})");
+                }
+            }
+        }
+        // The own character teleporting (every sample).
+        if let Some(own) = characters.iter().find(|c| self.own(c)) {
+            let alive = health_system(own.object).map_or(own.health.is_none_or(|h| h > 0), |(current, ..)| current > 0.0);
+            if let Some(jumps) = self.teleport.sample(now.duration_since(self.started).as_secs_f32(), own.object, own.at, alive) {
+                let said: Vec<String> = jumps.iter().map(|d| format!("{d:.0}")).collect();
+                let detail = format!("own character jumped {} times in this match, by {} game units (running covers about 65 between samples)", jumps.len(), said.join(", "));
+                warn!("Character switches: {detail}");
+                #[allow(clippy::cast_precision_loss)]
+                let count = jumps.len() as f64;
+                let spawned = std::thread::Builder::new().name("fe-teleport-check".into()).spawn(move || {
+                    crate::api::fair_play_check("teleport", &detail, count, hooks_config::running_under_wine());
+                });
+                if let Err(e) = spawned {
+                    warn!("Character switches: couldn't report ({e})");
+                }
+            }
+        }
+        // Ammo held while firing (every sample: the bullet history keeps the last 32 shots).
+        if let Some((weapon, total)) = characters.iter().find(|c| self.own(c)).and_then(|own| own.weapon).and_then(|w| Some((w, crate::ammo_watch::total(w)?))) {
+            let times: Vec<f32> = pawns::shots(tables, weapon).iter().map(|s| s.2).collect();
+            if let crate::ammo_watch::Seen::Held(shots, level) = self.ammo.sample(weapon, total, &times) {
+                let detail = format!("own weapon's ammo stayed at {level} across {shots} shots, nothing refilling it");
+                warn!("Character switches: {detail}");
+                let spawned = std::thread::Builder::new().name("fe-ammo-check".into()).spawn(move || {
+                    crate::api::fair_play_check("ammo", &detail, f64::from(shots), hooks_config::running_under_wine());
+                });
+                if let Err(e) = spawned {
+                    warn!("Character switches: couldn't report ({e})");
+                }
+            }
         }
         if self.read.is_some_and(|r| now.duration_since(r) < EVERY) || characters.is_empty() {
             return;

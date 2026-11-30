@@ -281,6 +281,22 @@ The side menu groups the pages: **Inbox** and **Players** first, then **Support*
 
 A player's page (from Players, the search, a report or a conversation) has their state at a glance (online and where, bans, mutes, support, fair-play flags, their accounts), the actions (message, kick, ban; rename, reset password and the rest under **More**), and tabs: **Activity** (the last 5 days as the Sessions page sees them, a row a day, and what went wrong), **Sessions**, **Moderation**, **Fair play** and **Loadouts**.
 
+**Fair play** lists what the player's game reported, report only. The same finding is folded into one line, with a count and when it was first and last seen.
+
+Lines that came while the player was in a match **with other players** are marked so and listed first. Cheating alone in single-player co-op hurts no one; in a match with others it does.
+
+The checks from 0.5.8:
+- **Known trainer:** the game's code changed where a public cheat table or trainer patches it, named by what it does and whose it is, e.g. "no recoil (FLiNG; +0x94cbd5)". The report lists the DLLs loaded from outside Windows, with a hash of each file, so an injected trainer DLL can be recognised the next time.
+- **Cheat tools:** known cheat tools running beside the game (Cheat Engine, its trainers, CheatEvolution, ALI213's, WeMod, Cheat Happens' MT-X, trainer windows naming the game, DLLs injected into it). Only the names of recognised tools are sent, never a list of the player's programs, and the launcher tells every player once that this happens and why.
+- **Ammo held:** the player's weapon kept the same ammo across 15 shots with nothing refilling it. This catches trainers that write values instead of code.
+- **Teleporting:** the player's own character jumped more than 1,500 game units between two samples (a tenth of a second; running covers about 65) and stayed there. Respawns, new characters and snap-backs aren't counted. A mission may move you once, so it's reported from the second jump in a match.
+- **Value held:** health, the execute meter or gadgets kept by a tool:
+  - **health** put back up right after a hit, three times in a match: the game keeps the health a hit left, and regen waits seconds;
+  - **the execute meter** still full after two executes that use it up;
+  - **gadgets** replaced by a new one of the same kind within half a second of being used, three times; or a gadget group listing the same item twice.
+
+Content unlockers (maps, weapons and DLC unlocked, e.g. SCB Unlocker's `Blacklist_unlock.dll`) are treated as mods and never reported: they have nothing to do with online play. Weapon reports from games older than 0.5.7 are dropped by the server; their weapon check read the wrong objects.
+
 ### Turning it on
 
 The admin UI is served by the coordinator on its own port (127.0.0.2:8701, a loopback address the game server's sandbox can't reach), at a name of its own, and only through Cloudflare.

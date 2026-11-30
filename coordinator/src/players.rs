@@ -880,7 +880,10 @@ impl Coordinator {
 
     /// The add-on's own fair-play reports for a player (their `fair_play` session events of the
     /// last 30 days), newest first: the same check with the same finding is one line, with how
-    /// many times and when first and last. At most [`FAIR_PLAY_SHOWN`] lines.
+    /// many times and when first and last. At most [`FAIR_PLAY_SHOWN`] lines. Each line says how
+    /// many of its reports came while the player was in a match with other players
+    /// (`with_others`, 0.5.8): cheating alone in co-op hurts no one, in a match with others it
+    /// does, so those lines come first.
     pub(crate) async fn fair_play_reports(&self, server: &str, id: i64, now: i64) -> sqlx::Result<Value> {
         let rows: Vec<(i64, i64, String, i64)> = sqlx::query_as(
             "SELECT at, last_at, detail, count FROM session_events
@@ -892,7 +895,20 @@ impl Coordinator {
         .bind(now - crate::sessions::KEEP_FOR)
         .fetch_all(&self.pool)
         .await?;
-        Ok(fold_fair_play(rows))
+        // The player's time in matches that had someone else in them (a minute either side: the
+        // add-on's code check looks as a match gets under way).
+        let shared: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT p.first_at - 60, p.last_at + 60 FROM played_players p
+              WHERE p.server_id = ? AND p.player = ? AND p.last_at >= ?
+                AND EXISTS (SELECT 1 FROM played_players q
+                             WHERE q.server_id = p.server_id AND q.room = p.room AND q.since = p.since AND q.player != p.player)",
+        )
+        .bind(server)
+        .bind(id)
+        .bind(now - crate::sessions::KEEP_FOR)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(fold_fair_play(rows, &shared))
     }
 
     /// The accounts sharing `player`'s identity (theirs too), as (server, id); just theirs
@@ -1166,17 +1182,20 @@ const TIMELINE_MOST: i64 = 800;
 
 /// Folds fair_play events (at, last at, detail JSON, count) into lines: one per check and
 /// finding, newest first.
-fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>) -> Value {
+fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>, shared: &[(i64, i64)]) -> Value {
+    let with_others = |at: i64, last: i64| shared.iter().any(|(from, to)| at <= *to && last >= *from);
     let mut lines: Vec<Value> = Vec::new();
     let mut at_line: HashMap<(String, String), usize> = HashMap::new();
     for (at, last_at, detail, count) in rows {
         let d: Value = serde_json::from_str(&detail).unwrap_or_default();
         let check = d["check"].as_str().unwrap_or("").to_string();
         let finding = d["detail"].as_str().unwrap_or("").to_string();
+        let shared_here = if with_others(at, last_at) { count.max(1) } else { 0 };
         match at_line.get(&(check.clone(), finding.clone())) {
             Some(&i) => {
                 let line = &mut lines[i];
                 line["times"] = json!(line["times"].as_i64().unwrap_or(0) + count.max(1));
+                line["with_others"] = json!(line["with_others"].as_i64().unwrap_or(0) + shared_here);
                 if at < line["first"].as_i64().unwrap_or(i64::MAX) {
                     line["first"] = json!(at);
                 }
@@ -1188,17 +1207,33 @@ fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>) -> Value {
                 at_line.insert((check.clone(), finding.clone()), lines.len());
                 lines.push(json!({
                     "check": check, "detail": finding, "value": d["value"], "wine": d["wine"] == true,
-                    "times": count.max(1), "first": at, "last": last_at,
+                    "times": count.max(1), "first": at, "last": last_at, "with_others": shared_here,
                 }));
             }
         }
     }
+    // Lines with reports from matches with others first, newest first within each.
+    lines.sort_by_key(|l| std::cmp::Reverse((l["with_others"].as_i64().unwrap_or(0) > 0, l["last"].as_i64().unwrap_or(0))));
     json!(lines)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fair_play_lines_say_reports_from_matches_with_others_first() {
+        let code = |at: i64| (at, at, json!({ "check": "code", "detail": "x" }).to_string(), 1);
+        let tools = |at: i64| (at, at, json!({ "check": "tools", "detail": "Cheat Engine" }).to_string(), 1);
+        // Newest first, as the query gives them: tools at 500 (alone), code at 300 (in a shared
+        // match 250..350) and at 100 (alone).
+        let v = fold_fair_play(vec![tools(500), code(300), code(100)], &[(250, 350)]);
+        let lines = v.as_array().unwrap();
+        assert_eq!(lines[0]["check"], "code");
+        assert_eq!((lines[0]["times"].as_i64(), lines[0]["with_others"].as_i64()), (Some(2), Some(1)));
+        assert_eq!((lines[1]["check"].as_str(), lines[1]["with_others"].as_i64()), (Some("tools"), Some(0)));
+        assert_eq!(fold_fair_play(vec![code(1)], &[]).as_array().unwrap()[0]["with_others"], 0);
+    }
 
     #[test]
     fn players_are_cleaned_not_dropped() {
