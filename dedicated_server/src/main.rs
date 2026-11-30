@@ -743,6 +743,10 @@ fn main() -> color_eyre::Result<()> {
     let community_api = config.community_api;
     let friends_mode = config.friends.mode;
     friends_policy::set_mode(friends_mode);
+    privileges::set_unlock_lost(config.content.unlock_lost);
+    if !config.content.unlock_lost {
+        info!(logger, "Lost content packages are not given out ([content] unlock_lost = false)");
+    }
     let federation_config = config.federation.clone();
     let server_id = federation::load_or_create_server_id(Path::new(federation::SERVER_ID_FILE))?;
     federation::init(server_id.clone(), federation_config.enabled());

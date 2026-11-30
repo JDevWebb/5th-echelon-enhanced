@@ -154,6 +154,22 @@ mode = "everyone"   # or "mutual"
 
 Friend requests, blocks and player search work in both modes, in the overlay. See [friends.md](friends.md).
 
+## `[content]`: the game's lost content
+
+```toml
+[content]
+unlock_lost = true   # the default; false: players get none of it
+```
+
+The game's pre-order, DLC and Uplay-reward content came from Ubisoft's servers, and there is no other way to get it now. With `unlock_lost` on, every player gets it when the game signs in:
+
+- **Weapons:** the tactical crossbow (campaign), and the USP45, G36C, MP5-10, ACS-12 and PP-19 in the campaign and in Spies vs Mercs.
+- **Sam Fisher's gear:** the Upper Echelon, 4E Eclipse and Raven suits, the Alpha suit's torso, the Whisper boots, the tactical gloves, the MBS boots, and the gold, amber, white and blue suit lights.
+- **Spies vs Mercs:** the exclusive merc and spy skins (Navy camo).
+- **Missions:** Dead Coast (Kobin) and Billionaire's Yacht (Grim).
+
+Anything earned or bought in play stays as it is, and the in-game money reward isn't given.
+
 ## `[clients]`: refusing outdated launchers and game clients
 
 ```toml

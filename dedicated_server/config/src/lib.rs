@@ -439,6 +439,30 @@ pub struct Config {
     pub role: RoleConfig,
     #[serde(default, skip_serializing_if = "StonesConfig::is_default")]
     pub stones: StonesConfig,
+    #[serde(default, skip_serializing_if = "ContentConfig::is_default")]
+    pub content: ContentConfig,
+}
+
+/// The game's content packages (`[content]`): its pre-order, DLC and Uplay-reward packages
+/// went with Ubisoft's servers, and there is no other way to get them now.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct ContentConfig {
+    /// Every player gets the packages that can't be had in play (weapons, suits, skins, the
+    /// two DLC missions); what is earned or bought in play stays as it is. On by default.
+    pub unlock_lost: bool,
+}
+
+impl Default for ContentConfig {
+    fn default() -> Self {
+        Self { unlock_lost: true }
+    }
+}
+
+impl ContentConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The stone tiers shown beside a player's name (R2): the hours in matches each starts at. The
@@ -783,6 +807,7 @@ impl Default for Config {
             matchmaking: MatchmakingConfig::default(),
             role: RoleConfig::default(),
             stones: StonesConfig::default(),
+            content: ContentConfig::default(),
         }
     }
 }
