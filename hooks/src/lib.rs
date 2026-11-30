@@ -536,31 +536,52 @@ fn init(hmodule: Option<HMODULE>) {
         .unwrap();
 }
 
-/// The game's log's last line, as the DLL unloads: `exiting`, the game closing normally
-/// (`ExitProcess`, which runs DLL detach; a crash or Task Manager ending the game don't), else
-/// the DLL unloaded from a running game. So a log that ends without it ended in a crash or a
-/// kill. Written straight to the file, as tracing can't be used here (see [`deinit`]); under
-/// the loader lock, so nothing but a file append: no threads, nothing that waits on another.
-fn log_closing(exiting: bool) {
+/// Set as the DLL unloads with the process exiting: the game is closing, other threads are
+/// gone, and nothing more is cleaned up.
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Appends one line to the game's log, straight to the file, with the time as the log's other
+/// lines have it: for where tracing can't be used (the DLL unloading, a panic). Nothing but a
+/// file append: no threads, nothing that waits on another.
+fn append_log_line(text: &str) {
     use std::io::Write as _;
 
     use tracing_subscriber::fmt::time::FormatTime as _;
     let Some(path) = LOG_PATH.get() else { return };
     let mut line = String::new();
-    // The time as the log's other lines have it.
     let _ = tracing_subscriber::fmt::time::SystemTime.format_time(&mut tracing_subscriber::fmt::format::Writer::new(&mut line));
-    line.push_str(if exiting {
-        "  INFO hooks: The game is closing (a normal exit)\n"
-    } else {
-        "  INFO hooks: Unloaded from a running game\n"
-    });
+    line.push_str(text);
+    line.push('\n');
     if let Ok(mut file) = File::options().append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
 
+/// The game's log's last line, as the DLL unloads: `exiting`, the game closing normally
+/// (`ExitProcess`, which runs DLL detach; a crash or Task Manager ending the game don't), else
+/// the DLL unloaded from a running game. So a log that ends without it ended in a crash or a
+/// kill. Written straight to the file, as tracing can't be used here (see [`deinit`]); under
+/// the loader lock.
+fn log_closing(exiting: bool) {
+    append_log_line(if exiting {
+        "  INFO hooks: The game is closing (a normal exit)"
+    } else {
+        "  INFO hooks: Unloaded from a running game"
+    });
+}
+
 fn deinit(hmodule: Option<HMODULE>, exiting: bool) {
     log_closing(exiting);
+    if exiting {
+        // The process is exiting: its other threads are already ended (a lock one of them held
+        // is never released) and its code is about to go, so nothing is undone (Microsoft's
+        // advice for DLL_PROCESS_DETACH at process exit). The unhooking, config load and the
+        // rest below ran here before and panicked or hung after "The game is closing" (exit
+        // codes 0x80000003, our panic's int3, and 0xC0000409 / 0xCFFFFFFF; Pepo.0, ObitoUchiha,
+        // FlubbedWolf, Hamartia, Pissmaster_Perry, Ronis; Nov 2026).
+        EXITING.store(true, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     // disable tracing as TLS is already destroyed at this point.
     // No tracing calls/instruments are allowed before this point!!
     let _guard = tracing::dispatcher::set_default(&tracing::dispatcher::Dispatch::none());
@@ -626,8 +647,9 @@ impl Drop for EventWriter<'_> {
 }
 
 fn show_msgbox(msg: &str, caption: &str) {
-    let msg = CString::new(msg).unwrap();
-    let caption = CString::new(caption).unwrap();
+    // Never a panic here (it's called from the panic hook): a NUL in the text is dropped.
+    let msg = CString::new(msg.replace('\0', "")).unwrap_or_default();
+    let caption = CString::new(caption.replace('\0', "")).unwrap_or_default();
     unsafe {
         MessageBoxA(None, PCSTR(msg.as_ptr().cast::<u8>()), PCSTR(caption.as_ptr().cast::<u8>()), MB_OK);
     }
@@ -774,6 +796,14 @@ fn init_log(target_dir: &Path) -> ReconfigurableLogger {
         }
         let msg = format!("{expl}\n{cause}");
 
+        // Straight to the file first: tracing may be off (the DLL unloading) or the panic may be
+        // in it, and the line is what the crash log reader and the admins see.
+        append_log_line(&format!(" ERROR hooks::panic: {}", msg.replace(['\n', '\r'], " | ")));
+        if EXITING.load(std::sync::atomic::Ordering::Relaxed) {
+            // The game is closing anyway: no message box (nothing pumps it now) and no crash.
+            // TerminateProcess, not ExitProcess: this may already be inside ExitProcess's DLL detach.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        }
         tracing::error!("{}", msg);
 
         show_msgbox(&msg, "PANIC");
