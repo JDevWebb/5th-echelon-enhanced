@@ -3380,6 +3380,8 @@ impl ImguiRenderLoop for MyRenderLoop {
     fn render(&mut self, ui: &mut imgui::Ui) {
         // A frame: the freeze watch's sign the game is alive.
         crate::crash::frame();
+        #[cfg(all(feature = "test-commands", not(feature = "patch-free")))]
+        crate::mouse_turn_fix::test::frame();
         self.poll_keys();
         if self.ui_state == UiState::Show {
             self.pad_actions();

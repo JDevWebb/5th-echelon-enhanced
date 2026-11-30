@@ -864,7 +864,10 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
     }
     #[cfg(not(feature = "patch-free"))]
     if config.beta.mouse_turn_per_second {
-        crate::mouse_turn_fix::turn_per_second();
+        crate::mouse_turn_fix::turn_per_second(true);
+    } else if cfg!(feature = "test-commands") {
+        // Test clients measure the mouse with the beta off too (mouse_turn_fix's test).
+        crate::mouse_turn_fix::turn_per_second(false);
     }
     // Host migration, part of every game: a match lobby carries on under a new host, and a
     // party follows its leader into a private match (host_migration.rs; all three parts or none).

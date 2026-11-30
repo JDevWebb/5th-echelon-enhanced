@@ -193,6 +193,18 @@ impl PawnSwitches {
 
 impl pawns::Watcher for PawnSwitches {
     fn sample(&mut self, tables: &pawns::Tables, now: Instant, characters: &[pawns::Sample]) {
+        // The Surface's mouse test (mouse_turn_fix's test): the facing at each sample (65536 a
+        // turn), in or out of a match: the own character's, else every controlled one's.
+        #[cfg(all(feature = "test-commands", not(feature = "patch-free")))]
+        if crate::mouse_turn_fix::test::on() {
+            let own: Vec<&pawns::Sample> = characters.iter().filter(|c| self.own(c)).collect();
+            let shown: Vec<&pawns::Sample> = if own.is_empty() { characters.iter().filter(|c| c.control.is_some()).take(4).collect() } else { own };
+            let line: Vec<String> = shown
+                .iter()
+                .filter_map(|c| c.rotation.map(|(pitch, yaw)| format!("{:#x} {} yaw {yaw} pitch {pitch} speed {:.0}", c.object, c.class, c.ground_speed)))
+                .collect();
+            info!("Mouse test: facing {}", if line.is_empty() { format!("unknown ({} characters)", characters.len()) } else { line.join("; ") });
+        }
         let (state, under_way, _) = rs::current();
         if !under_way {
             self.said = false;
