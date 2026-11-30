@@ -147,6 +147,14 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
                     if let Some(c) = found.get_mut(i) {
                         if let Some((_, main)) = rest.split_once(" is at ") {
                             c.stack = format!("{}; main thread at {}", c.stack, main.trim());
+                            // The drawing thread only waited: the freeze is where the main
+                            // thread was.
+                            if is_idle_wait(&c.place) {
+                                if let Some(place) = main_thread_place(main) {
+                                    c.stack = format!("drawing thread idle at {}; {}", c.place, c.stack);
+                                    c.place = place;
+                                }
+                            }
                         }
                     }
                     freeze = None;
@@ -180,6 +188,39 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
         }
     }
     found
+}
+
+/// Where the thread that draws waits for work, idle: a freeze found there was elsewhere, on the
+/// main thread (the crash review of 1 Dec 2026: DX11's job-pool workers wait at `+0x113582`
+/// and `+0x113222`, `+0x121d491` under Proton; DX9's render thread waits for the main thread at
+/// `+0x3beb02`). Grouped by these, 74 freezes of a month with a dozen causes were one or two
+/// groups.
+pub const IDLE_WAITS: [&str; 4] = [
+    "Blacklist_DX11_game.exe+0x113582",
+    "Blacklist_DX11_game.exe+0x113222",
+    "Blacklist_DX11_game.exe+0x121d491",
+    "Blacklist_game.exe+0x3beb02",
+];
+
+/// Whether a freeze's place is the drawing thread waiting for work ([`IDLE_WAITS`]).
+pub fn is_idle_wait(place: &str) -> bool {
+    IDLE_WAITS.iter().any(|w| w.eq_ignore_ascii_case(place.trim()))
+}
+
+/// The main thread's place at a freeze, from its line's text after "is at " (`X. On the stack:
+/// A, B; callers: C, D`, any part missing): `X` if it's the game's code, else its first caller in
+/// the game's code, else the first such address on its stack.
+pub fn main_thread_place(main: &str) -> Option<String> {
+    let main = main.split_once("; the game was: ").map_or(main, |(m, _)| m);
+    let (at_stack, callers) = main.split_once("; callers: ").unwrap_or((main, ""));
+    let (eip, stack) = at_stack.split_once(". On the stack:").unwrap_or((at_stack, ""));
+    let game = |f: &str| f.to_ascii_lowercase().contains("_game.exe+");
+    let first = |s: &str| s.split([',', ';']).map(str::trim).find(|f| game(f)).map(|f| f.trim_end_matches('.').to_string());
+    let eip = eip.trim();
+    if game(eip) {
+        return Some(eip.to_string());
+    }
+    first(callers).or_else(|| first(stack))
 }
 
 /// What's after `marker` in `line`.
@@ -321,6 +362,34 @@ mod tests {
         assert_eq!(c.signature(), "freeze at Blacklist_DX11_game.exe+0x123456");
         assert!(c.stack.ends_with("; main thread at ntdll.dll+0x7858c. On the stack: ntdll.dll+0x93dc9"));
         assert!(!c.fatal);
+    }
+
+    #[test]
+    fn a_freeze_with_the_drawing_thread_idle_is_where_the_main_thread_was() {
+        let log = "\
+2026-11-22T05:07:21.310000Z ERROR hooks::crash: The game froze: no frame for 10 s; the thread that draws (thread 9388) is at ntdll.dll+0x7837c. On the stack: KERNELBASE.dll+0x1600c8, Blacklist_DX11_game.exe+0x113582, Blacklist_DX11_game.exe+0x1131d0; callers: KERNELBASE.dll+0x160032, Blacklist_DX11_game.exe+0x113582; the game was: in a match
+2026-11-22T05:07:21.312000Z ERROR hooks::crash: The game froze: no frame for 10 s; the main thread (thread 14172) is at Blacklist_DX11_game.exe+0xd74d8. On the stack: Blacklist_DX11_game.exe+0x21ddf38, Blacklist_DX11_game.exe+0xd77fd; callers: Blacklist_DX11_game.exe+0xd77fd
+";
+        let c = crashes(log);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].place, "Blacklist_DX11_game.exe+0xd74d8", "the main thread's own place, in the game's code");
+        assert!(c[0].stack.starts_with("drawing thread idle at Blacklist_DX11_game.exe+0x113582; "));
+        assert_eq!(c[0].signature(), "freeze at Blacklist_DX11_game.exe+0xd74d8");
+        // Main thread in Windows: its first caller in the game's code.
+        assert_eq!(
+            main_thread_place(
+                "ntdll.dll+0xd410. On the stack: kernelbase.dll+0x61ef1, Blacklist_DX11_game.exe+0x48d808; callers: KERNEL32.dll+0x1, Blacklist_DX11_game.exe+0x88d6d0"
+            ),
+            Some("Blacklist_DX11_game.exe+0x88d6d0".into())
+        );
+        // No callers: the stack's.
+        assert_eq!(
+            main_thread_place("ntdll.dll+0xd410. On the stack: kernelbase.dll+0x61ef1, Blacklist_DX11_game.exe+0x48d808"),
+            Some("Blacklist_DX11_game.exe+0x48d808".into())
+        );
+        assert_eq!(main_thread_place("win32u.dll+0x11ac. On the stack: user32.dll+0x1"), None);
+        // A drawing thread that isn't idle keeps its place.
+        assert!(!is_idle_wait("Blacklist_DX11_game.exe+0x2ebf7"));
     }
 
     #[test]

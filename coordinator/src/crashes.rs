@@ -167,9 +167,18 @@ fn valid_place(place: &str) -> bool {
 const BACK_PLAYERS: usize = 2;
 
 /// One event's signature: where (and "freeze at" for a freeze).
+///
+/// A freeze sent before 0.5.8 is named by where the thread that draws was, which is mostly that
+/// thread waiting for work ([`hooks_config::crash_log::IDLE_WAITS`]): such a one is named by the
+/// main thread's place in its stack (`...; main thread at X. On the stack: ...`), as a 0.5.8 game
+/// names it itself, so a month's freezes aren't one group.
 fn signature(d: &Value) -> String {
     let place = d["place"].as_str().unwrap_or("?");
     if d["kind"] == "freeze" {
+        let place = hooks_config::crash_log::is_idle_wait(place)
+            .then(|| joined(&d["stack"], ", "))
+            .and_then(|stack| stack.split_once("main thread at ").and_then(|(_, main)| hooks_config::crash_log::main_thread_place(main)))
+            .unwrap_or_else(|| place.to_string());
         format!("freeze at {place}")
     } else {
         place.to_string()
@@ -574,5 +583,14 @@ mod tests {
     fn a_freeze_is_its_own_group() {
         assert_eq!(signature(&json!({"kind": "exception", "place": "x.exe+0x1"})), "x.exe+0x1");
         assert_eq!(signature(&json!({"kind": "freeze", "place": "x.exe+0x1"})), "freeze at x.exe+0x1");
+        // Sent before 0.5.8: the drawing thread idle, so the main thread's place.
+        let old = json!({"kind": "freeze", "place": "Blacklist_DX11_game.exe+0x113582", "stack": [
+            "KERNELBASE.dll+0x1600c8", "Blacklist_DX11_game.exe+0x113582",
+            "KERNEL32.dll+0x15d30; main thread at ntdll.dll+0x7869c. On the stack: ntdll.dll+0x93a89", "KERNELBASE.dll+0x16bb50", "Blacklist_DX11_game.exe+0x18e18fc"
+        ]});
+        assert_eq!(signature(&old), "freeze at Blacklist_DX11_game.exe+0x18e18fc");
+        // Its main thread nowhere in the game's code (or not in the stack): as it was.
+        let none = json!({"kind": "freeze", "place": "Blacklist_DX11_game.exe+0x113582", "stack": ["x; main thread at ntdll.dll+0x1. On the stack: user32.dll+0x2"]});
+        assert_eq!(signature(&none), "freeze at Blacklist_DX11_game.exe+0x113582");
     }
 }
