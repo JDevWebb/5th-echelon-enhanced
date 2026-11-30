@@ -34,6 +34,8 @@ identity = { path = "../identity" }
 hooks-proc = { path = "hooks-proc" }
 portmap = { path = "../portmap" }
 imgui = { workspace = true }
+# The 75-SP1 from the demo catalogue in the player's own dynamicwin.umd (lost_pistol).
+map_geometry = { path = "../tools/map_geometry" }
 nat_proto = { path = "../nat_proto" }
 rand = { workspace = true }
 region = { workspace = true }

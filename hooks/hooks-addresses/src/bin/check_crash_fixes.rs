@@ -11,6 +11,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hooks_addresses::catalogue;
 use hooks_addresses::chat_relay;
 use hooks_addresses::crash_fixes::async_linker;
 use hooks_addresses::crash_fixes::disruption;
@@ -144,6 +145,10 @@ fn check(path: &Path) -> bool {
             .map_err(|what| format!("{what} wasn't found or didn't match")),
     );
     report("session lock", migration::lock_test(&img).map(|at| format!("test {at:#010x}")));
+    report(
+        "lost-pistol",
+        catalogue::locate(&img).map(|s| format!("XML parse {:#010x}, allocator {:#010x}, free {:#010x}", s.parse, s.alloc_ptr, s.free_ptr)),
+    );
     report(
         "umd-read-fix",
         umd_read::locate(&img).map(|s| {

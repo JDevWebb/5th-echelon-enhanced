@@ -796,6 +796,11 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
         crate::autoclimb::disable_auto_climb();
     }
 
+    // The 75-SP1 back in the item catalogue, from the demo's (see lost_pistol.rs): before the game
+    // loads it.
+    #[cfg(not(feature = "patch-free"))]
+    crate::lost_pistol::add_the_lost_pistol();
+
     // Fixes for the game's own crashes and hangs (see each module).
     #[cfg(not(feature = "patch-free"))]
     if config.disable_crash_fixes {

@@ -1820,6 +1820,7 @@ dependencies = [
  "hwid",
  "identity",
  "imgui",
+ "map_geometry",
  "nat_proto",
  "portmap",
  "rand 0.9.2",

@@ -69,6 +69,8 @@ mod hooks;
 mod host_migration;
 mod load_order_fix;
 mod loadout_chooser;
+#[cfg(not(feature = "patch-free"))]
+mod lost_pistol;
 mod macros;
 mod match_chat;
 mod migrate_lobby;
