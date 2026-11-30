@@ -823,6 +823,9 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
             "load-order-fix",
             "async-linker-fix",
             "migration-fix",
+            "hit-fix",
+            "stimulus-fix",
+            "held-item-fix",
         ]);
         if crate::texture_upload_fix::expected() {
             crate::fix_stats::expect(&["texture-upload-fix"]);
@@ -844,6 +847,7 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
         crate::xaudio_fix::guard_xaudio();
         crate::gear_list_fix::guard_gear_list();
         crate::disruption_fix::guard_disruption();
+        crate::null_guards::guard_nulls();
         crate::texture_upload_fix::guard_texture_uploads();
         // Before load_order_fix: umd_read_fix checks the read-sequence sync's code as the game
         // has it, and load_order_fix then patches two reads inside that sync. Each read the

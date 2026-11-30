@@ -82,6 +82,7 @@ mod mouse_turn_fix;
 mod movement_fix;
 mod net_capture;
 mod net_names;
+mod null_guards;
 mod overlay;
 mod overlay_input;
 mod pad;

@@ -19,6 +19,7 @@ use hooks_addresses::crash_fixes::gear_list;
 use hooks_addresses::crash_fixes::load_order;
 use hooks_addresses::crash_fixes::migration;
 use hooks_addresses::crash_fixes::movement;
+use hooks_addresses::crash_fixes::null_guards;
 use hooks_addresses::crash_fixes::particle;
 use hooks_addresses::crash_fixes::perception;
 use hooks_addresses::crash_fixes::ragdoll;
@@ -115,6 +116,12 @@ fn check(path: &Path) -> bool {
         "disruption-fix",
         disruption::locate(&img).map(|s| format!("lookup {:#010x}, nav-disruption tick {:#010x} (end {:#010x})", s.lookup, s.tick, s.tick_end)),
     );
+    report("hit-fix", null_guards::hit(&img).map(|h| format!("actor test {:#010x}, exit {:#010x}", h.site, h.exit)));
+    report(
+        "stimulus-fix",
+        null_guards::stimulus(&img).map(|s| format!("site {:#010x}, next character {:#010x}", s.site, s.next_character)),
+    );
+    report("held-item-fix", null_guards::held_item(&img).map(|g| format!("getter {g:#010x}")));
     // DirectX 11 only: DirectX 9 uploads its video another way, without this code.
     if path.file_name().is_some_and(|n| n.to_string_lossy().contains("DX11")) {
         report(

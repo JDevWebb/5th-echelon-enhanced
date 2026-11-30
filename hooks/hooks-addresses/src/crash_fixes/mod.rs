@@ -10,6 +10,7 @@ pub mod gear_list;
 pub mod load_order;
 pub mod migration;
 pub mod movement;
+pub mod null_guards;
 pub mod particle;
 pub mod perception;
 pub mod ragdoll;
