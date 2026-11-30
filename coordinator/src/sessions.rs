@@ -155,7 +155,7 @@ fn clean(text: &str, max: usize) -> String {
 
 /// A detail object as sent, its strings cleaned and kept short. An object in it is kept one
 /// level deep (a failed join's `data`), with up to 8 values; a list (here or in that object) of
-/// up to 16 plain values: a match's `rooms`, a witness's `over`, a round's setting changes
+/// up to 32 plain values: a match's `rooms`, a witness's `over`, a round's setting changes
 /// (`changes: {name: [before, after]}`, which came empty before, the gamebox, 2026-11-05).
 fn clean_detail(v: &Value) -> Option<Value> {
     let Value::Object(map) = v else { return None };
@@ -165,7 +165,9 @@ fn clean_detail(v: &Value) -> Option<Value> {
         _ => None,
     };
     let plain_or_list = |v: &Value| match v {
-        Value::Array(items) => Some(Value::Array(items.iter().take(16).filter_map(plain).collect())),
+        // 32: a game's crash fixes are a list of names, 20 of them on DX11 since 0.5.8 (at 16,
+        // umd-read-fix, the 17th, never showed installed or missing).
+        Value::Array(items) => Some(Value::Array(items.iter().take(32).filter_map(plain).collect())),
         _ => plain(v),
     };
     let mut out = serde_json::Map::new();

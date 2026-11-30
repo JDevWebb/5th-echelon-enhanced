@@ -2527,7 +2527,7 @@ impl Misc for MyMisc {
         let reported_after_s = (identity::now() - r.at).max(0);
         let place = printable(&r.place, 120);
         warn!(self.logger, "Crash from {user_id}: {} at {place}{}", r.kind, if r.fatal { " (fatal)" } else { "" });
-        // The coordinator keeps strings of up to 200 characters and lists of up to 16: the
+        // The coordinator keeps strings of up to 200 characters and lists of up to 32 (16 frames are enough here): the
         // stack and callers go as their frames, the registers line as its parts.
         let parts = |text: &str, by: &str| {
             text.split(by)
@@ -2636,8 +2636,9 @@ impl Misc for MyMisc {
         if !within(&CRASH_FIXES, user_id, 1, 60) {
             return Ok(Response::new(misc::CrashFixesResponse {}));
         }
-        // Lists of names (the coordinator keeps lists of plain values, 16 at most).
-        let fixes = r.fixes.iter().take(16);
+        // Lists of names (the coordinator keeps lists of plain values, 32 at most; DX11 has 20
+        // fixes since 0.5.8, and at 16 the last ones never showed, installed or missing).
+        let fixes = r.fixes.iter().take(32);
         let installed: Vec<String> = fixes.clone().filter(|f| f.installed).map(|f| printable(&f.name, 40)).collect();
         let missing: Vec<String> = fixes.clone().filter(|f| !f.installed).map(|f| printable(&f.name, 40)).collect();
         let saves: Vec<String> = fixes.filter(|f| f.saves > 0).map(|f| format!("{}:{}", printable(&f.name, 40), f.saves)).collect();
