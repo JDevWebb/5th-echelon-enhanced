@@ -365,7 +365,24 @@ impl Ui {
                 }
             }
             "update" => self.load_banner(),
-            "beta" => self.load_beta(),
+            // The background check heard of the betas (or Settings showed them): Play's card and
+            // Settings' dot; and Settings' own copy is asked for again, so it shows (and marks
+            // seen) what the check heard, not what it asked earlier (the Surface, 0.5.7: the dot
+            // came for an approval while Settings still said "Your request is in").
+            //
+            // On its own thread: "beta" comes from inside Settings' own build too (the betas it
+            // just showed), with Settings locked, so taking its lock here would wait on itself
+            // (the Surface, 0.5.7: the page froze after a beta change).
+            "beta" | "beta-changed" => {
+                self.spawn_named("beta-refresh", |ui| {
+                    let app = ui.app();
+                    ui.with_page("settings", |p| p.pressed(&app, "beta:refresh"));
+                    if ui.screen() == "settings" {
+                        ui.load_page();
+                    }
+                    ui.load_beta();
+                });
+            }
             "setup-done" => self.check_dialogs(false),
             "checks" => self.reload_play(),
             _ => {}

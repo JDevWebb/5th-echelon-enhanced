@@ -578,6 +578,13 @@ pub fn profile_password(state: tauri::State<Launcher>, name: String) -> String {
 
 /// Runs work in the background, in the activity bar as `title`.
 fn work(app: &tauri::AppHandle, title: &'static str, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    work_then(app, title, f, None);
+}
+
+/// [`work`], then `event` too: "beta" for a beta request's or place's change, so Settings asks
+/// for the betas again (it had asked as the button was pressed, before the change was made: the
+/// Surface, 0.5.7, a request sent showed "Ask to join" again).
+fn work_then(app: &tauri::AppHandle, title: &'static str, f: impl FnOnce() -> Result<String, String> + Send + 'static, event: Option<&'static str>) {
     let activity = app.state::<Launcher>().lock().notices.start_with(notifier(app), title);
     changed(app);
     let app = app.clone();
@@ -589,6 +596,9 @@ fn work(app: &tauri::AppHandle, title: &'static str, f: impl FnOnce() -> Result<
         // The work may have changed uplay.toml (a rename) or the save.
         if let Some(g) = app.state::<Launcher>().lock().game.as_mut() {
             g.reload();
+        }
+        if let Some(event) = event {
+            let _ = tauri::Emitter::emit(&app, event, ());
         }
         let _ = tauri::Emitter::emit(&app, "settings", ());
         changed(&app);
@@ -895,9 +905,12 @@ pub fn beta_status() -> Result<setup::beta::Status, String> {
 
 /// Asks to join `programme`, in the background.
 pub fn beta_ask(app: &tauri::AppHandle, programme: String, answers: setup::beta::Answers) {
-    work(app, "Asking to join the beta", move || {
-        launcher::beta::ask(&programme, &answers).map(|()| "Your request is in: the admins will answer it here.".to_string())
-    });
+    work_then(
+        app,
+        "Asking to join the beta",
+        move || launcher::beta::ask(&programme, &answers).map(|()| "Your request is in: the admins will answer it here.".to_string()),
+        Some("beta-changed"),
+    );
 }
 
 /// A member's feedback on `programme` (BP7), about the build in place, in the background.
@@ -939,13 +952,18 @@ pub fn beta_act(app: &tauri::AppHandle, programme: String, action: &'static str)
         "leave" => "Leaving the beta",
         _ => "Taking the place",
     };
-    work(app, title, move || {
-        launcher::beta::act(&programme, action, 0).map(|()| match action {
-            "withdraw" => "Your request is withdrawn.".to_string(),
-            "leave" => "You've left the beta.".to_string(),
-            _ => "The place is yours: turn on beta mode to play.".to_string(),
-        })
-    });
+    work_then(
+        app,
+        title,
+        move || {
+            launcher::beta::act(&programme, action, 0).map(|()| match action {
+                "withdraw" => "Your request is withdrawn.".to_string(),
+                "leave" => "You've left the beta.".to_string(),
+                _ => "The place is yours: turn on beta mode to play.".to_string(),
+            })
+        },
+        Some("beta-changed"),
+    );
 }
 
 /// Beta mode on: the build fetched and checked, put in, and the beta's test server connected to.
