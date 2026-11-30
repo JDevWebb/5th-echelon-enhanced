@@ -105,10 +105,7 @@ unsafe fn install(base: usize) {
     let body = assemble(stub as u32, release as u32, (apply + HOOK_LEN) as u32, std::ptr::addr_of!(STOPPED) as u32);
     std::ptr::copy_nonoverlapping(body.as_ptr(), stub, body.len());
     std::mem::forget(alloc);
-    let mut patch = [0x90u8; HOOK_LEN];
-    patch[0] = 0xE9;
-    patch[1..5].copy_from_slice(&(stub as u32).wrapping_sub(apply as u32 + 5).to_le_bytes());
-    if !crate::writemem(apply as *mut u8, &patch) {
+    if !patch_in(apply, stub as u32) {
         return;
     }
     crate::fix_stats::installed("xaudio-fix", &[&STOPPED]);
@@ -127,9 +124,66 @@ unsafe fn install(base: usize) {
     }
 }
 
+/// The 5-byte jump to the stub, in front of the function (`E9 rel32`, from the padding's start).
+fn long_jump(padding: u32, stub: u32) -> [u8; 5] {
+    let mut j = [0xE9u8, 0, 0, 0, 0];
+    j[1..].copy_from_slice(&stub.wrapping_sub(padding + 5).to_le_bytes());
+    j
+}
+
+/// `jmp short -7`: from the function's first two bytes back to the padding's jump.
+const SHORT_BACK: [u8; 2] = [0xEB, 0xF9];
+
+/// Whether 5 bytes are a compiler's padding between functions (all `int3`, or all `nop`).
+fn is_padding(bytes: &[u8]) -> bool {
+    bytes.len() == 5 && (bytes.iter().all(|b| *b == 0xCC) || bytes.iter().all(|b| *b == 0x90))
+}
+
+/// Points the function at the stub while XAudio2's audio thread may be running it.
+///
+/// The hot-patch way when the 5 bytes before the function are padding, as in Microsoft's DLLs
+/// built for it: the long jump goes in the padding (nothing runs there), then the function's
+/// `mov edi,edi` becomes `jmp short` back to it in one 2-byte aligned store, which no thread can
+/// see half-written. Else the 5 bytes at the start are written as before. 0.5.6 wrote those 5
+/// with the page made non-executable for a moment, which took the audio thread down on the same
+/// page (`xaudio2.dll+0x3d840`); `writemem` keeps it executable now.
+unsafe fn patch_in(apply: usize, stub: u32) -> bool {
+    let padding = apply - 5;
+    let before = crate::crash::readable(padding, 5).then(|| std::slice::from_raw_parts(padding as *const u8, 5).to_vec());
+    if before.as_deref().is_some_and(is_padding) && apply % 2 == 0 {
+        if !crate::writemem(padding as *mut u8, &long_jump(padding as u32, stub)) {
+            return false;
+        }
+        crate::code_check::ours(apply, 2);
+        let Ok(_guard) = region::protect_with_handle(apply as *const u8, 2, region::Protection::READ_WRITE_EXECUTE) else {
+            warn!("xaudio-fix: couldn't make the function writable -> skipped");
+            return false;
+        };
+        (apply as *mut u16).write_volatile(u16::from_le_bytes(SHORT_BACK));
+        return true;
+    }
+    let mut patch = [0x90u8; HOOK_LEN];
+    patch[..5].copy_from_slice(&long_jump(apply as u32, stub));
+    crate::writemem(apply as *mut u8, &patch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hot_patch_jumps_land_on_the_stub() {
+        let (apply, stub) = (0x2003_da50u32, 0x1000_0000u32);
+        let padding = apply - 5;
+        let j = long_jump(padding, stub);
+        let r = u32::from_le_bytes(j[1..].try_into().unwrap());
+        assert_eq!(padding.wrapping_add(5).wrapping_add(r), stub);
+        // jmp short -7 from apply lands on the padding: apply + 2 - 7.
+        assert_eq!(SHORT_BACK[0], 0xEB);
+        assert_eq!((apply + 2).wrapping_add(SHORT_BACK[1] as i8 as i32 as u32), padding);
+        assert!(is_padding(&[0xCC; 5]) && is_padding(&[0x90; 5]));
+        assert!(!is_padding(&[0xCC, 0xCC, 0xC3, 0xCC, 0xCC]));
+    }
 
     #[test]
     fn the_stub_releases_an_operation_with_no_target_and_runs_the_rest() {

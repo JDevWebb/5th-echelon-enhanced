@@ -115,15 +115,29 @@ mod xaudio_fix;
 
 use macros::fatal_error;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn FlushInstructionCache(process: isize, base: *const c_void, size: usize) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn TerminateProcess(process: isize, code: u32) -> i32;
+}
+
 /// Writes `data` over the game's memory at `ptr`; whether it could (R7: when the page can't
 /// be made writable nothing is written, and callers mustn't say their change is in).
+///
+/// The page stays executable while it's written: most writes are to the game's code while its
+/// threads run, and a page made read-write only (no execute) faults any thread that runs code
+/// on it in that moment, under DEP. That was `xaudio2.dll+0x3d840` (Granite and adem, 0.5.6, 8-9
+/// s after start): xaudio-fix's write to `+0x3da50` took XAudio2's own audio thread down on the
+/// same page.
 #[must_use]
 unsafe fn writemem(ptr: *mut u8, data: &[u8]) -> bool {
     // Our own change to the game's code: the code check (F8) never reports it.
     code_check::ours(ptr as usize, data.len());
-    match region::protect_with_handle(ptr, data.len(), region::Protection::READ_WRITE) {
+    match region::protect_with_handle(ptr, data.len(), region::Protection::READ_WRITE_EXECUTE) {
         Ok(_handle) => {
             std::ptr::copy(data.as_ptr(), ptr, data.len());
+            FlushInstructionCache(GetCurrentProcess(), ptr as *const c_void, data.len());
             true
         }
         Err(e) => {
