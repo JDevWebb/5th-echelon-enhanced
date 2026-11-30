@@ -50,7 +50,7 @@ pub unsafe fn disable_negative_mouse_acceleration() {
     // Fusion Fix's own fix NOPs the clamp, so its bounds (ours) are never used.
     if crate::community::folder().is_some_and(hooks_config::fusion_fix::removes_mouse_accel) {
         info!(
-            "mouse-accel-fix: Fusion Fix's DisableNegativeMouseAcceleration is on and removes the clamp itself -> skipped (set it to 0 in SplinterCellBlacklist.FusionFix.ini to use this fix)"
+            "mouse-accel-fix: Fusion Fix's DisableNegativeMouseAcceleration is on and removes the clamp itself -> skipped (set it to 0 in its .ini, SplinterCellBlacklist.FusionFix.ini or the older FusionMod.ini, to use this fix)"
         );
         return;
     }

@@ -8,19 +8,26 @@
 //! An ASI loader loads `SplinterCellBlacklist.FusionFix.asi` from the game's folder or its
 //! `scripts\` or `plugins\` folder, and Fusion Fix reads the `.ini` of the same name beside it.
 //! A missing key counts as on (Fusion Fix's own default).
+//!
+//! Its older releases are `SplinterCellBlacklist.FusionMod.asi`, and find the game's code by its
+//! bytes the same way: with our patches in first they crashed at start too (FlubbedWolf, 0.5.5,
+//! `FusionMod.asi+0x21c7c` reading 0, 3 s after start, twice). Either name counts as Fusion Fix.
 
 use std::path::Path;
 use std::path::PathBuf;
 
 const NAME: &str = "SplinterCellBlacklist.FusionFix";
+/// Its older name.
+const OLD_NAME: &str = "SplinterCellBlacklist.FusionMod";
 const SECTION: &str = "MAIN";
 const KEY: &str = "DisableNegativeMouseAcceleration";
 
-/// The installed Fusion Fix's `.asi`, if there is one in the folders an ASI loader looks in.
+/// The installed Fusion Fix's `.asi` (or its older FusionMod's), if there is one in the folders
+/// an ASI loader looks in.
 pub fn installed(game_dir: &Path) -> Option<PathBuf> {
     [game_dir.to_path_buf(), game_dir.join("scripts"), game_dir.join("plugins")]
         .into_iter()
-        .map(|dir| dir.join(format!("{NAME}.asi")))
+        .flat_map(|dir| [NAME, OLD_NAME].map(|name| dir.join(format!("{name}.asi"))))
         .find(|asi| asi.is_file())
 }
 
@@ -123,6 +130,20 @@ mod tests {
         // Switched off in the .ini beside it: ours can do it.
         std::fs::write(dir.join("scripts").join(format!("{NAME}.ini")), "[MAIN]\nDisableNegativeMouseAcceleration = 0\n").unwrap();
         assert!(!removes_mouse_accel(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_older_fusion_mod_counts_too() {
+        let dir = std::env::temp_dir().join(format!("fusion-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        assert!(installed(&dir).is_none());
+        std::fs::write(dir.join("plugins").join(format!("{OLD_NAME}.asi")), b"").unwrap();
+        assert_eq!(installed(&dir), Some(dir.join("plugins").join(format!("{OLD_NAME}.asi"))));
+        assert!(any_on(&dir, &MOUSE_ACCEL_KEYS), "no .ini: on");
+        std::fs::write(dir.join("plugins").join(format!("{OLD_NAME}.ini")), "[MAIN]\nDisableNegativeMouseAcceleration = 0\n").unwrap();
+        assert!(!removes_mouse_accel(&dir), "its .ini is read");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
