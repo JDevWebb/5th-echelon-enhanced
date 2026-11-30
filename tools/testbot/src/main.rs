@@ -3823,20 +3823,22 @@ async fn cross_relay(ctx: &mut Ctx, relay: IpAddr) -> Result<()> {
 /// reaches this machine, not the relay), a tunnel at the relay opened with the relay pass that
 /// sign-in gave, the game's sign-in and secure service through the tunnel to the matchmaking
 /// server, and the game's registration at the relay's helper through it, relayed.
-async fn relay_sign_in(ctx: &mut Ctx, relay: IpAddr) -> Result<()> {
+async fn relay_sign_in(ctx: &mut Ctx, relay: IpAddr, relay_name: Option<&str>) -> Result<()> {
     ctx.n += 1;
     let name = format!("Faraway{}_{}", ctx.run, ctx.n);
     Bot::register(ctx.server, &name, PASSWORD).await?;
-    // The relay's Caddy on port 80, as the launcher reaches it by the relay's name.
+    // The relay's Caddy, as the launcher reaches it by the relay's name: HTTPS on 443 for a real
+    // relay named so (the test network), else plain port 80 (relay-test's).
+    let named = relay_name.filter(|n| n.parse::<IpAddr>().is_err());
     let mm = testbot::bot::target(ctx.server);
     testbot::bot::set_target(
         relay,
         testbot::bot::Target {
-            host: relay.to_string(),
+            host: named.map_or_else(|| relay.to_string(), str::to_string),
             api: 80,
             auth: testbot::bot::AUTH_PORT,
             nat: nat_proto::DEFAULT_PORT,
-            api_tls: None,
+            api_tls: named.map(|_| 443),
             identity_required: mm.identity_required,
         },
     );
@@ -3846,7 +3848,8 @@ async fn relay_sign_in(ctx: &mut Ctx, relay: IpAddr) -> Result<()> {
     ensure!(signed_in.relay_pass.len() >= 68, "the sign-in through the relay gave no relay pass");
     let key = testbot::bot::session_key(&name);
     let (_, proof) = testbot::bot::pass_message(&name, &signed_in.relay_pass, Some(&key)).ok_or_else(|| eyre!("an unreadable relay pass"))?;
-    let tunnel = testbot::bot::open_tunnel(&format!("ws://{relay}/tunnel"), &proof).await?;
+    let tunnel_url = named.map_or_else(|| format!("ws://{relay}/tunnel"), |n| format!("wss://{n}/tunnel"));
+    let tunnel = testbot::bot::open_tunnel(&tunnel_url, &proof).await?;
     let pass = signed_in.relay_pass.clone();
     let mut bot = testbot::bot::Bot::login_with(api, signed_in, &name, PASSWORD, tunnel.login, tunnel.secure)
         .await
@@ -5147,7 +5150,7 @@ async fn run() -> Result<()> {
                     _ => Err(eyre!("cross-relay-forward needs --other <a relay> --third <another relay>")),
                 },
                 "relay-sign-in" => match other {
-                    Some(relay) => relay_sign_in(&mut ctx, relay).await,
+                    Some(relay) => relay_sign_in(&mut ctx, relay, other_host.as_deref()).await,
                     None => Err(eyre!("relay-sign-in needs --other <the relay, behind its Caddy>")),
                 },
                 "cross-relay-direct-host" => match (other, third) {

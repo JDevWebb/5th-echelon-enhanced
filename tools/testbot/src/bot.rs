@@ -1874,7 +1874,20 @@ pub async fn open_tunnel(url: &str, proof: &[u8]) -> Result<Tunnel> {
     use futures_util::StreamExt;
     use nat_proto::tunnel;
     use tokio_tungstenite::tungstenite::Message as Ws;
-    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let (ws, _) = if url.starts_with("wss://") {
+        // A real relay's Caddy (the test network): TLS with the usual web roots, as the add-on.
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tls = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(config));
+        tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(tls)).await?
+    } else {
+        tokio_tungstenite::connect_async(url).await?
+    };
     let (mut sink, mut stream) = ws.split();
     sink.send(Ws::Binary(tunnel::frame(tunnel::AUTH, proof).into())).await?;
     let mut socks = Vec::new();
