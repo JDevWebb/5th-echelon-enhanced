@@ -550,7 +550,7 @@ fn write_prefs(d: &Docs, which: Prefs) {
     };
     let now = identity::now();
     let text = format!(
-        "game_dir = {:?}\ndirectory = {directory:?}\ndiagnostics_asked = {diagnostics}\nlog_excerpt_told = true\nwhats_new_seen = \"9.9.9\"\noptions_asked = [{options}]\nfeedback_off = false\n\n[[recent_servers]]\naddress = \"192.168.1.20\"\nname = \"LAN party\"\nlast_used = {}\n",
+        "game_dir = {:?}\ndirectory = {directory:?}\ndiagnostics_asked = {diagnostics}\nlog_excerpt_told = true\ntool_scan_told = true\nwhats_new_seen = \"9.9.9\"\noptions_asked = [{options}]\nfeedback_off = false\n\n[[recent_servers]]\naddress = \"192.168.1.20\"\nname = \"LAN party\"\nlast_used = {}\n",
         game.to_string_lossy(),
         now - 3 * 86_400,
     );

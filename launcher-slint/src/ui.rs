@@ -1200,6 +1200,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
     result
 }
 
+/// Every player, once (0.5.8): the fair-play check for cheat tools, what it looks at and why.
+pub const TOOL_SCAN_NOTICE: &str = "Fair play: while Blacklist runs, the game now looks for known cheat tools running beside it (Cheat Engine, game trainers) and tells the admins only the names of the ones it finds, never a list of your programs. Why: some trainers change the game's memory from outside it, and that can't be seen any other way. Most of the cheating on our servers came from these tools.";
+
 /// At start, once: a player who agreed to the diagnostics before 0.4.3 is told what they now
 /// include (not asked again).
 fn told_once(ui: &Arc<Ui>) {
@@ -1208,6 +1211,9 @@ fn told_once(ui: &Arc<Ui>) {
         inner.notices.info(
             "New in the game's diagnostics: when something goes wrong, the server can ask for the 15 minutes of the game's log before it (at most once an hour, never the whole log, private details hidden). Settings › Feedback turns the diagnostics off.",
         );
+    }
+    if inner.game.is_some() && Prefs::tell_tool_scan() {
+        inner.notices.info(TOOL_SCAN_NOTICE);
     }
 }
 

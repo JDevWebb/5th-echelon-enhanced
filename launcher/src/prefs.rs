@@ -173,6 +173,9 @@ pub struct Prefs {
     /// problem (from 0.4.3): told once, or asked with that wording.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     log_excerpt_told: bool,
+    /// The player was told the game looks for known cheat tools while it runs (0.5.8).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tool_scan_told: bool,
     /// The new game options the player chose about (new_options.rs), by their ids: before
     /// 0.5.0, for every game folder at once. Now each game folder notes its own; this list was
     /// moved onto the folder in use when 0.5.0 first ran (`options_asked_moved`).
@@ -467,6 +470,17 @@ impl Prefs {
             return false;
         }
         prefs.log_excerpt_told = true;
+        prefs.save();
+        true
+    }
+
+    /// Whether the player still has to be told about the cheat-tool check (0.5.8); noted as told.
+    pub fn tell_tool_scan() -> bool {
+        let mut prefs = Self::load();
+        if prefs.tool_scan_told {
+            return false;
+        }
+        prefs.tool_scan_told = true;
         prefs.save();
         true
     }

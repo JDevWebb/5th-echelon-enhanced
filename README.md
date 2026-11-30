@@ -38,7 +38,7 @@
 <tr><td><b>Friends</b></td><td>Friends-only lists and invites, joining a friend's game without an invite, blocking, player search, and chat</td></tr>
 <tr><td><b>Internet play</b></td><td>No VPN or port forwarding: the server tells your game its public address, and relays matches when a router can't be reached</td></tr>
 <tr><td><b>Your account</b></td><td>No password to remember: your launcher's identity finds your account, from any PC</td></tr>
-<tr><td><b>Fair play</b></td><td>Bans that hold for the PC, report-only checks on the game's clock, code and files, other players' games noticing impossible movement, and match recordings the admins can replay when you report a player</td></tr>
+<tr><td><b>Fair play</b></td><td>Bans that hold for the PC, report-only checks on the game's clock, code and files (naming known cheat tables and trainers by what they patch), known cheat tools running beside the game (only the names of tools it recognises are sent, never a list of your programs), other players' games noticing impossible movement, and match recordings the admins can replay when you report a player</td></tr>
 <tr><td><b>Security</b></td><td>Sign-ins never travel unencrypted; your account gets its own random password; the launcher and the servers install only releases signed with the release key, and the servers update themselves</td></tr>
 </table>
 
