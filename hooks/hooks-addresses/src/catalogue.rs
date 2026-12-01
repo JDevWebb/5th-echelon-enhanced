@@ -82,6 +82,11 @@ const ENTRIES: [(&str, &str); 2] = [("Pistol_CZ75", "Pistol_USP45"), ("ADV_Spy_P
 /// The demo's package for it, and the one it gets.
 const DEMO_PACKAGE: &str = "DlcID=\"e75Sp1PistolSPMPSpies\"";
 const PACKAGE: &str = "DlcID=\"eUSP45HandgunSPMPSpies\"";
+/// The spy 75-SP1's menu bars (`Damage`, `Range`, `Accuracy`, `Handling`): the demo catalogue
+/// gives it the campaign 75-SP1's (0.25, 0.3, 0.5, 0.5), below every other spy pistol, while its
+/// weapon archetype (`ADV_Spy_Pistol_CZ75`'s `m_fDisplay…`) says these. The bars only; what the
+/// weapon does comes from the archetype either way.
+const SPY_BARS: (&str, [(&str, &str); 4]) = ("ADV_Spy_Pistol_CZ75", [("Damage", "0.4"), ("Range", "0.75"), ("Accuracy", "0.85"), ("Handling", "0.85")]);
 /// How far into a text the catalogue's root must start (its BOM and `<?xml ...?>` first).
 pub const ROOT_WITHIN: usize = 256;
 
@@ -125,9 +130,29 @@ pub fn entries_from(source: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             let mut out = element[..at].to_vec();
             out.extend_from_slice(PACKAGE.as_bytes());
             out.extend_from_slice(&element[at + DEMO_PACKAGE.len()..]);
+            if *name == SPY_BARS.0 {
+                for (attribute, value) in SPY_BARS.1 {
+                    out = with_attribute(&out, attribute, value);
+                }
+            }
             Ok(out)
         })
         .collect()
+}
+
+/// `element` with its start tag's `attribute` set to `value`; as it was when the tag hasn't it.
+fn with_attribute(element: &[u8], attribute: &str, value: &str) -> Vec<u8> {
+    let tag_end = find(element, b">", 0).unwrap_or(element.len());
+    let key = format!(" {attribute}=\"");
+    let Some(at) = find(&element[..tag_end], key.as_bytes(), 0) else {
+        return element.to_vec();
+    };
+    let start = at + key.len();
+    let Some(len) = find(&element[start..tag_end], b"\"", 0) else { return element.to_vec() };
+    let mut out = element[..start].to_vec();
+    out.extend_from_slice(value.as_bytes());
+    out.extend_from_slice(&element[start + len..]);
+    out
 }
 
 /// `live` (the catalogue the game loads) with the entries, each after its USP45; `None` when it
@@ -216,7 +241,10 @@ mod text_tests {
             "<PurchaseConfig x=\"1\"> {} {} {} </PurchaseConfig>",
             weapon("Pistol_USP45", "", "<Attachment NetName=\"Pistol_USP45.A\" />"),
             weapon("Pistol_CZ75", p, "<Attachment NetName=\"Pistol_CZ75.Optic\" />"),
-            weapon("ADV_Spy_Pistol_CZ75", p, "")
+            format!(
+                "<Weapon Cost=\"0\" {p} NetName=\"ADV_Spy_Pistol_CZ75\" Damage=\"0.25\" Range=\"0.3\" Accuracy=\"0.5\" Handling=\"0.5\" \
+                 CartridgeCapacity=\"16\"><Attachment NetName=\"x\" Damage=\"9\" /></Weapon>"
+            )
         )
     }
 
@@ -251,6 +279,20 @@ mod text_tests {
             assert!(e.contains(PACKAGE) && !e.contains(DEMO_PACKAGE), "{e}");
         }
         assert!(entries_from(b"<Weapon NetName=\"Pistol_CZ75\"></Weapon>").is_err(), "not the demo's package");
+    }
+
+    #[test]
+    fn the_spy_one_gets_its_archetypes_bars() {
+        let entries = entries_from(demo().as_bytes()).unwrap();
+        let spy = String::from_utf8(entries[1].clone()).unwrap();
+        assert!(
+            spy.contains(" Damage=\"0.4\" Range=\"0.75\" Accuracy=\"0.85\" Handling=\"0.85\" CartridgeCapacity=\"16\""),
+            "{spy}"
+        );
+        assert!(spy.contains("<Attachment NetName=\"x\" Damage=\"9\" />"), "only the weapon's own tag: {spy}");
+        // Sam's keeps the demo's.
+        assert!(!String::from_utf8(entries[0].clone()).unwrap().contains("0.85"));
+        assert_eq!(with_attribute(b"<Weapon A=\"1\">", "Damage", "2"), b"<Weapon A=\"1\">", "no such attribute");
     }
 
     #[test]
