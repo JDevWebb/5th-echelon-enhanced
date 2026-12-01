@@ -143,16 +143,47 @@ fn get(server: &str, port: u16, path: &str, timeout: Duration) -> Option<String>
     if !crate::net::valid_host(host) {
         return None;
     }
-    let addr: SocketAddr = (host, port).to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let what = format!("GET {path} (port {port})");
+    match try_get(host, port, path, timeout) {
+        Ok(body) => {
+            crate::net_log::answered(&what, host);
+            Some(body)
+        }
+        Err(why) => {
+            crate::net_log::failed(&what, host, &why);
+            None
+        }
+    }
+}
+
+/// [`get`], with why it failed.
+fn try_get(host: &str, port: u16, path: &str, timeout: Duration) -> Result<String, String> {
+    let addr: SocketAddr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("doesn't resolve ({e})"))?
+        .find(SocketAddr::is_ipv4)
+        .ok_or("no IPv4 address")?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("connecting to {addr}: {e}"))?;
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     // The Host header lets a reverse proxy route by name.
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).ok()?;
+    stream.write_all(request.as_bytes()).map_err(|e| format!("sending to {addr}: {e}"))?;
     let mut response = Vec::new();
-    stream.take(64 * 1024).read_to_end(&mut response).ok()?;
-    response_body(&response)
+    stream.take(64 * 1024).read_to_end(&mut response).map_err(|e| format!("reading from {addr}: {e}"))?;
+    response_body(&response).ok_or_else(|| {
+        let status = String::from_utf8_lossy(&response[..response.len().min(200)])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if status.is_empty() {
+            format!("{addr} closed the connection without an answer")
+        } else {
+            format!("{addr} answered \"{status}\"")
+        }
+    })
 }
 
 #[cfg(test)]

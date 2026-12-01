@@ -15,7 +15,7 @@ use super::Error;
 /// the server's answer.
 pub(super) async fn login(api_url: &str, username: &str, password: &str) -> Result<(tonic::transport::Channel, server_api::users::LoginResponse), Error> {
     super::sign_in_gate::gated(api_url, username, password, async {
-        let channel = super::endpoint(api_url)?.connect().await.map_err(|_| Error::ConnectionFailed)?;
+        let channel = super::connect(api_url).await?;
         let resp = UsersClient::new(channel.clone())
             .login(LoginRequest {
                 username: username.to_string(),
@@ -78,9 +78,7 @@ pub async fn test_login(api_url: String, username: &str, password: &str) -> Resu
 /// the account is linked at once and its name reserved across servers
 /// sharing friends.
 pub async fn register(api_url: String, username: &str, password: &str, identity: Option<(&identity::Identity, &str)>) -> Result<(), Error> {
-    let Ok(mut client) = super::endpoint(&api_url)?.connect().await.map(UsersClient::new) else {
-        return Err(Error::ConnectionFailed);
-    };
+    let mut client = UsersClient::new(super::connect(&api_url).await?);
     let time = identity::now();
     let (global_id, signature) = identity.map_or_else(Default::default, |(id, host)| (id.global_id(), id.sign_link(host, username, time)));
     let host = identity.map(|(_, host)| identity::host_key(host)).unwrap_or_default();
@@ -159,9 +157,7 @@ pub async fn identity_login(api_url: String, identity: &identity::Identity, host
 }
 
 async fn identity_login_now(api_url: &str, identity: &identity::Identity, host: &str, new_password: &str) -> Result<Option<String>, Error> {
-    let Ok(mut client) = super::endpoint(api_url)?.connect().await.map(UsersClient::new) else {
-        return Err(Error::ConnectionFailed);
-    };
+    let mut client = UsersClient::new(super::connect(api_url).await?);
     let time = identity::now();
     let request = server_api::users::KeyLoginRequest {
         username: String::new(),
@@ -213,7 +209,7 @@ pub async fn sign_in(api_url: String, username: &str, password: &str) -> Result<
 /// The signed-in player's friends, requests and friends on other servers
 /// sharing friends. A token the server no longer takes is `InvalidPassword`.
 pub async fn relationships(api_url: String, token: &str) -> Result<server_api::friends::RelationshipsResponse, Error> {
-    let channel = super::endpoint(&api_url)?.connect().await.map_err(|_| Error::ConnectionFailed)?;
+    let channel = super::connect(&api_url).await?;
     let mut client = server_api::friends::friends_client::FriendsClient::new(channel);
     let mut request = tonic::Request::new(server_api::friends::RelationshipsRequest {});
     let token = tonic::metadata::MetadataValue::try_from(token).map_err(|_| Error::InvalidPassword)?;
@@ -236,7 +232,7 @@ async fn friends_client(
     ),
     Error,
 > {
-    let channel = super::endpoint(api_url)?.connect().await.map_err(|_| Error::ConnectionFailed)?;
+    let channel = super::connect(api_url).await?;
     let token = tonic::metadata::MetadataValue::try_from(token).map_err(|_| Error::InvalidPassword)?;
     Ok((server_api::friends::friends_client::FriendsClient::new(channel), token))
 }
@@ -421,9 +417,7 @@ pub async fn send_report(
 
 /// Whether `name` is free for a new account on the server (`NameAvailable`): its answer, and why.
 pub async fn name_available(api_url: String, name: &str) -> Result<(server_api::users::name_available_response::Answer, String), Error> {
-    let Ok(mut client) = super::endpoint(&api_url)?.connect().await.map(UsersClient::new) else {
-        return Err(Error::ConnectionFailed);
-    };
+    let mut client = UsersClient::new(super::connect(&api_url).await?);
     let answer = client.name_available(server_api::users::NameRequest { name: name.to_string() }).await?.into_inner();
     Ok((answer.answer(), answer.reason))
 }
@@ -584,7 +578,7 @@ fn chat_error(status: tonic::Status) -> Error {
 
 impl ChatApi {
     pub async fn connect(api_url: &str, token: &str) -> Result<Self, Error> {
-        let channel = super::endpoint(api_url)?.connect().await.map_err(|_| Error::ConnectionFailed)?;
+        let channel = super::connect(api_url).await?;
         let token = tonic::metadata::MetadataValue::try_from(token).map_err(|_| Error::InvalidPassword)?;
         Ok(Self {
             client: server_api::chat::chat_client::ChatClient::new(channel),

@@ -128,7 +128,12 @@ fn why_not_at(server: &str, account: &str, secret: &str, now: Instant) -> Option
         }
         if let (n, Some(until)) = h.connection {
             if until > now {
-                return Some(format!("Couldn't reach the server ({n} times); trying again in {} s", left(until).as_secs().max(1)));
+                // The last cause, so a player's screenshot says it too ("timed out", a certificate).
+                let why = setup::net_log::last("Sign-in", setup::net_log::host_of(server))
+                    .or_else(|| setup::net_log::last("API connection", setup::net_log::host_of(server)))
+                    .map(|why| format!(": {}", why.chars().take(160).collect::<String>()))
+                    .unwrap_or_default();
+                return Some(format!("Couldn't reach the server ({n} times{why}); trying again in {} s", left(until).as_secs().max(1)));
             }
         }
     }
@@ -197,9 +202,21 @@ pub async fn gated<T>(server: &str, account: &str, secret: &str, sign_in: impl s
         return Err(super::Error::Held(why));
     }
     let result = sign_in.await;
+    let host = setup::net_log::host_of(server);
     match &result {
-        Ok(_) => record(server, account, secret, None),
-        Err(e) => record(server, account, secret, Some(&Failure::of(e))),
+        Ok(_) => {
+            setup::net_log::answered("Sign-in", host);
+            record(server, account, secret, None);
+        }
+        Err(e) => {
+            // The server's own answer (a connection that failed is logged where it failed).
+            match e {
+                super::Error::ConnectionFailed => {}
+                super::Error::Rpc(status) => setup::net_log::failed("Sign-in", host, &format!("{:?}: {}", status.code(), status.message())),
+                e => setup::net_log::failed("Sign-in", host, &e.to_string()),
+            }
+            record(server, account, secret, Some(&Failure::of(e)));
+        }
     }
     result
 }

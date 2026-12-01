@@ -180,6 +180,25 @@ pub fn endpoint(url: &str) -> Result<tonic::transport::Endpoint, Error> {
     Ok(endpoint)
 }
 
+/// A connection to the API at `url` ([`endpoint`]: through the relay when its sign-in goes that
+/// way). A failure is logged with its whole cause and the addresses the name resolves to here
+/// (`setup::net_log`): "Connection failed" alone can't tell a refused connection from a
+/// certificate the launcher doesn't trust or a DNS that answers with another machine.
+pub async fn connect(url: &str) -> Result<tonic::transport::Channel, Error> {
+    let via = api_via(url).map(|relay| format!("https://{relay}/"));
+    let host = setup::net_log::host_of(via.as_deref().unwrap_or(url)).to_string();
+    match endpoint(url)?.connect().await {
+        Ok(channel) => {
+            setup::net_log::answered("API connection", &host);
+            Ok(channel)
+        }
+        Err(e) => {
+            setup::net_log::failed("API connection", &host, &setup::net_log::chain(&e));
+            Err(Error::ConnectionFailed)
+        }
+    }
+}
+
 /// Tests the connection to the configuration server.
 ///
 /// This function sends a GET request to the `GetOnlineConfig` endpoint of the
@@ -248,7 +267,23 @@ pub async fn server_info_tls(host: &str, port: u16) -> Option<setup::server_info
         format!("https://{host}:{port}/api/info")
     };
     let client = reqwest::Client::builder().timeout(INFO_TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().ok()?;
-    let mut resp = client.get(url).header("accept", "application/json").send().await.ok()?.error_for_status().ok()?;
+    let sent = client
+        .get(url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    let what = format!("GET /api/info (HTTPS, port {port})");
+    let mut resp = match sent {
+        Ok(resp) => {
+            setup::net_log::answered(&what, host);
+            resp
+        }
+        Err(e) => {
+            setup::net_log::failed(&what, host, &setup::net_log::chain(&e));
+            return None;
+        }
+    };
     let mut body = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
         if body.len() + chunk.len() > 64 * 1024 {
@@ -271,7 +306,23 @@ pub fn news(profile: &setup::config::Profile, timeout: std::time::Duration) -> V
     let Ok(url) = api.join("/api/news") else { return Vec::new() };
     let fetch = async move {
         let client = reqwest::Client::builder().timeout(timeout).redirect(reqwest::redirect::Policy::none()).build().ok()?;
-        let mut resp = client.get(url).header("accept", "application/json").send().await.ok()?.error_for_status().ok()?;
+        let host = url.host_str().unwrap_or_default().to_string();
+        let mut resp = match client
+            .get(url)
+            .header("accept", "application/json")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Ok(resp) => {
+                setup::net_log::answered("GET /api/news (HTTPS)", &host);
+                resp
+            }
+            Err(e) => {
+                setup::net_log::failed("GET /api/news (HTTPS)", &host, &setup::net_log::chain(&e));
+                return None;
+            }
+        };
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.ok()? {
             if body.len() + chunk.len() > 64 * 1024 {
@@ -294,8 +345,12 @@ pub async fn is_coordinator(url: &str) -> bool {
     else {
         return false;
     };
-    let Ok(resp) = client.get(format!("{}/v1/info", url.trim_end_matches('/'))).send().await else {
-        return false;
+    let resp = match client.get(format!("{}/v1/info", url.trim_end_matches('/'))).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            setup::net_log::failed("Network check (GET /v1/info)", setup::net_log::host_of(url), &setup::net_log::chain(&e));
+            return false;
+        }
     };
     if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > 64 * 1024) {
         return false;
@@ -371,7 +426,13 @@ pub async fn server_directory(coordinator: &str) -> Result<Browsed, String> {
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let dir = setup::app_data_dir();
-    let (servers, note, rollout, network_maintenance) = match fetch_directory(coordinator).await {
+    let fetched = fetch_directory(coordinator).await;
+    let host = setup::net_log::host_of(coordinator).to_string();
+    match &fetched {
+        Ok(_) => setup::net_log::answered("Server directory", &host),
+        Err(e) => setup::net_log::failed("Server directory", &host, e),
+    }
+    let (servers, note, rollout, network_maintenance) = match fetched {
         Ok(Listed {
             mut servers,
             rollout,
@@ -390,7 +451,7 @@ pub async fn server_directory(coordinator: &str) -> Result<Browsed, String> {
         }
         Err(e) => match setup::directory::fallback(dir.as_deref(), coordinator, now) {
             Some((servers, note)) => {
-                tracing::warn!("Server directory {coordinator}: {e}; using {} servers it listed before", servers.len());
+                tracing::info!("Server directory {coordinator}: using the {} servers it listed before ({e})", servers.len());
                 // The network's window as last listed: likely why it doesn't answer.
                 let network = dir.as_deref().and_then(|d| setup::directory::cached(d, coordinator)).and_then(|(_, w)| w);
                 (servers, Some(note), None, network)
@@ -490,15 +551,15 @@ async fn fetch_directory(coordinator: &str) -> Result<Listed, String> {
         .timeout(std::time::Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| setup::net_log::chain(&e))?
         .get(setup::directory::url(coordinator))
         .send()
         .await
-        .map_err(|e| format!("the directory didn't answer: {e}"))?
+        .map_err(|e| format!("the directory didn't answer: {}", setup::net_log::chain(&e)))?
         .error_for_status()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| setup::net_log::chain(&e))?;
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| setup::net_log::chain(&e))? {
         if body.len() + chunk.len() > setup::directory::MAX_BYTES {
             return Err("the directory's answer is too large".into());
         }

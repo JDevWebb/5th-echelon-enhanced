@@ -111,7 +111,7 @@ fn check(app: &tauri::AppHandle, shown: Option<(launcher::activity::Handle, bool
             }
         }
         Err(e) => {
-            tracing::warn!("Couldn't check for updates: {e}");
+            tracing::warn!("Couldn't check for updates: {e:#}");
             if let Some((a, _)) = shown {
                 a.title("Couldn't look for a newer launcher");
                 a.fail(e, &[Action::CopyDetails]);

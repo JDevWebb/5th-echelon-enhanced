@@ -299,9 +299,7 @@ pub async fn test_p2p(api_url: String, username: &str, password: &str) -> Result
     // Signed in to the API server for a token (as every sign-in, held after refusals).
     let (_, resp) = super::rpc::login(&api_url, username, password).await?;
     let token: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = resp.token.parse().map_err(|_| Error::ServerFailure("the server's sign-in token isn't readable".into()))?;
-    let Ok(channel) = super::endpoint(&api_url)?.connect().await else {
-        return Err(Error::ConnectionFailed);
-    };
+    let channel = super::connect(&api_url).await?;
     let mut client = MiscClient::with_interceptor(channel, move |mut req: tonic::Request<_>| {
         req.metadata_mut().insert("authorization", token.clone());
         Ok(req)
