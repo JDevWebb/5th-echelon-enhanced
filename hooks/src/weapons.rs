@@ -5,6 +5,9 @@
 //! name. Every game in a match loads the same archetypes with the same stats, so the server
 //! compares a guest's hashes with its host's (as rules, R4): a weapon whose hash differs was
 //! edited in one of the two games. Sent with the match state (`api::match_state`).
+//!
+//! This build's archetypes aren't in the object table (2 Dec), so until 0.5.8 only the
+//! attachments were compared; the archetypes are now reached through the weapons characters hold.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -61,6 +64,9 @@ struct Found {
     class: u32,
     /// Each stat's byte offset in an archetype, and a switch's bit.
     offsets: Vec<(&'static str, u16, Option<u32>)>,
+    /// The archetypes' `m_Name` (an FName), when found: a name for an archetype reached through a
+    /// held weapon whose own object name doesn't read.
+    name_at: Option<u16>,
     /// The live weapons' class (WeaponFiringComponent) and its switches: (name, offset, bit).
     firing: Option<(u32, Vec<(&'static str, u16, u32)>)>,
 }
@@ -69,7 +75,7 @@ fn found() -> Option<&'static Found> {
     static FOUND: std::sync::OnceLock<Option<Found>> = std::sync::OnceLock::new();
     FOUND
         .get_or_init(|| {
-            let mut wanted = vec!["EWeaponArchetype", "WeaponFiringComponent", "Class"];
+            let mut wanted = vec!["EWeaponArchetype", "WeaponFiringComponent", "Class", "m_Name"];
             wanted.extend(STATS);
             wanted.extend(SWITCHES);
             let names = crate::round_state::name_indices(&wanted);
@@ -93,6 +99,12 @@ fn found() -> Option<&'static Found> {
                     Some((*stat, read::<u16>(prop + 0x3a)?, mask))
                 })
                 .collect::<Vec<_>>();
+            let name_at = names.get("m_Name").and_then(|i| {
+                let prop = crate::round_state::named(pack(*i, 0))
+                    .into_iter()
+                    .find(|p| read_u32(p + 0x18).is_some_and(|outer| owners.contains(&outer)))?;
+                read::<u16>(prop + 0x3a)
+            });
             let firing_classes = crate::round_state::classes_named(&names, "WeaponFiringComponent");
             let firing = firing_classes.first().and_then(|class| {
                 let owners: Vec<u32> = firing_classes.iter().map(|c| *c as u32).collect();
@@ -121,6 +133,7 @@ fn found() -> Option<&'static Found> {
             Some(Found {
                 class: read_u32(class + 0x20)?,
                 offsets,
+                name_at,
                 firing,
             })
         })
@@ -200,6 +213,79 @@ fn attachments() -> Vec<(String, usize)> {
     out
 }
 
+/// An archetype's stats hashed. A rate of fire of 0 is hashed as the one the add-on gives it
+/// (only the spy 75-SP1 has none: `lost_pistol`), so a game that hasn't set it yet when read
+/// hashes the same as one that has.
+fn archetype_hash(f: &Found, o: usize) -> u32 {
+    let mut bytes = Vec::with_capacity(f.offsets.len() * 4);
+    for (stat, offset, mask) in &f.offsets {
+        let word = read::<u32>(o + usize::from(*offset)).unwrap_or(0);
+        let mut value = mask.map_or(word, |m| u32::from(word & m != 0));
+        if *stat == "m_fRateOfFire" {
+            if let Some(rate) = hooks_addresses::catalogue::rate_of_fire_for(f32::from_bits(value)) {
+                value = rate.to_bits();
+            }
+        }
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    hash(&bytes)
+}
+
+/// How far into a held weapon its archetype's pointer is looked for (`lost_pistol` looks as far).
+const WEAPON_SCAN: usize = 0x800;
+
+/// A held weapon's archetype: the pointer in it to an object made from `EWeaponArchetype` whose
+/// fields read as one (+0x744 in this build's DX11; found by looking, as `lost_pistol` does, so
+/// another layout is found too). This build's archetypes aren't in the object table (5ee Dev on
+/// the gamebox, 2 Dec: none of the class, none made from it, none by name), so the held weapons
+/// are the way to them.
+fn archetype_of(f: &Found, weapon: usize) -> Option<usize> {
+    use hooks_addresses::catalogue::looks_like_archetype;
+    use hooks_addresses::catalogue::ARCHETYPE_RANGES_AT as R;
+    (0..WEAPON_SCAN).step_by(4).find_map(|at| {
+        let p = read_u32(weapon + at).filter(|p| *p >= 0x10000)? as usize;
+        let looks = looks_like_archetype(
+            read::<i32>(p + R)?,
+            read::<i32>(p + R + 4)?,
+            read::<i32>(p + R + 8)?,
+            read::<f32>(p + R + 12)?,
+            read::<f32>(p + R + 16)?,
+            read::<f32>(p + R + 20)?,
+        );
+        let of_class = read_u32(p + 0x24).filter(|c| *c != 0).is_some_and(|c| crate::round_state::made_from(c as usize, f.class));
+        (looks && of_class).then_some(p)
+    })
+}
+
+/// A name that can key a hash: one word, printable, not `None`.
+fn usable_name(n: String) -> Option<String> {
+    (!n.is_empty() && n != "None" && n.len() <= 96 && n.bytes().all(|b| b.is_ascii_graphic())).then_some(n)
+}
+
+/// The archetypes of the weapons characters hold, by name: (name, object). One whose name
+/// doesn't read is left out (never keyed by something two different weapons could share, which
+/// would read as an edit).
+fn held_archetypes(f: &Found) -> (Vec<(String, usize)>, usize) {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    let mut unnamed = 0;
+    for weapon in crate::pawns::live_weapons() {
+        let Some(a) = archetype_of(f, weapon) else { continue };
+        if out.iter().any(|(_, o)| *o == a) {
+            continue;
+        }
+        let name = read_u32(a + 0x20)
+            .and_then(name_text)
+            .and_then(usable_name)
+            .or_else(|| f.name_at.and_then(|at| read_u32(a + usize::from(at))).and_then(name_text).and_then(usable_name));
+        match name {
+            Some(n) if !out.iter().any(|(m, _)| *m == n) => out.push((n, a)),
+            Some(_) => {}
+            None => unnamed += 1,
+        }
+    }
+    (out, unnamed)
+}
+
 /// Each loaded archetype's hash, by its name (attachments' too).
 fn read_all(f: &Found) -> BTreeMap<String, u32> {
     let mut out = BTreeMap::new();
@@ -220,18 +306,32 @@ fn read_all(f: &Found) -> BTreeMap<String, u32> {
             tracing::info!("Weapons: {hashed} attachment archetypes hashed, {skipped} left out (not as their layout says)");
         }
     }
+    // The held weapons' archetypes (this build's way to them), then any in the object table (a
+    // build that lists them there).
+    {
+        let (held, unnamed) = held_archetypes(f);
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !held.is_empty() || unnamed > 0 {
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    "Weapons: {} held weapons' archetypes hashed (e.g. {:?}), {unnamed} left out (no name)",
+                    held.len(),
+                    held.first().map(|(n, _)| n.as_str())
+                );
+            }
+        }
+        for (name, a) in held {
+            if out.len() < MOST {
+                out.insert(name, archetype_hash(f, a));
+            }
+        }
+    }
     crate::round_state::each_object(|o| {
         if out.len() >= MOST || !crate::round_state::of_class(o, f.class) {
             return;
         }
-        let mut bytes = Vec::with_capacity(f.offsets.len() * 4);
-        for (_, offset, mask) in &f.offsets {
-            let word = read::<u32>(o + usize::from(*offset)).unwrap_or(0);
-            let value = mask.map_or(word, |m| u32::from(word & m != 0));
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
         if let Some(name) = read_u32(o + 0x20).and_then(name_text) {
-            out.insert(name, hash(&bytes));
+            out.insert(name, archetype_hash(f, o));
         }
     });
     out
