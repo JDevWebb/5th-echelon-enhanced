@@ -546,9 +546,18 @@ impl SettingsPage {
         }
         if let Some(proton) = g.get("proton").filter(|p| !p.is_null()) {
             r.add(note("Runs through Steam and Proton; Play asks Steam to start it."));
+            let radv = g.get("radv_sonar").and_then(Value::as_str);
             if let Some(options) = proton.as_str() {
+                r.add(text(if radv == Some(options) {
+                    "This PC needs these Steam launch options (Properties › Launch options): for its CPU, or the game can freeze at start, and for its AMD graphics, or the sonar goggles show a flat white screen on DirectX 11:"
+                } else {
+                    "This CPU needs these Steam launch options (Properties › Launch options) or the game can freeze at start:"
+                }));
+                r.add(code(options).button(super::b(format!("copy:{options}"), "Copy")));
+            }
+            if let Some(options) = radv.filter(|r| proton.as_str() != Some(*r)) {
                 r.add(text(
-                    "This CPU needs these Steam launch options (Properties › Launch options) or the game can freeze at start:",
+                    "AMD graphics: on DirectX 11 the sonar goggles show a flat white screen without these Steam launch options (Properties › Launch options):",
                 ));
                 r.add(code(options).button(super::b(format!("copy:{options}"), "Copy")));
             }

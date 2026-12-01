@@ -225,10 +225,105 @@ pub fn steam_launch_options() -> Option<String> {
     (cpu_threads() > MAX_THREADS).then(|| format!("WINE_CPU_TOPOLOGY={} %command%", cpu_topology(MAX_THREADS)))
 }
 
+/// The RADV flag that fixes the spies' sonar goggles on DirectX 11 with AMD graphics on Linux.
+/// Sonar draws the world a second time over the normal frame's depth (LESS_EQUAL), so both
+/// passes must work out the same depth; on RADV they differ slightly and the world fails the
+/// test everywhere: a flat white-cyan screen (Major, RX 9060 XT, Mesa 26.3.1, 1 Dec 2026; the
+/// flag fixed it). Mesa sets the same flag itself for some other games.
+pub const RADV_SONAR_FLAG: &str = "invariantgeom";
+
+/// Whether this PC's graphics are AMD's on Linux's own driver (`amdgpu`), so Vulkan is RADV.
+pub fn amd_graphics() -> bool {
+    amd_graphics_in(Path::new("/sys/class/drm"))
+}
+
+fn amd_graphics_in(drm: &Path) -> bool {
+    let Ok(cards) = std::fs::read_dir(drm) else { return false };
+    cards.flatten().any(|card| {
+        let name = card.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            return false;
+        }
+        let device = card.path().join("device");
+        let vendor = std::fs::read_to_string(device.join("vendor")).unwrap_or_default();
+        let driver = std::fs::read_link(device.join("driver")).ok();
+        vendor.trim().eq_ignore_ascii_case("0x1002") && driver.is_some_and(|d| d.file_name().is_some_and(|n| n == "amdgpu"))
+    })
+}
+
+/// The Steam launch options that turn the sonar fix on, keeping what `current` has, or `None`
+/// when it's on already. A `RADV_DEBUG` there gets the flag added to its list (a second
+/// `RADV_DEBUG=` would replace it).
+pub fn radv_sonar_options(current: Option<&str>) -> Option<String> {
+    let current = current.map(str::trim).unwrap_or_default();
+    if current.contains(RADV_SONAR_FLAG) {
+        return None;
+    }
+    let words: Vec<&str> = current.split_whitespace().collect();
+    if let Some(i) = words.iter().position(|w| w.starts_with("RADV_DEBUG=")) {
+        let mut words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let value = words[i].trim_start_matches("RADV_DEBUG=").to_string();
+        words[i] = if value.is_empty() {
+            format!("RADV_DEBUG={RADV_SONAR_FLAG}")
+        } else {
+            format!("RADV_DEBUG={value},{RADV_SONAR_FLAG}")
+        };
+        return Some(words.join(" "));
+    }
+    let set = format!("RADV_DEBUG={RADV_SONAR_FLAG}");
+    Some(if current.is_empty() {
+        format!("{set} %command%")
+    } else if current.contains("%command%") {
+        format!("{set} {current}")
+    } else {
+        // Without %command%, Steam adds what's there after the game's command.
+        format!("{set} %command% {current}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::temp_dir;
+
+    #[test]
+    fn the_sonar_fix_keeps_the_players_options() {
+        assert_eq!(radv_sonar_options(None).as_deref(), Some("RADV_DEBUG=invariantgeom %command%"));
+        assert_eq!(radv_sonar_options(Some("  ")).as_deref(), Some("RADV_DEBUG=invariantgeom %command%"));
+        assert_eq!(
+            radv_sonar_options(Some("WINE_CPU_TOPOLOGY=16:0,1 %command% -novid")).as_deref(),
+            Some("RADV_DEBUG=invariantgeom WINE_CPU_TOPOLOGY=16:0,1 %command% -novid")
+        );
+        assert_eq!(radv_sonar_options(Some("-novid")).as_deref(), Some("RADV_DEBUG=invariantgeom %command% -novid"));
+        assert_eq!(
+            radv_sonar_options(Some("RADV_DEBUG=nohiz %command%")).as_deref(),
+            Some("RADV_DEBUG=nohiz,invariantgeom %command%")
+        );
+        assert_eq!(radv_sonar_options(Some("RADV_DEBUG=invariantgeom %command%")), None);
+        assert_eq!(radv_sonar_options(Some("RADV_DEBUG=nohiz,invariantgeom %command%")), None);
+    }
+
+    #[test]
+    fn amd_graphics_is_an_amdgpu_card() {
+        let drm = temp_dir("drm");
+        assert!(!amd_graphics_in(&drm.join("missing")));
+        let card = |name: &str, vendor: &str, driver: &str| {
+            let device = drm.join(name).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
+            let target = drm.join("drivers").join(driver);
+            std::fs::create_dir_all(&target).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, device.join("driver")).unwrap();
+        };
+        card("card0", "0x10de", "nvidia");
+        assert!(!amd_graphics_in(&drm));
+        card("card1-DP-1", "0x1002", "amdgpu");
+        assert!(!amd_graphics_in(&drm), "a connector, not a card");
+        card("card1", "0x1002", "amdgpu");
+        assert!(cfg!(not(unix)) || amd_graphics_in(&drm));
+    }
 
     #[test]
     fn steam_games_use_protons_prefix() {

@@ -1182,14 +1182,37 @@ pub fn wine_facts(game_dir: &Path) -> Option<setup::diagnose::WineFacts> {
             prefix_ready: true,
             launch_options: None,
             no_umu: false,
+            radv_sonar: None,
         });
     }
-    setup::wine::prefix_for(game_dir).map(|p| setup::diagnose::WineFacts {
-        steam: p.steam,
-        prefix_ready: p.ready(),
-        launch_options: if p.steam { setup::wine::steam_launch_options() } else { None },
-        no_umu: setup::launch::proton_without_umu(game_dir),
+    setup::wine::prefix_for(game_dir).map(|p| {
+        let cpu = if p.steam { setup::wine::steam_launch_options() } else { None };
+        let radv_sonar = if p.steam { radv_sonar(game_dir, cpu.as_deref()) } else { None };
+        setup::diagnose::WineFacts {
+            steam: p.steam,
+            prefix_ready: p.ready(),
+            // One line for both when both are needed: pasting either keeps the other.
+            launch_options: cpu.map(|c| radv_sonar.clone().unwrap_or(c)),
+            no_umu: setup::launch::proton_without_umu(game_dir),
+            radv_sonar,
+        }
     })
+}
+
+/// The Steam launch options that fix sonar on AMD graphics, when this PC needs them: AMD's
+/// card, the game's last run on DirectX 11 (or none yet; Steam picks the renderer for its
+/// copies), and Steam's launch options without the fix. With the CPU's options (`cpu`) not
+/// set yet, they go in too.
+fn radv_sonar(game_dir: &Path, cpu: Option<&str>) -> Option<String> {
+    if !setup::wine::amd_graphics() || hooks_config::last_run::read(game_dir).is_some_and(|l| l.dx9()) {
+        return None;
+    }
+    let current = setup::game::steam_game_options();
+    let base = match (cpu, current.as_deref()) {
+        (Some(cpu), current) if !current.is_some_and(|c| c.contains("WINE_CPU_TOPOLOGY")) => Some(cpu),
+        (_, current) => current,
+    };
+    setup::wine::radv_sonar_options(base)
 }
 
 /// Opens a folder in the file manager.

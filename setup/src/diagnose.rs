@@ -152,6 +152,9 @@ pub struct WineFacts {
     pub launch_options: Option<String>,
     /// The prefix is Proton's (made outside Steam) and umu-launcher isn't installed to run it.
     pub no_umu: bool,
+    /// AMD graphics, the game last ran on DirectX 11 (or hasn't run), and Steam's launch options
+    /// lack the sonar fix: the options to set (see `wine::radv_sonar_options`).
+    pub radv_sonar: Option<String>,
 }
 
 /// What to tell the player when Proton's prefix would be run by the system's Wine.
@@ -283,6 +286,17 @@ pub fn checklist(f: &Facts) -> Vec<Check> {
                 format!(
                     "This CPU has more than {} threads, and the game can freeze at start under Proton. In Steam: Splinter Cell: Blacklist › Properties › Launch options: {options}",
                     crate::wine::MAX_THREADS
+                ),
+                None,
+            ));
+        }
+        if let (true, Some(options)) = (wine.steam, &wine.radv_sonar) {
+            checks.push(Check::new(
+                "radv",
+                Status::Warn,
+                "Fix the sonar goggles (AMD graphics)",
+                format!(
+                    "With AMD graphics on Linux, the spies' sonar goggles show a flat white screen on DirectX 11: AMD's Linux driver needs a setting for this game. In Steam: Splinter Cell: Blacklist › Properties › Launch options: {options} (or play on DirectX 9)."
                 ),
                 None,
             ));
@@ -796,6 +810,7 @@ thread '<unnamed>' panicked at hooks/src/overlay.rs:10:5"#;
                 prefix_ready,
                 launch_options: launch_options.map(String::from),
                 no_umu: false,
+                radv_sonar: None,
             }),
             ..ready_facts()
         };
@@ -808,6 +823,12 @@ thread '<unnamed>' panicked at hooks/src/overlay.rs:10:5"#;
         let mut f = wine(true, None);
         f.wine.as_mut().unwrap().no_umu = true;
         assert_eq!(ids(f.clone()), ["umu"]);
+        assert!(ready(&checklist(&f)), "a warning, not a failure");
+        let mut f = wine(true, None);
+        f.wine.as_mut().unwrap().radv_sonar = Some("RADV_DEBUG=invariantgeom %command%".into());
+        let radv = checklist(&f).into_iter().find(|c| c.id == "radv").unwrap();
+        assert_eq!(radv.status, Status::Warn);
+        assert!(radv.detail.contains("RADV_DEBUG=invariantgeom %command%"), "{}", radv.detail);
         assert!(ready(&checklist(&f)), "a warning, not a failure");
     }
 }

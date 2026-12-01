@@ -59,6 +59,8 @@ pub struct GameView {
     through_steam: Option<bool>,
     /// Under Proton through Steam: the launch options this CPU needs, if any.
     proton: Option<Option<String>>,
+    /// Under Proton with AMD graphics: the launch options that fix sonar on DirectX 11, if unset.
+    radv_sonar: Option<String>,
     overlay: bool,
     overlay_key: String,
     overlay_keys: Vec<&'static str>,
@@ -204,6 +206,7 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
         let installed = setup::game::installed_versions(&g.dir);
         let offer = launcher::settings::ubisoft_connect_offer(&g.dir, h.without_ubisoft_connect);
         let renderer_note = (installed.len() > 1).then(|| launcher::settings::renderer_note(&g.dir, g.cfg.default_game)).flatten();
+        let wine = launcher::flow::wine_facts(&g.dir).filter(|w| w.steam);
         GameView {
             dir: Some(g.dir.display().to_string()),
             renderer: (installed.len() > 1).then_some(match g.cfg.default_game {
@@ -213,7 +216,8 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             renderer_note: renderer_note.as_ref().map(|(t, _)| t.clone()),
             renderer_warn: renderer_note.as_ref().is_some_and(|(_, w)| *w),
             through_steam: (cfg!(target_os = "windows") && !hooks_config::running_under_wine() && setup::launch::steam_copy(&g.dir)).then(Prefs::start_through_steam),
-            proton: launcher::flow::wine_facts(&g.dir).filter(|w| w.steam).map(|w| w.launch_options),
+            proton: wine.as_ref().map(|w| w.launch_options.clone()),
+            radv_sonar: wine.and_then(|w| w.radv_sonar),
             overlay: h.enable_overlay,
             overlay_key: h.overlay_key.clone(),
             overlay_keys: hooks_config::OVERLAY_KEYS.iter().map(|(n, _)| *n).collect(),

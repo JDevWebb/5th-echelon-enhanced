@@ -158,9 +158,8 @@ pub fn offline_switch(options: &str) -> Option<&str> {
 }
 
 /// The game's launch options in this PC's Steam, for the player signed in to it last (R6:
-/// only theirs, not every account's that ever signed in there), when they keep the game
-/// offline (Wikowikor's: `-offline -offline_mode`).
-pub fn steam_offline_options() -> Option<String> {
+/// only theirs, not every account's that ever signed in there), if they set any.
+pub fn steam_game_options() -> Option<String> {
     for steam in crate::sys::steam_installs() {
         let Some(account) = std::fs::read_to_string(steam.join("config").join("loginusers.vdf"))
             .ok()
@@ -171,11 +170,17 @@ pub fn steam_offline_options() -> Option<String> {
         let Ok(vdf) = std::fs::read_to_string(steam.join("userdata").join(account.to_string()).join("config").join("localconfig.vdf")) else {
             continue;
         };
-        if let Some(options) = steam_launch_options(&vdf, crate::wine::STEAM_APP_ID).filter(|o| offline_switch(o).is_some()) {
+        if let Some(options) = steam_launch_options(&vdf, crate::wine::STEAM_APP_ID) {
             return Some(options);
         }
     }
     None
+}
+
+/// The game's launch options in Steam when they keep the game offline (Wikowikor's:
+/// `-offline -offline_mode`).
+pub fn steam_offline_options() -> Option<String> {
+    steam_game_options().filter(|o| offline_switch(o).is_some())
 }
 
 /// The account id (its `userdata` folder) of the user Steam's `loginusers.vdf` marks
