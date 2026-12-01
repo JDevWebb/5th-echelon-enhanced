@@ -87,6 +87,33 @@ const PACKAGE: &str = "DlcID=\"eUSP45HandgunSPMPSpies\"";
 /// weapon archetype (`ADV_Spy_Pistol_CZ75`'s `m_fDisplay…`) says these. The bars only; what the
 /// weapon does comes from the archetype either way.
 const SPY_BARS: (&str, [(&str, &str); 4]) = ("ADV_Spy_Pistol_CZ75", [("Damage", "0.4"), ("Range", "0.75"), ("Accuracy", "0.85"), ("Handling", "0.85")]);
+/// The spy 75-SP1's rate of fire (seconds between shots). Of the game's 91 weapon archetypes
+/// (`[Echelon.EWeaponArchetype.…]` in Blacklist.umd) it's the only one that sets none, so it
+/// fired as fast as the clicks came: on the gamebox (1 Dec) 8 rounds from 10 clicks in half a
+/// second where the F40 (0.1 s) fired 4. It gets the F40's and USP45's.
+pub const SPY_RATE_OF_FIRE: f32 = 0.1;
+
+/// A weapon archetype's fields from `m_nPrecisionRange` to `m_fRateOfFire` (the cheat tables'
+/// offsets, from the archetype the game reads as it fires): 0x8C precision range, 0x90 shooting
+/// range, 0x94 falloff range (integers), 0x98 falloff multiplier, 0x9C close-range distance,
+/// 0xA0 close-range boost, 0xA4 rate of fire (floats).
+pub const ARCHETYPE_RANGES_AT: usize = 0x8C;
+pub const ARCHETYPE_RATE_OF_FIRE_AT: usize = 0xA4;
+
+/// Whether the fields at [`ARCHETYPE_RANGES_AT`] read as a weapon archetype's: ranges in game
+/// units, a falloff multiplier, a close range and its boost as every weapon in the game has them
+/// (ranges 500 to 8000, multipliers 0.5 to 1, close ranges 100 to 500, boosts 2 to 5).
+pub fn looks_like_archetype(precision: i32, shooting: i32, falloff: i32, multiplier: f32, close: f32, boost: f32) -> bool {
+    let range = |r: i32| (100..=20_000).contains(&r);
+    range(precision) && range(shooting) && range(falloff) && (0.05..=1.0).contains(&multiplier) && (50.0..=1000.0).contains(&close) && (1.0..=6.0).contains(&boost)
+}
+
+/// The rate of fire to put on an archetype whose `m_fRateOfFire` is `now`: only none at all (the
+/// spy 75-SP1's), never a weapon's own, however fast.
+pub fn rate_of_fire_for(now: f32) -> Option<f32> {
+    (now == 0.0).then_some(SPY_RATE_OF_FIRE)
+}
+
 /// How far into a text the catalogue's root must start (its BOM and `<?xml ...?>` first).
 pub const ROOT_WITHIN: usize = 256;
 
@@ -279,6 +306,27 @@ mod text_tests {
             assert!(e.contains(PACKAGE) && !e.contains(DEMO_PACKAGE), "{e}");
         }
         assert!(entries_from(b"<Weapon NetName=\"Pistol_CZ75\"></Weapon>").is_err(), "not the demo's package");
+    }
+
+    #[test]
+    fn only_a_missing_rate_of_fire_is_set() {
+        assert_eq!(rate_of_fire_for(0.0), Some(0.1));
+        assert_eq!(rate_of_fire_for(0.07), None, "an SMG's own");
+        assert_eq!(rate_of_fire_for(0.1), None);
+        assert_eq!(rate_of_fire_for(1.0), None, "a crossbow's");
+    }
+
+    #[test]
+    fn archetypes_by_their_fields() {
+        // The F40 and the 75-SP1 for spies, the F40 for Sam, the crossbow (Blacklist.umd).
+        assert!(looks_like_archetype(1500, 1500, 2000, 0.5, 250.0, 3.0));
+        assert!(looks_like_archetype(2500, 2500, 3500, 0.7, 250.0, 3.0));
+        assert!(looks_like_archetype(1050, 800, 2000, 0.65, 500.0, 2.0));
+        assert!(looks_like_archetype(4000, 4000, 4000, 1.0, 100.0, 3.0));
+        // Anything else.
+        assert!(!looks_like_archetype(0, 0, 0, 0.0, 0.0, 0.0));
+        assert!(!looks_like_archetype(1500, 1500, 2000, f32::NAN, 250.0, 3.0));
+        assert!(!looks_like_archetype(0x0710_0000, 1500, 2000, 0.5, 250.0, 3.0), "a pointer");
     }
 
     #[test]

@@ -104,6 +104,97 @@ fn parse(parser: *mut u8) -> u32 {
     unsafe { ParseHook.call(parser) }
 }
 
+/// How far into a held weapon its archetype's pointer is looked for.
+const WEAPON_SCAN: usize = 0x800;
+
+/// The spy 75-SP1's rate of fire (`hooks_addresses::catalogue::SPY_RATE_OF_FIRE`): every two
+/// seconds, each weapon a character holds that wasn't looked at yet ([`crate::pawns::live_weapons`])
+/// is searched for its archetype (a pointer to an `EWeaponArchetype` whose fields read as one);
+/// an archetype with no rate of fire (only the spy 75-SP1's sets none) gets the F40's. The game
+/// reads the archetype's rate as it fires (the cheat tables edit it there), so a weapon already in
+/// hand takes it at once. Written only on an object of that class, and only over a 0.
+fn rate_of_fire_watch() {
+    use hooks_addresses::catalogue::looks_like_archetype;
+    use hooks_addresses::catalogue::rate_of_fire_for;
+    use hooks_addresses::catalogue::ARCHETYPE_RANGES_AT as R;
+    use hooks_addresses::catalogue::ARCHETYPE_RATE_OF_FIRE_AT;
+
+    use crate::dataversion::read;
+    use crate::dataversion::read_u32;
+    let mut archetype_class: Option<u32> = None;
+    let mut looked: Vec<usize> = Vec::new();
+    let mut said_none = false;
+    let mut said_found = false;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let held = crate::pawns::live_weapons();
+        looked.retain(|w| held.contains(w));
+        for weapon in held {
+            if looked.contains(&weapon) {
+                continue;
+            }
+            looked.push(weapon);
+            let class = *archetype_class.get_or_insert_with(|| {
+                crate::round_state::name_indices(&["EWeaponArchetype"])
+                    .get("EWeaponArchetype")
+                    .map_or(0, |i| crate::round_state::pack(*i, 0))
+            });
+            if class == 0 {
+                archetype_class = None;
+                continue;
+            }
+            let mut found = false;
+            for at in (0..WEAPON_SCAN).step_by(4) {
+                let Some(p) = read_u32(weapon + at).filter(|p| *p >= 0x10000).map(|p| p as usize) else {
+                    continue;
+                };
+                let fields = (
+                    read::<i32>(p + R),
+                    read::<i32>(p + R + 4),
+                    read::<i32>(p + R + 8),
+                    read::<f32>(p + R + 12),
+                    read::<f32>(p + R + 16),
+                    read::<f32>(p + R + 20),
+                );
+                let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = fields else { continue };
+                if !looks_like_archetype(a, b, c, d, e, f) {
+                    continue;
+                }
+                let of_class = read_u32(p + 0x24).filter(|c| *c != 0).is_some_and(|c| crate::round_state::made_from(c as usize, class));
+                if !of_class {
+                    if !said_found {
+                        said_found = true;
+                        let named = read_u32(p + 0x24).and_then(|c| read_u32(c as usize + 0x20)).and_then(crate::round_state::name_text);
+                        info!("lost-pistol: a held weapon's +{at:#x} reads as an archetype but its class is {named:?}; not written");
+                    }
+                    continue;
+                }
+                found = true;
+                let rate_at = p + ARCHETYPE_RATE_OF_FIRE_AT;
+                let Some(now) = read::<f32>(rate_at) else { break };
+                if !said_found {
+                    said_found = true;
+                    info!("lost-pistol: weapons' archetypes found at their +{at:#x} (this one's rate of fire {now})");
+                }
+                if let Some(rate) = rate_of_fire_for(now) {
+                    let writable = region::query(rate_at as *const u8).is_ok_and(|r| r.is_writable() && rate_at + 4 <= r.as_ptr::<u8>() as usize + r.len());
+                    if writable {
+                        unsafe { std::ptr::write_unaligned(rate_at as *mut f32, rate) };
+                        info!("lost-pistol: a held weapon's archetype had no rate of fire (the spy 75-SP1's): {rate} s now");
+                    } else {
+                        warn!("lost-pistol: the archetype with no rate of fire isn't writable");
+                    }
+                }
+                break;
+            }
+            if !found && !said_none {
+                said_none = true;
+                info!("lost-pistol: no archetype found in a held weapon's first {WEAPON_SCAN:#x} bytes");
+            }
+        }
+    }
+}
+
 pub unsafe fn add_the_lost_pistol() {
     let Some(image) = crate::game_image() else {
         warn!("lost-pistol: the game's sections weren't found -> skipped");
@@ -117,6 +208,7 @@ pub unsafe fn add_the_lost_pistol() {
         }
     };
     let _ = SITE.set(site);
+    let _ = std::thread::Builder::new().name("lost-pistol".into()).spawn(rate_of_fire_watch);
     crate::hooks::hook_with_name(
         &ParseHook,
         Some(std::mem::transmute::<usize, unsafe extern "thiscall" fn(*mut u8) -> u32>(site.parse)),
