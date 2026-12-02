@@ -319,28 +319,25 @@ fn held_archetypes(f: &Found) -> (Vec<(String, usize)>, usize) {
     (out, unnamed)
 }
 
-/// A held weapon's firing components (WeaponFiringComponent, whose outer is the weapon): where
-/// the game keeps its ammo (`ammo_watch`). The weapon itself holds none (the gamebox, 2 Dec: its
-/// +0x154 and +0x158 are 0); the game's out-of-ammo check and the shot's spending run on the
-/// component (DX11 `0xe00560`, `0xe0abe0`, beside the switch word at +0xEC). Looked up in the
-/// object table once per weapon.
+/// A held weapon's firing components: where the game keeps its ammo (`ammo_watch`). The weapon
+/// itself holds none (its +0x154 and +0x158 are 0); the game's out-of-ammo check and the shot's
+/// spending (DX11 `0xe00560`, `0xe0abe0`) run on its WeaponFiringComponent, which the weapon
+/// points to (+0x748 in DX11, after the archetype at +0x744) and which points back to it at
+/// +0x28 (its outer, +0x18, is something else: the gamebox, 2 Dec, clip 4 and reserve 48 there
+/// as the HUD showed). Found by looking through the weapon's first [`WEAPON_SCAN`] bytes for a
+/// pointer to an object of that class pointing back.
 pub fn firing_components(weapon: usize) -> Vec<usize> {
-    static CACHE: Mutex<Option<(usize, Instant, Vec<usize>)>> = Mutex::new(None);
     let Some((class, _)) = found().and_then(|f| f.firing.as_ref()) else { return Vec::new() };
-    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((w, at, found)) = cache.as_ref() {
-        // A miss is looked for again after a while (the component may load after the weapon).
-        if *w == weapon && (!found.is_empty() || at.elapsed() < Duration::from_secs(5)) {
-            return found.clone();
+    let mut out = Vec::new();
+    for at in (0..WEAPON_SCAN).step_by(4) {
+        let Some(p) = read_u32(weapon + at).filter(|p| *p >= 0x10000).map(|p| p as usize) else { continue };
+        if out.contains(&p) || read_u32(p + 0x28) != Some(weapon as u32) {
+            continue;
+        }
+        if read_u32(p + 0x24).filter(|c| *c != 0).is_some_and(|c| crate::round_state::made_from(c as usize, *class)) {
+            out.push(p);
         }
     }
-    let mut out = Vec::new();
-    crate::round_state::each_object(|o| {
-        if out.len() < 8 && crate::round_state::of_class(o, *class) && read_u32(o + 0x18) == Some(weapon as u32) {
-            out.push(o);
-        }
-    });
-    *cache = Some((weapon, Instant::now(), out.clone()));
     out
 }
 
@@ -400,9 +397,12 @@ fn read_all(f: &Found) -> BTreeMap<String, u32> {
 /// `ByteProperty`, `None`, `LocID_…`, meshes. Those were components whose outer isn't a weapon
 /// in play (the archetypes' templates in their packages, and whatever else is of the class),
 /// and `kind_name` read a weapon's fields on them (FN, 26 Nov: a note for half of all players).
+///
+/// The component points to its weapon at +0x28 (its outer, +0x18, is something else: the
+/// gamebox, 2 Dec), so before 0.5.8 this never matched a held weapon and W2 said nothing.
 fn held_weapon(component: usize, held: &[usize]) -> Option<usize> {
-    let outer = read_u32(component + 0x18).filter(|o| *o != 0)? as usize;
-    held.contains(&outer).then_some(outer)
+    let weapon = read_u32(component + 0x28).filter(|o| *o != 0)? as usize;
+    held.contains(&weapon).then_some(weapon)
 }
 
 /// W2: the switches on the firing components of weapons characters hold, alive, by switch:

@@ -4,7 +4,8 @@
 //! players' games already report movement faster than the game allows (`witness`); this is
 //! the game watching its own player.
 //!
-//! A jump is more than [`JUMP`] (the witnesses' teleport, in game units) between two samples of
+//! A jump is more than [`JUMP`] (the witnesses' teleport, in game units) across the ground,
+//! beyond what running ([`RUN`]) covers in the time, between two samples of
 //! the same, living character, that stays where it landed ([`SETTLE`] later it's still there: a
 //! correction snaps back). A new character (a respawn) or one just spawned isn't one. A mission
 //! can move the player once (a cutscene, a scripted transition), so it's told from the
@@ -13,7 +14,12 @@
 /// A jump between two samples (game units): the witnesses' `TELEPORT`.
 pub const JUMP: f32 = 1500.0;
 /// The most time between the two samples (seconds): a longer gap (a hitch, a load) says nothing.
-const GAP: f32 = 0.5;
+/// Samples come every 0.1 s, slower on a loaded PC (the gamebox, 2 Dec: up to 2 s apart while
+/// the sampler was slowed), so what running could cover in the gap ([`RUN`]) is taken off first.
+const GAP: f32 = 2.0;
+/// The most a character covers across the ground in a second, running (game units): one and a
+/// half times a sprint (650).
+const RUN: f32 = 1000.0;
 /// How long after a jump the character must still be near where it landed (seconds).
 const SETTLE: f32 = 1.0;
 /// How near counts as still there: a second's sprint (about 650) away is still there; a snap
@@ -26,6 +32,11 @@ pub const TOLD_AT: usize = 2;
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Across the ground only (z is up): a long fall is never a jump.
+fn across(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
 }
 
 /// The watch over a match.
@@ -70,7 +81,7 @@ impl TeleportWatch {
             }
         }
         if let Some((then, before)) = self.last {
-            let length = distance(at, before);
+            let length = across(at, before);
             #[cfg(feature = "test-commands")]
             if length > JUMP {
                 tracing::info!(
@@ -80,7 +91,9 @@ impl TeleportWatch {
                     self.pending.map(|p| p.2)
                 );
             }
-            if !snapped_back && now - then <= GAP && length > JUMP && now - self.since >= NEW_FOR && self.pending.is_none() {
+            let gap = now - then;
+            let beyond_running = length - gap.max(0.0) * RUN;
+            if !snapped_back && gap <= GAP && beyond_running > JUMP && now - self.since >= NEW_FOR && self.pending.is_none() {
                 self.pending = Some((now, at, length));
             }
         }
@@ -114,6 +127,32 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_jump_between_slow_samples_is_still_one_and_a_fall_is_not() {
+        let (mut w, mut t) = (TeleportWatch::default(), 0.0f32);
+        let mut x = 0.0f32;
+        let mut told = None;
+        for step in 0..40 {
+            t += 1.5;
+            x += 900.0; // a sprint, sampled every 1.5 s
+            if step == 10 || step == 20 {
+                x += 3000.0;
+            }
+            if let Some(j) = w.sample(t, 1, [x, 0.0, 0.0], true) {
+                told = Some(j);
+            }
+        }
+        assert_eq!(told.map(|j| j.len()), Some(2));
+        let (mut w, mut t) = (TeleportWatch::default(), 0.0f32);
+        let mut z = 0.0f32;
+        for _ in 0..100 {
+            t += 0.1;
+            z -= 600.0; // falling far, fast
+            assert!(w.sample(t, 1, [0.0, 0.0, z], true).is_none());
+        }
+        assert!(w.jumps.is_empty());
     }
 
     #[test]

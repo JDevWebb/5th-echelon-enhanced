@@ -347,6 +347,25 @@ const RESULTS: [&str; 6] = [
     "m_iRoundScore",
 ];
 
+/// One name's index, remembered: for checks made many times a second (the character sampler's,
+/// every 100 ms). [`name_indices`] reads the whole table each call; ten of those a sample held
+/// the sampler to one sample in about 2 s on the gamebox (2 Dec), which starved the teleport
+/// check and the witness reports and recordings sampled with it. A name not found yet is looked
+/// for again at most every 30 s (classes load with the first match).
+pub(crate) fn name_index(name: &'static str) -> Option<u32> {
+    static FOUND: std::sync::Mutex<Option<HashMap<&'static str, Result<u32, std::time::Instant>>>> = std::sync::Mutex::new(None);
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let found = found.get_or_insert_with(HashMap::new);
+    match found.get(name) {
+        Some(Ok(i)) => return Some(*i),
+        Some(Err(at)) if at.elapsed() < std::time::Duration::from_secs(30) => return None,
+        _ => {}
+    }
+    let index = name_indices(&[name]).get(name).copied();
+    found.insert(name, index.ok_or_else(std::time::Instant::now));
+    index
+}
+
 /// The name indices of `wanted`, from the name table (once: it holds tens of thousands).
 pub(crate) fn name_indices(wanted: &[&'static str]) -> HashMap<&'static str, u32> {
     let mut indices = HashMap::new();

@@ -44,9 +44,8 @@ pub const REFILL_WITHIN: f32 = 0.5;
 pub const REFILL_TOLD_AT: u32 = 3;
 
 fn is(object: usize, class: &'static str) -> bool {
-    let names = rs::name_indices(&[class]);
-    let Some(i) = names.get(class) else { return false };
-    read_u32(object + 0x24).is_some_and(|c| c != 0 && rs::made_from(c as usize, rs::pack(*i, 0)))
+    let Some(i) = rs::name_index(class) else { return false };
+    read_u32(object + 0x24).is_some_and(|c| c != 0 && rs::made_from(c as usize, rs::pack(i, 0)))
 }
 
 fn pointer(at: usize) -> Option<usize> {

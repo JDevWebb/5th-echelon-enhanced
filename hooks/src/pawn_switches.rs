@@ -69,8 +69,7 @@ const HS_CURRENT: usize = 108;
 /// The own character's health system: (current, max, initial), when it's one.
 fn health_system(character: usize) -> Option<(f32, f32, f32)> {
     let hs = read_u32(character + HEALTH_SYSTEM_AT).filter(|h| *h != 0)? as usize;
-    let names = rs::name_indices(&["HealthSystem"]);
-    let packed = rs::pack(*names.get("HealthSystem")?, 0);
+    let packed = rs::pack(rs::name_index("HealthSystem")?, 0);
     if !read_u32(hs + 0x24).is_some_and(|c| rs::made_from(c as usize, packed)) {
         return None;
     }
