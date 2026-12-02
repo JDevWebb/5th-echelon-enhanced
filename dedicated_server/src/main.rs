@@ -257,9 +257,19 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
             }
         });
     }
+    let seats_storage = Arc::clone(storage);
+    quazal::prudp::set_signed_in_elsewhere(move |user_id, same_address| {
+        // A newer sign-in from another address is "signed in elsewhere"; one from the same
+        // address (a restarted game) is the same player coming back. Either way the old game's
+        // seat in a public match is theirs for a minute (rejoin.rs, 0.5.8's R12): it's kept
+        // before the old connection's rooms are cleaned up.
+        if !same_address {
+            refusals::note(user_id, refusals::Reason::SignedInElsewhere, "");
+        }
+        game_session::note_lost_seat(&seats_storage, user_id);
+    });
     // The service accounts are shared (Tracking's password is the game's own): signing in to
     // one must not close everyone else's connections to it.
-    quazal::prudp::set_signed_in_elsewhere(|user_id| refusals::note(user_id, refusals::Reason::SignedInElsewhere, ""));
     server.newest_sign_in_wins = |user_id| !SERVICE_ACCOUNTS.contains(&user_id);
     // Nor does signing in to one take a connection out of the limits on those that haven't
     // signed in (32 an address, 4096 in all): anyone can, as many times as they like. Each

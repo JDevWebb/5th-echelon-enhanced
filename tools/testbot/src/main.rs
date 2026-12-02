@@ -4320,6 +4320,13 @@ async fn game_ux_calls(ctx: &mut Ctx) -> Result<()> {
         let r = first.last_refusal().await.map_err(status("last refusal"))?;
         ensure!(r.found && r.reason == Reason::SignedInElsewhere as i32, "after a second sign-in: {r:?}");
         second.disconnect().await?;
+        // The same player's game starting again from the same address (a new port) is not
+        // "elsewhere": nothing is told, and the refusals before it are cleared by a game let in.
+        let again = ctx.player("Restart").await?;
+        let restarted = Bot::login(ctx.server, &again.name, PASSWORD).await?;
+        let r = again.last_refusal().await.map_err(status("last refusal"))?;
+        ensure!(!r.found, "a restart from the same address was told as signed in elsewhere: {r:?}");
+        restarted.disconnect().await?;
     } else {
         println!("  (signed in elsewhere skipped: needs a server on 127.0.0.1)");
     }

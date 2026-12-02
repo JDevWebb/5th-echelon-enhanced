@@ -69,11 +69,6 @@ pub fn joined(user: u32, room: u32) {
     }
 }
 
-/// `room` ended: its seats go.
-pub fn room_ended(room: u32) {
-    held().retain(|_, (seat, _)| seat.room != room);
-}
-
 /// How many seats in `room` are held for players other than `user`, at `now`.
 pub fn held_for_others(room: u32, user: u32, now: Instant) -> usize {
     held()
@@ -115,7 +110,7 @@ mod tests {
         assert!(!holds_seats(5_002, a, 1, now), "a's own seat is theirs");
         assert!(!holds_seats(5_003, b, 1, now), "another room");
         assert!(!holds_seats(5_002, b, 1, now + HELD_FOR), "lapsed");
-        room_ended(5_002);
+        took(a);
         assert_eq!(held_for_others(5_002, b, now), 0);
     }
 

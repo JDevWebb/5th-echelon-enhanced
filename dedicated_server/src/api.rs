@@ -2868,6 +2868,25 @@ impl Misc for MyMisc {
             crate::rejoin::took(me);
             return Ok(Response::new(misc::RejoinResponse::default()));
         }
+        // As JoinRoom checks it: not a match whose host they blocked or who blocked them, nor
+        // with players of either kind in it, nor one that isn't taking players now. Said
+        // as it says it: nothing is asked, and the seat stays held for a retry.
+        match self.storage.relation(me, host).await.map_err(internal)? {
+            Relation::Blocked | Relation::BlockedBy => {
+                crate::rejoin::took(me);
+                return Ok(Response::new(misc::RejoinResponse::default()));
+            }
+            _ => {}
+        }
+        if !self.storage.with_blocked_among_async(me, &[seat.room]).await.map_err(internal)?.is_empty()
+            || !self.storage.with_blocker_among_async(me, &[seat.room]).await.map_err(internal)?.is_empty()
+        {
+            crate::rejoin::took(me);
+            return Ok(Response::new(misc::RejoinResponse::default()));
+        }
+        if crate::match_started::refusing(seat.room) {
+            return Ok(Response::new(reply));
+        }
         let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
         let free = sessions.iter().find(|s| s.id == seat.room).map_or(0, |s| {
             let seats = [3, 4]

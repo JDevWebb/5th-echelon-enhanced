@@ -130,13 +130,16 @@ static TICKET_ACCEPTED: std::sync::OnceLock<Box<dyn Fn(u32, u64) -> bool + Send 
 /// a game resends after about a second, so this never holds up a real one.
 const REPLAY_GAP: Duration = Duration::from_millis(250);
 
-/// Told when a user's older connections are closed because they signed in from another address
-/// (0.5.8's R17): the user. Set once by the server.
-static SIGNED_IN_ELSEWHERE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+/// Told when a user's older connections are closed because they signed in again (0.5.8's R17,
+/// R12): the user, and whether every closed connection was from the new one's own address (the
+/// player's game restarted, or its port changed: the same player, not another place). Set once
+/// by the server.
+#[allow(clippy::type_complexity)]
+static SIGNED_IN_ELSEWHERE: std::sync::OnceLock<Box<dyn Fn(u32, bool) + Send + Sync>> = std::sync::OnceLock::new();
 
 /// Sets [`SIGNED_IN_ELSEWHERE`].
-pub fn set_signed_in_elsewhere(told: fn(u32)) {
-    let _ = SIGNED_IN_ELSEWHERE.set(told);
+pub fn set_signed_in_elsewhere(told: impl Fn(u32, bool) + Send + Sync + 'static) {
+    let _ = SIGNED_IN_ELSEWHERE.set(Box::new(told));
 }
 
 /// Sets [`TICKET_ACCEPTED`].
@@ -1359,10 +1362,8 @@ where
             ),
             None => info!(logger, "Signing out user {user_id}: closing their {} connection(s)", stale.len()),
         }
-        if keep.is_some() {
-            if let Some(told) = SIGNED_IN_ELSEWHERE.get() {
-                told(user_id);
-            }
+        if let (Some(from), Some(told)) = (keep, SIGNED_IN_ELSEWHERE.get()) {
+            told(user_id, stale.iter().all(|ci| ci.address().ip() == from.ip()));
         }
         for ci in &stale {
             if let Err(e) = self.send_disconnect(logger, ci) {

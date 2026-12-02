@@ -98,6 +98,11 @@ fn last_at(user: u32, now: Instant) -> Option<Refusal> {
     })
 }
 
+/// `user`'s game was let in: whatever it was refused or ended for before is over.
+pub fn clear(user: u32) {
+    KEPT_BY_USER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&user);
+}
+
 /// A refused sign-in's reason as `session_events::refused` names it, as a [`Reason`]; none for
 /// a reason the account's owner isn't owed (a wrong password, too many attempts).
 pub fn of_sign_in(reason: &str) -> Option<Reason> {
@@ -121,6 +126,14 @@ mod tests {
         let r = last_at(user, now + Duration::from_secs(65)).unwrap();
         assert_eq!((r.reason, r.detail.as_str(), r.at, r.seconds_ago), (Reason::ClientTooOld, "game/0.5.6", 1_005, 60));
         assert_eq!(last_at(user, now + KEPT + Duration::from_secs(6)), None, "gone after a while");
+    }
+
+    #[test]
+    fn a_game_let_in_clears_what_it_was_refused() {
+        let user = 8_100_003;
+        note(user, Reason::ClientTooOld, "game/0.5.6");
+        clear(user);
+        assert_eq!(last(user), None);
     }
 
     #[test]

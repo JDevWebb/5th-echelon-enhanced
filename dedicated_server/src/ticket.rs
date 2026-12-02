@@ -128,6 +128,8 @@ impl TicketGrantingProtocolServerImpl {
             crate::session_events::refused(crate::session_events::Who::Id(user_id), "name_not_allowed", "game", None);
             return Ok(Some("name_not_allowed"));
         }
+        // Let in: what it was refused or ended for before is over (0.5.8's R17).
+        crate::refusals::clear(user_id);
         Ok(None)
     }
 
