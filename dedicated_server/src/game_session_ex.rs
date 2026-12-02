@@ -165,7 +165,8 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                 if invitation_search {
                     return true;
                 }
-                if crate::match_queue::of(session.session_id, user_id, now).0 == 0 {
+                // Nobody waiting for it and no seat held in it: nothing to leave alone.
+                if crate::match_queue::of(session.session_id, user_id, now).0 == 0 && crate::rejoin::held_for_others(session.session_id, user_id, now) == 0 {
                     return true;
                 }
                 let seats = [3, 4].into_iter().map(|a| attrs.get(&a).copied().unwrap_or(0)).fold(0u32, u32::saturating_add);

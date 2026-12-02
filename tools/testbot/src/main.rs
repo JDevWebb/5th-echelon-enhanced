@@ -4294,6 +4294,131 @@ async fn lobby_board(ctx: &mut Ctx) -> Result<()> {
     seeker.disconnect().await
 }
 
+/// 0.5.8's calls for the dedicated host's screens: why a sign-in was refused or a session ended
+/// (R17), a player's search options (R10), and the seat a lost connection leaves in a match (R12).
+async fn game_ux_calls(ctx: &mut Ctx) -> Result<()> {
+    use server_api::misc::last_refusal_response::Reason;
+    use testbot::bot::api_sign_in;
+    let status = |what: &'static str| move |s: tonic::Status| eyre!("{what}: {}", s.message());
+
+    // R17, a client too old: the player's current game is signed in, an old client tries.
+    let p = ctx.player("Refused").await?;
+    ensure!(!p.last_refusal().await.map_err(status("last refusal"))?.found, "a refusal before any");
+    ensure!(api_sign_in(ctx.server, &p.name, PASSWORD, "game/0.0.1").await.is_err(), "an outdated client was let in");
+    let r = p.last_refusal().await.map_err(status("last refusal"))?;
+    ensure!(
+        r.found && r.reason == Reason::ClientTooOld as i32 && r.detail == "game/0.0.1" && r.seconds_ago < 5 && r.at > 1_700_000_000,
+        "after an outdated client: {r:?}"
+    );
+
+    // R17, signed in elsewhere: the same account's game signs in from another address, which
+    // closes the first one's connections (needs a server on this machine).
+    if ctx.server.is_loopback() {
+        let first = ctx.player("Elsewhere").await?;
+        ensure!(!first.last_refusal().await.map_err(status("last refusal"))?.found, "a refusal before the second sign-in");
+        let second = Bot::login_from(ctx.server, &first.name, PASSWORD, "127.0.0.2".parse()?).await?;
+        let r = first.last_refusal().await.map_err(status("last refusal"))?;
+        ensure!(r.found && r.reason == Reason::SignedInElsewhere as i32, "after a second sign-in: {r:?}");
+        second.disconnect().await?;
+    } else {
+        println!("  (signed in elsewhere skipped: needs a server on 127.0.0.1)");
+    }
+
+    // R17, a match full: a join the game reports as full, after a search that found the room.
+    let attrs = format!("113 => 0;103 => 0;102 => 7;101 => {}", 960_000 + ctx.run);
+    let (mut host, mut guest, mut seeker) = (ctx.player("UxHost").await?, ctx.player("UxGuest").await?, ctx.player("UxSeek").await?);
+    host.register_urls(&["prudp:/address=127.0.0.1;port=3074;sid=15;type=3"]).await?;
+    let full = host.create_session(&format!("{attrs};3 => 2;4 => 0")).await?;
+    host.add_participants(full, &[], &[host.pid]).await?;
+    guest.join_session(full).await?;
+    seeker.search_sessions(&attrs).await?;
+    seeker.report_failed_joins(&[(full, 0xcf96_4066)]).await?;
+    let r = seeker.last_refusal().await.map_err(status("last refusal"))?;
+    ensure!(r.found && r.reason == Reason::MatchFull as i32, "after a full match: {r:?}");
+
+    // R10: options are read back, a request's omissions go back to the defaults, and the
+    // widening wait is cut.
+    let d = seeker.search_options(false, 0, false, true).await.map_err(status("options"))?;
+    ensure!(
+        (d.widen_after_secs, d.prefer_dedicated, d.start_lobby, d.seconds_left) == (0, false, true, 0),
+        "defaults: {d:?}"
+    );
+    let o = seeker.search_options(true, 99_999, true, true).await.map_err(status("options"))?;
+    ensure!(o.widen_after_secs == 600 && o.prefer_dedicated && o.start_lobby && o.seconds_left > 3_500, "set: {o:?}");
+    let read = seeker.search_options(false, 0, false, false).await.map_err(status("options"))?;
+    ensure!(
+        (read.widen_after_secs, read.prefer_dedicated, read.start_lobby) == (600, true, true) && read.seconds_left > 3_500,
+        "a read changed them: {read:?}"
+    );
+    let o = seeker.search_options(true, 0, false, true).await.map_err(status("options"))?;
+    ensure!(o.seconds_left == 0 && !o.prefer_dedicated, "back to the defaults: {o:?}");
+    // Searching with options set (narrow, dedicated first, no lobby) still finds a room: this
+    // server places no one, so nothing is left out.
+    seeker.search_options(true, 120, true, true).await.map_err(status("options"))?;
+    let open = format!("{attrs};113 => 0");
+    let found = seeker.search_sessions(&open).await?;
+    ensure!(found.iter().all(|(s, _)| *s != full), "a full match was found: {found:?}");
+    seeker.search_options(true, 0, false, true).await.map_err(status("options"))?;
+    host.disconnect().await?;
+    guest.disconnect().await?;
+    seeker.disconnect().await?;
+
+    // R12: a member whose game goes quiet keeps their seat a minute.
+    let attrs = format!("113 => 0;103 => 0;102 => 7;101 => {}", 970_000 + ctx.run);
+    let (mut host, mut member) = (ctx.player("SeatHost").await?, ctx.player("SeatMember").await?);
+    host.register_urls(&["prudp:/address=127.0.0.1;port=3075;sid=15;type=3"]).await?;
+    let room_attrs = format!("{attrs};3 => 2;4 => 0");
+    let room = host.create_session(&room_attrs).await?;
+    host.add_participants(room, &[], &[host.pid]).await?;
+    member.join_session(room).await?;
+    ensure!(!member.rejoin(false).await.map_err(status("rejoin"))?.held, "a seat held before any loss");
+    let mut other = ctx.player("SeatOther").await?;
+    ensure!(other.search_sessions(&attrs).await?.is_empty(), "a full match was found");
+    other.disconnect().await?;
+    // The member's game goes quiet (no goodbye); the host keeps talking, as a game's pings do.
+    let quiet_since = tokio::time::Instant::now();
+    let deadline = quiet_since + Duration::from_secs(90);
+    let held = loop {
+        ensure!(tokio::time::Instant::now() < deadline, "no seat was held 90 s after the member went quiet");
+        host.update_session(room, &room_attrs).await?;
+        let r = member.rejoin(false).await.map_err(status("rejoin"))?;
+        if r.held {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    ensure!(held.room == room && held.seconds_left > 40 && !held.asked, "the seat: {held:?}");
+    // One seat is free and it's the member's: another player's search leaves the room alone,
+    // the member's own finds it.
+    host.update_session(room, &room_attrs).await?;
+    ensure!(
+        !member_search(&mut ctx.player("SeatOther").await?, &attrs, room).await?,
+        "a seat held for a player who lost their connection was offered to someone else"
+    );
+    ensure!(
+        !member_search(&mut ctx.player("SeatBack").await?, &attrs, room).await?,
+        "the held seat was offered to a third player"
+    );
+    let asked = member.rejoin(true).await.map_err(status("rejoin"))?;
+    ensure!(
+        asked.held && asked.asked && asked.room == room && !asked.host_id.is_empty(),
+        "asking for the join: {asked:?}"
+    );
+    // The game signs in again, finds the room (its own seat is free to it) and joins: the seat
+    // is taken back.
+    let mut back = Bot::login(ctx.server, &member.name, PASSWORD).await?;
+    ensure!(member_search(&mut back, &attrs, room).await?, "the player's own seat wasn't offered to them");
+    back.join_session(room).await?;
+    ensure!(!back.rejoin(false).await.map_err(status("rejoin"))?.held, "the seat was still held after the player joined");
+    host.disconnect().await?;
+    back.disconnect().await
+}
+
+/// Whether `player`'s search for `attrs` finds `room`.
+async fn member_search(player: &mut Bot, attrs: &str, room: u32) -> Result<bool> {
+    Ok(player.search_sessions(attrs).await?.iter().any(|(s, _)| *s == room))
+}
+
 /// A probe between players of a public match goes ahead only with its host, or when both
 /// games asked to reach each other (as two players really in the match do): anyone may be
 /// counted in a public match without playing in it, and a probe hands each side the other's
@@ -4883,6 +5008,7 @@ const SCENARIOS: &[&str] = &[
     "refused-game-retries",
     "room-connections",
     "lobby-board",
+    "game-ux-calls",
     "report",
     "client-log",
     "name-check",
@@ -5034,6 +5160,9 @@ async fn run() -> Result<()> {
             // A host's 20 s of silence, and an abandon 11 s before its split.
             "host-migration-silent" | "host-migration-host-returns" => 90,
             "host-migration-claims" => 60,
+            // A member's connection going quiet, which the server gives up on after about a
+            // minute (R12's seat), and the 10 s the rest takes.
+            "game-ux-calls" => 150,
             // Escorted parties into private matches: 23 s of the 30 alone on the homelab, and
             // over it once in a full run (25 Nov).
             "party-escort" => 60,
@@ -5118,6 +5247,7 @@ async fn run() -> Result<()> {
                 "refused-game-retries" => refused_game_retries(&mut ctx).await,
                 "room-connections" => room_connections(&mut ctx).await,
                 "lobby-board" => lobby_board(&mut ctx).await,
+                "game-ux-calls" => game_ux_calls(&mut ctx).await,
                 "report" => report(&mut ctx).await,
                 "client-log" => client_log(&mut ctx).await,
                 "name-check" => name_check(&mut ctx).await,

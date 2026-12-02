@@ -1359,6 +1359,41 @@ impl Bot {
             .into_inner())
     }
 
+    /// Why this player's last sign-in was refused or session ended (0.5.8's R17).
+    pub async fn last_refusal(&self) -> std::result::Result<server_api::misc::LastRefusalResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .last_refusal(self.authed(server_api::misc::LastRefusalRequest {}))
+            .await?
+            .into_inner())
+    }
+
+    /// This player's search options, read (`set` false) or set (0.5.8's R10).
+    pub async fn search_options(
+        &self,
+        set: bool,
+        widen_after_secs: u32,
+        prefer_dedicated: bool,
+        start_lobby: bool,
+    ) -> std::result::Result<server_api::misc::SearchOptionsResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .search_options(self.authed(server_api::misc::SearchOptionsRequest {
+                set,
+                widen_after_secs,
+                prefer_dedicated,
+                start_lobby,
+            }))
+            .await?
+            .into_inner())
+    }
+
+    /// The seat a lost connection left in a match, read or taken back (0.5.8's R12).
+    pub async fn rejoin(&self, now: bool) -> std::result::Result<server_api::misc::RejoinResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .rejoin(self.authed(server_api::misc::RejoinRequest { now }))
+            .await?
+            .into_inner())
+    }
+
     /// Players online and in matches (0.5.7's R15).
     pub async fn online_counts(&self) -> std::result::Result<server_api::misc::OnlineCountsResponse, tonic::Status> {
         Ok(MiscClient::new(self.api.clone())
