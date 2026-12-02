@@ -37,8 +37,9 @@
 <tr><td><b>Modes</b></td><td>Co-op and Spies vs Mercs: Find Teammate, Quick Match, lobby and private-match invites</td></tr>
 <tr><td><b>Friends</b></td><td>Friends-only lists and invites, joining a friend's game without an invite, blocking, player search, and chat</td></tr>
 <tr><td><b>Internet play</b></td><td>No VPN or port forwarding: the server tells your game its public address, and relays matches when a router can't be reached</td></tr>
+<tr><td><b>Lost content</b></td><td>The pre-order, DLC and Uplay-reward weapons, suits, skins and missions only Ubisoft's servers could hand out, for every player, and the 75-SP1 pistol the released game left out (read from your own game files)</td></tr>
 <tr><td><b>Your account</b></td><td>No password to remember: your launcher's identity finds your account, from any PC</td></tr>
-<tr><td><b>Fair play</b></td><td>Bans that hold for the PC, report-only checks on the game's clock, code and files (naming known cheat tables and trainers by what they patch), known cheat tools running beside the game (only the names of tools it recognises are sent, never a list of your programs), other players' games noticing impossible movement, and match recordings the admins can replay when you report a player</td></tr>
+<tr><td><b>Fair play</b></td><td>Bans that hold for the PC, report-only checks on the game's clock, code and files (naming known cheat tables and trainers by what they patch), known cheat tools running beside the game (only the names of tools it recognises are sent, never a list of your programs), values a trainer holds (ammo, health, the execute meter), other players' games noticing impossible movement, and match recordings the admins can replay when you report a player</td></tr>
 <tr><td><b>Security</b></td><td>Sign-ins never travel unencrypted; your account gets its own random password; the launcher and the servers install only releases signed with the release key, and the servers update themselves</td></tr>
 </table>
 
@@ -95,10 +96,11 @@ Tell us how it goes: bugs, ideas and questions are all welcome as [issues](https
 - **Online co-op and Spies vs Mercs:** Find Teammate, Quick Match, lobby invites and invites into private matches, with a Matches tab of every public match.
 - **Internet play without a VPN:** public addresses from the server, router port forwarding, and relays near every region when a router can't be reached.
 - **A guided setup:** game detection, the client installed, your account found or made with your identity, your save brought over (or a rank 5 one), then a Status card with a fix for each problem.
+- **The game's lost content:** the pre-order, DLC and Uplay-reward items and missions for every player, and the 75-SP1 pistol back in the game.
 - **An in-game overlay:** friends and what they're playing, requests, player search and blocking, chat, invites and lobby limits.
 - **One identity, every server:** no username or password to remember; friends follow you between a network's servers.
 - **Fixes for the game's own crashes,** patched in memory, and crash reports that get the rest fixed.
-- **Fair play:** bans that hold for the PC, report-only checks, and match recordings the admins can replay.
+- **Fair play:** bans that hold for the PC, report-only checks that know the public cheat tables, trainers and cheat tools by name, and match recordings the admins can replay.
 - **Linux and Steam Deck:** a native Linux launcher, and Proton and Wine support in the client.
 - **Signed updates** for the launcher and the servers, checked against the release key.
 - **For server operators:** one-script installs, a network of servers sharing friends through a coordinator, automatic updates in booked windows, backups, failover and an admin UI.
