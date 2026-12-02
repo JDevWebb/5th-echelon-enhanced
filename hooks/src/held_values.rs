@@ -196,7 +196,11 @@ pub fn gadgets(pawn: usize) -> Option<Vec<Vec<usize>>> {
                 return None;
             }
             let n = read_u32(group + 0x30).filter(|n| *n <= 64)?;
-            let items = if n == 0 { Vec::new() } else { (0..n as usize).map(|i| pointer(pointer(group + 0x2C)? + i * 4)).collect::<Option<Vec<_>>>()? };
+            let items = if n == 0 {
+                Vec::new()
+            } else {
+                (0..n as usize).map(|i| pointer(pointer(group + 0x2C)? + i * 4)).collect::<Option<Vec<_>>>()?
+            };
             groups.push(items);
         }
     }
@@ -281,19 +285,25 @@ impl HeldValues {
         let mut out = Vec::new();
         if let Some((current, after_hit, since_hit)) = health(pawn) {
             if let Some(n) = self.health.sample_at(now, current, after_hit, since_hit, coop) {
-                out.push(format!("health put back up right after a hit, {n} times this match (now {current:.0}, the hit left {after_hit:.0})"));
+                out.push(format!(
+                    "health put back up right after a hit, {n} times this match (now {current:.0}, the hit left {after_hit:.0})"
+                ));
             }
         }
         if let Some((level, ready, executing, consuming)) = execute(pawn) {
             if let Some(n) = self.execute.sample(now, level, ready, executing, consuming) {
-                out.push(format!("execute meter still full after {n} executes that use it up this match (at {level:.2}, ready at {ready:.2})"));
+                out.push(format!(
+                    "execute meter still full after {n} executes that use it up this match (at {level:.2}, ready at {ready:.2})"
+                ));
             }
         }
         if let Some(groups) = gadgets(pawn) {
             match self.gadgets.sample(now, &groups, &class_of) {
                 // Not reported: on the gamebox (2 Dec) an honest merc who threw nothing was seen
                 // "refilled" 4 times, so the game replaces its items' objects itself. Logged only.
-                GadgetsSeen::Refilled(n) => tracing::info!("Character switches: gadget items replaced by new ones of the same kind {n} times this match (not reported: the game does it too)"),
+                GadgetsSeen::Refilled(n) => {
+                    tracing::info!("Character switches: gadget items replaced by new ones of the same kind {n} times this match (not reported: the game does it too)")
+                }
                 GadgetsSeen::Doubled => out.push(String::from("a gadget group lists the same item twice (its count written over)")),
                 GadgetsSeen::Nothing => {}
             }

@@ -208,12 +208,26 @@ impl pawns::Watcher for PawnSwitches {
         #[cfg(all(feature = "test-commands", not(feature = "patch-free")))]
         if crate::mouse_turn_fix::test::on() {
             let own: Vec<&pawns::Sample> = characters.iter().filter(|c| self.own(c)).collect();
-            let shown: Vec<&pawns::Sample> = if own.is_empty() { characters.iter().filter(|c| c.control.is_some()).take(4).collect() } else { own };
+            let shown: Vec<&pawns::Sample> = if own.is_empty() {
+                characters.iter().filter(|c| c.control.is_some()).take(4).collect()
+            } else {
+                own
+            };
             let line: Vec<String> = shown
                 .iter()
-                .filter_map(|c| c.rotation.map(|(pitch, yaw)| format!("{:#x} {} yaw {yaw} pitch {pitch} speed {:.0}", c.object, c.class, c.ground_speed)))
+                .filter_map(|c| {
+                    c.rotation
+                        .map(|(pitch, yaw)| format!("{:#x} {} yaw {yaw} pitch {pitch} speed {:.0}", c.object, c.class, c.ground_speed))
+                })
                 .collect();
-            info!("Mouse test: facing {}", if line.is_empty() { format!("unknown ({} characters)", characters.len()) } else { line.join("; ") });
+            info!(
+                "Mouse test: facing {}",
+                if line.is_empty() {
+                    format!("unknown ({} characters)", characters.len())
+                } else {
+                    line.join("; ")
+                }
+            );
         }
         let (state, under_way, _) = rs::current();
         if !under_way {
@@ -244,7 +258,11 @@ impl pawns::Watcher for PawnSwitches {
             let alive = health_system(own.object).map_or(own.health.is_none_or(|h| h > 0), |(current, ..)| current > 0.0);
             if let Some(jumps) = self.teleport.sample(now.duration_since(self.started).as_secs_f32(), own.object, own.at, alive) {
                 let said: Vec<String> = jumps.iter().map(|d| format!("{d:.0}")).collect();
-                let detail = format!("own character jumped {} times in this match, by {} game units (running covers about 65 between samples)", jumps.len(), said.join(", "));
+                let detail = format!(
+                    "own character jumped {} times in this match, by {} game units (running covers about 65 between samples)",
+                    jumps.len(),
+                    said.join(", ")
+                );
                 warn!("Character switches: {detail}");
                 #[allow(clippy::cast_precision_loss)]
                 let count = jumps.len() as f64;
@@ -257,7 +275,12 @@ impl pawns::Watcher for PawnSwitches {
             }
         }
         // Ammo held while firing (every sample: the bullet history keeps the last 32 shots).
-        if let Some((weapon, total)) = characters.iter().find(|c| self.own(c)).and_then(|own| own.weapon).and_then(|w| Some((w, crate::ammo_watch::total(w)?))) {
+        if let Some((weapon, total)) = characters
+            .iter()
+            .find(|c| self.own(c))
+            .and_then(|own| own.weapon)
+            .and_then(|w| Some((w, crate::ammo_watch::total(w)?)))
+        {
             let times: Vec<f32> = pawns::shots(tables, weapon).iter().map(|s| s.2).collect();
             if let crate::ammo_watch::Seen::Held(shots, level) = self.ammo.sample(weapon, total, &times) {
                 let detail = format!("own weapon's ammo stayed at {level} across {shots} shots, nothing refilling it");

@@ -305,9 +305,14 @@ fn held_archetypes(f: &Found) -> (Vec<(String, usize)>, usize) {
         }
         let candidates = name_candidates(f, a);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!("Weapons: a held weapon's archetype (at +{:#x} of it) could be called: object {:?}, m_Name {:?} / {:?}, mesh {:?}",
+            tracing::info!(
+                "Weapons: a held weapon's archetype (at +{:#x} of it) could be called: object {:?}, m_Name {:?} / {:?}, mesh {:?}",
                 (0..WEAPON_SCAN).step_by(4).find(|at| read_u32(weapon + at) == Some(a as u32)).unwrap_or(0),
-                candidates[0], candidates[1], candidates[2], candidates[3]);
+                candidates[0],
+                candidates[1],
+                candidates[2],
+                candidates[3]
+            );
         }
         match candidates.into_iter().flatten().next() {
             Some(n) if out.iter().any(|(m, _)| *m == n) => shared.push(n),
@@ -330,7 +335,9 @@ pub fn firing_components(weapon: usize) -> Vec<usize> {
     let Some((class, _)) = found().and_then(|f| f.firing.as_ref()) else { return Vec::new() };
     let mut out = Vec::new();
     for at in (0..WEAPON_SCAN).step_by(4) {
-        let Some(p) = read_u32(weapon + at).filter(|p| *p >= 0x10000).map(|p| p as usize) else { continue };
+        let Some(p) = read_u32(weapon + at).filter(|p| *p >= 0x10000).map(|p| p as usize) else {
+            continue;
+        };
         if out.contains(&p) || read_u32(p + 0x28) != Some(weapon as u32) {
             continue;
         }

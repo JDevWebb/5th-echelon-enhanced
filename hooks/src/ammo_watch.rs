@@ -81,7 +81,13 @@ impl AmmoWatch {
     pub fn sample(&mut self, weapon: usize, total: i64, shot_times: &[f32]) -> Seen {
         let newest = shot_times.iter().copied().fold(0.0f32, f32::max);
         if weapon != self.weapon {
-            *self = Self { weapon, level: total, shots: 0, newest_shot: newest, said: self.said };
+            *self = Self {
+                weapon,
+                level: total,
+                shots: 0,
+                newest_shot: newest,
+                said: self.said,
+            };
             return Seen::Nothing;
         }
         #[allow(clippy::cast_possible_truncation)]

@@ -41,43 +41,228 @@ pub struct Known {
 pub const NEAR: usize = 16;
 
 pub const KNOWN: &[Known] = &[
-    Known { what: "infinite health or one-hit kills", tools: "STN table", pattern: "D9 41 6C C3 CC CC CC CC CC CC CC CC CC CC CC CC D9 E8", harmless: false },
-    Known { what: "infinite health or two-hit kills", tools: "FLiNG", pattern: "0F 57 C0 0F 2F 41 6C 72 06 B8 01 00 00 00 C3", harmless: false },
-    Known { what: "god mode", tools: "Paul44 table; FLiNG", pattern: "8B BE DC 04 00 00 85 FF 74", harmless: false },
-    Known { what: "unlimited ammo or no reload", tools: "STN table", pattern: "8B 70 08 03 70 04", harmless: false },
-    Known { what: "unlimited ammo or no reload", tools: "FLiNG; Paul44 table; LinGon; Abolfazl.k", pattern: "3B CA 7C F0 33 C0 5E C3 8B 40 08 5E C3", harmless: false },
-    Known { what: "unlimited ammo or no reload", tools: "MrAntiFun +7; Abolfazl.k", pattern: "FF FF 8B 55 08 89 57 04 5F 85", harmless: false },
-    Known { what: "execute always ready", tools: "STN table; FLiNG; LinGon", pattern: "F3 0F 10 4E 2C 0F 5A C9 F2 0F 58 C1 0F", harmless: false },
-    Known { what: "execute always ready", tools: "Paul44 table", pattern: "09 86 FF F3 0F 10 46 2C", harmless: false },
-    Known { what: "money", tools: "STN table; Paul44 table; FLiNG; LinGon", pattern: "3B C7 74 0B 8B 40 28 50 8B CE E8", harmless: false },
-    Known { what: "no recoil", tools: "FLiNG; LinGon", pattern: "F3 0F 11 86 6C 15 00 00 5E 8B E5 5D C2", harmless: false },
-    Known { what: "max accuracy", tools: "FLiNG; LinGon", pattern: "F3 0F 10 8E C0 01 00 00 0F 5A DA F3 0F 5A C0 F2", harmless: false },
-    Known { what: "frozen enemies", tools: "FLiNG", pattern: "F3 0F 11 80 9C 01 00 00 F3 0F 11 88 A0 01 00 00", harmless: false },
-    Known { what: "teleport", tools: "FLiNG; Paul44 table", pattern: "F3 0F 10 86 9C 00 00 00 F3 0F 10 8E 50 02 00 00", harmless: false },
-    Known { what: "free roam (flying)", tools: "Paul44 table", pattern: "66 0F D6 83 9C 00 00 00 8B 46", harmless: false },
-    Known { what: "invisibility", tools: "Paul44 table", pattern: "00 8B 82 74 03 00 00 C1", harmless: false },
-    Known { what: "one-hit kills", tools: "Paul44 table", pattern: "D9 46 6C DD 5D F0", harmless: false },
-    Known { what: "field of view", tools: "Paul44 table", pattern: "F3 0F 11 6E 34 F3 0F 11", harmless: false },
-    Known { what: "infinite gadgets", tools: "killerkrok555 table", pattern: "55 8B EC 83 EC 0C 53 8B 5D 0C 56 8B 75 08 8B 86 B0 00 00 00", harmless: false },
-    Known { what: "infinite drone", tools: "killerkrok555 table", pattern: "81 8E C4 07 00 00 00 00 08 00 56 51 E8 ?? ?? ?? ?? 83 C4 08 5E 8B E5 5D C2 04 00", harmless: false },
-    Known { what: "infinite drone", tools: "killerkrok555 table", pattern: "55 8B EC 80 7D 08 00 57 8B F9 8B 07 0F 84 DD 00 00 00", harmless: false },
-    Known { what: "infinite sticky cameras", tools: "killerkrok555 table", pattern: "8B 8E D4 08 00 00 85 C9 74 06 56 E8 ?? ?? ?? ?? 5E C3", harmless: false },
-    Known { what: "infinite drone range", tools: "killerkrok555 table", pattern: "66 0F 2F C1 0F 86 D8 00 00 00 84 C9 78 0E", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "0F 5A C4 0F 5A D2 F2 0F 59 C2", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "F3 0F 11 46 04 EB 04 84 C9 74 12", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "55 8B EC 83 EC 08 56 8B F1 8B 8E 94 00 00 00 B0 01", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "F3 0F 11 4F 38 C6 47 34 00 0F 2F 4E 04", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "66 0F 5A C8 84 DB 75 14", harmless: false },
-    Known { what: "sonar boost", tools: "killerkrok555 table", pattern: "55 8B EC 51 8B 45 08 85 C0 75 06 D9 EE 8B E5 5D C3 8B 80 38 05 00 00", harmless: false },
-    Known { what: "sonar without static", tools: "killerkrok555 table", pattern: "8B 9D 50 FD FF FF 83 C4 0C 8B 85 6C FD FF FF", harmless: false },
-    Known { what: "goggles that can't be jammed", tools: "killerkrok555 table", pattern: "8A 5D 08 88 55 FF 75 0D 84 DB", harmless: false },
-    Known { what: "unknown (a list's flag test)", tools: "an injected Trainer.dll; not yet identified", pattern: "8C 00 00 00 01 0F 84 E5 00 00", harmless: false },
-    Known { what: "ghost mode (not detected)", tools: "MrAntiFun +7; Abolfazl.k", pattern: "74 07 8B 11 8B 42 74 FF D0 85", harmless: false },
-    Known { what: "execute always ready", tools: "MrAntiFun +7", pattern: "75 ?? 56 8B B1 70 01 00 00", harmless: false },
-    Known { what: "infinite health or more damage to enemies", tools: "MrAntiFun +7; Abolfazl.k", pattern: "F2 0F 5C C1 66 0F 5A C0 F3 0F 11 46 6C 0F 57 C0 0F 2F 46 6C", harmless: false },
-    Known { what: "money", tools: "MrAntiFun +7", pattern: "2B C7 EB 02 33 C0 6A 00 50 B9", harmless: false },
-    Known { what: "content unlock (maps, weapons, DLC)", tools: "SCB Unlocker (Blacklist_unlock.dll)", pattern: "EC 83 EC 28 8B 45 0C F3", harmless: true },
-    Known { what: "content unlock (maps, weapons, DLC)", tools: "SCB Unlocker (Blacklist_unlock.dll)", pattern: "C8 F2 0F 2C C1 3D 00 80 FF FF 7D 07", harmless: true },
+    Known {
+        what: "infinite health or one-hit kills",
+        tools: "STN table",
+        pattern: "D9 41 6C C3 CC CC CC CC CC CC CC CC CC CC CC CC D9 E8",
+        harmless: false,
+    },
+    Known {
+        what: "infinite health or two-hit kills",
+        tools: "FLiNG",
+        pattern: "0F 57 C0 0F 2F 41 6C 72 06 B8 01 00 00 00 C3",
+        harmless: false,
+    },
+    Known {
+        what: "god mode",
+        tools: "Paul44 table; FLiNG",
+        pattern: "8B BE DC 04 00 00 85 FF 74",
+        harmless: false,
+    },
+    Known {
+        what: "unlimited ammo or no reload",
+        tools: "STN table",
+        pattern: "8B 70 08 03 70 04",
+        harmless: false,
+    },
+    Known {
+        what: "unlimited ammo or no reload",
+        tools: "FLiNG; Paul44 table; LinGon; Abolfazl.k",
+        pattern: "3B CA 7C F0 33 C0 5E C3 8B 40 08 5E C3",
+        harmless: false,
+    },
+    Known {
+        what: "unlimited ammo or no reload",
+        tools: "MrAntiFun +7; Abolfazl.k",
+        pattern: "FF FF 8B 55 08 89 57 04 5F 85",
+        harmless: false,
+    },
+    Known {
+        what: "execute always ready",
+        tools: "STN table; FLiNG; LinGon",
+        pattern: "F3 0F 10 4E 2C 0F 5A C9 F2 0F 58 C1 0F",
+        harmless: false,
+    },
+    Known {
+        what: "execute always ready",
+        tools: "Paul44 table",
+        pattern: "09 86 FF F3 0F 10 46 2C",
+        harmless: false,
+    },
+    Known {
+        what: "money",
+        tools: "STN table; Paul44 table; FLiNG; LinGon",
+        pattern: "3B C7 74 0B 8B 40 28 50 8B CE E8",
+        harmless: false,
+    },
+    Known {
+        what: "no recoil",
+        tools: "FLiNG; LinGon",
+        pattern: "F3 0F 11 86 6C 15 00 00 5E 8B E5 5D C2",
+        harmless: false,
+    },
+    Known {
+        what: "max accuracy",
+        tools: "FLiNG; LinGon",
+        pattern: "F3 0F 10 8E C0 01 00 00 0F 5A DA F3 0F 5A C0 F2",
+        harmless: false,
+    },
+    Known {
+        what: "frozen enemies",
+        tools: "FLiNG",
+        pattern: "F3 0F 11 80 9C 01 00 00 F3 0F 11 88 A0 01 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "teleport",
+        tools: "FLiNG; Paul44 table",
+        pattern: "F3 0F 10 86 9C 00 00 00 F3 0F 10 8E 50 02 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "free roam (flying)",
+        tools: "Paul44 table",
+        pattern: "66 0F D6 83 9C 00 00 00 8B 46",
+        harmless: false,
+    },
+    Known {
+        what: "invisibility",
+        tools: "Paul44 table",
+        pattern: "00 8B 82 74 03 00 00 C1",
+        harmless: false,
+    },
+    Known {
+        what: "one-hit kills",
+        tools: "Paul44 table",
+        pattern: "D9 46 6C DD 5D F0",
+        harmless: false,
+    },
+    Known {
+        what: "field of view",
+        tools: "Paul44 table",
+        pattern: "F3 0F 11 6E 34 F3 0F 11",
+        harmless: false,
+    },
+    Known {
+        what: "infinite gadgets",
+        tools: "killerkrok555 table",
+        pattern: "55 8B EC 83 EC 0C 53 8B 5D 0C 56 8B 75 08 8B 86 B0 00 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "infinite drone",
+        tools: "killerkrok555 table",
+        pattern: "81 8E C4 07 00 00 00 00 08 00 56 51 E8 ?? ?? ?? ?? 83 C4 08 5E 8B E5 5D C2 04 00",
+        harmless: false,
+    },
+    Known {
+        what: "infinite drone",
+        tools: "killerkrok555 table",
+        pattern: "55 8B EC 80 7D 08 00 57 8B F9 8B 07 0F 84 DD 00 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "infinite sticky cameras",
+        tools: "killerkrok555 table",
+        pattern: "8B 8E D4 08 00 00 85 C9 74 06 56 E8 ?? ?? ?? ?? 5E C3",
+        harmless: false,
+    },
+    Known {
+        what: "infinite drone range",
+        tools: "killerkrok555 table",
+        pattern: "66 0F 2F C1 0F 86 D8 00 00 00 84 C9 78 0E",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "0F 5A C4 0F 5A D2 F2 0F 59 C2",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "F3 0F 11 46 04 EB 04 84 C9 74 12",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "55 8B EC 83 EC 08 56 8B F1 8B 8E 94 00 00 00 B0 01",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "F3 0F 11 4F 38 C6 47 34 00 0F 2F 4E 04",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "66 0F 5A C8 84 DB 75 14",
+        harmless: false,
+    },
+    Known {
+        what: "sonar boost",
+        tools: "killerkrok555 table",
+        pattern: "55 8B EC 51 8B 45 08 85 C0 75 06 D9 EE 8B E5 5D C3 8B 80 38 05 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "sonar without static",
+        tools: "killerkrok555 table",
+        pattern: "8B 9D 50 FD FF FF 83 C4 0C 8B 85 6C FD FF FF",
+        harmless: false,
+    },
+    Known {
+        what: "goggles that can't be jammed",
+        tools: "killerkrok555 table",
+        pattern: "8A 5D 08 88 55 FF 75 0D 84 DB",
+        harmless: false,
+    },
+    Known {
+        what: "unknown (a list's flag test)",
+        tools: "an injected Trainer.dll; not yet identified",
+        pattern: "8C 00 00 00 01 0F 84 E5 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "ghost mode (not detected)",
+        tools: "MrAntiFun +7; Abolfazl.k",
+        pattern: "74 07 8B 11 8B 42 74 FF D0 85",
+        harmless: false,
+    },
+    Known {
+        what: "execute always ready",
+        tools: "MrAntiFun +7",
+        pattern: "75 ?? 56 8B B1 70 01 00 00",
+        harmless: false,
+    },
+    Known {
+        what: "infinite health or more damage to enemies",
+        tools: "MrAntiFun +7; Abolfazl.k",
+        pattern: "F2 0F 5C C1 66 0F 5A C0 F3 0F 11 46 6C 0F 57 C0 0F 2F 46 6C",
+        harmless: false,
+    },
+    Known {
+        what: "money",
+        tools: "MrAntiFun +7",
+        pattern: "2B C7 EB 02 33 C0 6A 00 50 B9",
+        harmless: false,
+    },
+    Known {
+        what: "content unlock (maps, weapons, DLC)",
+        tools: "SCB Unlocker (Blacklist_unlock.dll)",
+        pattern: "EC 83 EC 28 8B 45 0C F3",
+        harmless: true,
+    },
+    Known {
+        what: "content unlock (maps, weapons, DLC)",
+        tools: "SCB Unlocker (Blacklist_unlock.dll)",
+        pattern: "C8 F2 0F 2C C1 3D 00 80 FF FF 7D 07",
+        harmless: true,
+    },
 ];
 
 /// A known site found in the game's code: its offset in `.text`, its length, and what it is.
@@ -131,7 +316,11 @@ mod tests {
             assert!(p.len() >= 6, "{}: too short to be unique", k.what);
             assert!(p.first().is_some_and(Option::is_some), "{}: starts with a wildcard", k.what);
             assert_eq!(k.pattern.split_whitespace().count(), p.len());
-            assert!(k.pattern.split_whitespace().all(|b| b == "??" || (b.len() == 2 && u8::from_str_radix(b, 16).is_ok())), "{}", k.what);
+            assert!(
+                k.pattern.split_whitespace().all(|b| b == "??" || (b.len() == 2 && u8::from_str_radix(b, 16).is_ok())),
+                "{}",
+                k.what
+            );
         }
     }
 

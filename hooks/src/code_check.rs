@@ -96,7 +96,12 @@ fn modules_said(first: &[String]) -> Vec<String> {
             let said = match std::fs::read(&path) {
                 Ok(bytes) => {
                     let hash = sha2::Sha256::digest(&bytes);
-                    format!("{name} {} KB {:x}{}", bytes.len() / 1024, hash.iter().take(8).fold(0u64, |a, b| a << 8 | u64::from(*b)), if later { " (later)" } else { "" })
+                    format!(
+                        "{name} {} KB {:x}{}",
+                        bytes.len() / 1024,
+                        hash.iter().take(8).fold(0u64, |a, b| a << 8 | u64::from(*b)),
+                        if later { " (later)" } else { "" }
+                    )
                 }
                 Err(_) => format!("{name} (unreadable){}", if later { " (later)" } else { "" }),
             };
@@ -439,7 +444,11 @@ mod tests {
         let recoil = [0xF3, 0x0F, 0x11, 0x86, 0x6C, 0x15, 0x00, 0x00, 0x5E, 0x8B, 0xE5, 0x5D, 0xC2];
         text[0x200..0x200 + recoil.len()].copy_from_slice(&recoil);
         let sites = crate::cheat_catalogue::sites(&text);
-        let found = vec![(0x200, String::from("a jump to memory no module owns")), (0x205, String::from("bytes changed")), (0x50, String::from("bytes changed"))];
+        let found = vec![
+            (0x200, String::from("a jump to memory no module owns")),
+            (0x205, String::from("bytes changed")),
+            (0x50, String::from("bytes changed")),
+        ];
         assert_eq!(known_said(&found, &sites), ["no recoil (FLiNG; LinGon; +0x200 +0x205)"]);
         assert!(known_said(&found[2..], &sites).is_empty());
     }

@@ -2447,7 +2447,10 @@ impl Misc for MyMisc {
     async fn fair_play_check(&self, request: Request<misc::FairPlayCheckRequest>) -> Result<Response<misc::FairPlayCheckResponse>, Status> {
         let user_id = caller(&request)?;
         let r = request.into_inner();
-        if !matches!(r.check.as_str(), "speed" | "code" | "mods" | "self" | "heartbeat" | "weapon" | "pawn" | "name" | "trainer" | "tools" | "ammo" | "teleport" | "held") {
+        if !matches!(
+            r.check.as_str(),
+            "speed" | "code" | "mods" | "self" | "heartbeat" | "weapon" | "pawn" | "name" | "trainer" | "tools" | "ammo" | "teleport" | "held"
+        ) {
             return Err(Status::invalid_argument("Not a check"));
         }
         // W2 before 0.5.7 read the cheat switches on every firing component, templates in their

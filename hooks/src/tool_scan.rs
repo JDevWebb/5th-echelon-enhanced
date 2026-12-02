@@ -254,13 +254,22 @@ mod tests {
     fn scan_this_pc() {
         let (p, w, m) = (os::processes(), os::windows(), crate::code_check::modules());
         let with_paths = p.iter().filter(|(_, path)| !path.is_empty()).count();
-        println!("{} processes ({with_paths} with paths), {} windows, {} modules; found {:?}", p.len(), w.len(), m.len(), found(&p, &w, &m));
+        println!(
+            "{} processes ({with_paths} with paths), {} windows, {} modules; found {:?}",
+            p.len(),
+            w.len(),
+            m.len(),
+            found(&p, &w, &m)
+        );
         assert!(p.len() > 5 && with_paths > 0 && p.iter().any(|(n, _)| n.eq_ignore_ascii_case("explorer.exe") || n.eq_ignore_ascii_case("svchost.exe")));
     }
 
     #[test]
     fn each_tool_is_said_once() {
-        let procs = vec![(String::from("cheatengine-i386.exe"), String::new()), (String::from("cheatengine-x86_64.exe"), String::new())];
+        let procs = vec![
+            (String::from("cheatengine-i386.exe"), String::new()),
+            (String::from("cheatengine-x86_64.exe"), String::new()),
+        ];
         let wins = vec![String::from("Cheat Engine 7.5")];
         let f = found(&procs, &wins, &[]);
         assert_eq!(f.into_iter().collect::<Vec<_>>(), ["Cheat Engine"]);

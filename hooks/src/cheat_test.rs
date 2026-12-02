@@ -91,7 +91,10 @@ pub fn start() {
                     "ammo" => {
                         held_ammo = ammo_entries(weapon).map(|e| (weapon, e));
                         AMMO.store(held_ammo.is_some(), Ordering::Relaxed);
-                        info!("Cheat test: ammo held: {:?}", held_ammo.as_ref().map(|(_, e)| e.iter().map(|(_, c, r)| (*c, *r)).collect::<Vec<_>>()));
+                        info!(
+                            "Cheat test: ammo held: {:?}",
+                            held_ammo.as_ref().map(|(_, e)| e.iter().map(|(_, c, r)| (*c, *r)).collect::<Vec<_>>())
+                        );
                     }
                     "health" => {
                         HEALTH.store(true, Ordering::Relaxed);

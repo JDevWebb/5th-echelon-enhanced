@@ -124,7 +124,12 @@ pub unsafe fn turn_per_second(scale: bool) {
     // The stub lives as long as the game.
     std::mem::forget(alloc);
 
-    let stats = Stats { last_dt: data.add(LAST_DT_AT) as usize, runs: data.add(RUNS_AT) as usize, sum_x: data.add(SUM_X_AT) as usize, scale };
+    let stats = Stats {
+        last_dt: data.add(LAST_DT_AT) as usize,
+        runs: data.add(RUNS_AT) as usize,
+        sum_x: data.add(SUM_X_AT) as usize,
+        scale,
+    };
     let stub = stub as usize;
     // Fusion Fix's DisableNegativeMouseAcceleration finds the clamp by `0F 28 C3 D9 86`, which
     // runs into the bytes this jump replaces: it NOPs the `movaps` (the 3 bytes before), and
@@ -164,7 +169,10 @@ unsafe fn jump_to_stub(site: mouse_turn::Site, stub: usize, stats: Stats) {
             site.patch, stub as u32
         );
     } else {
-        info!("mouse-turn-fix: test: measuring only, the factor held at 1 (look routine @ {:#010x}, stub {:#010x})", site.patch, stub as u32);
+        info!(
+            "mouse-turn-fix: test: measuring only, the factor held at 1 (look routine @ {:#010x}, stub {:#010x})",
+            site.patch, stub as u32
+        );
     }
     #[cfg(feature = "test-commands")]
     let _ = std::thread::Builder::new().name("fe-mouse-test".into()).spawn(move || test::measure(stats));
