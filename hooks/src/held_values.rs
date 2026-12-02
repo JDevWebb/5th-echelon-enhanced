@@ -61,9 +61,16 @@ pub fn health(pawn: usize) -> Option<(f32, f32, f32)> {
     Some((f(0x6C)?, f(0x74)?, f(0x70)?))
 }
 
+/// How long health may stay above a hit's with the regen timer not yet run before that counts
+/// as one more hit held (seconds, wall clock).
+pub const STUCK_FOR: f32 = 2.0;
+
 #[derive(Default)]
 pub struct HealthWatch {
     last_timer: f32,
+    last_after: Option<f32>,
+    /// Since when health has been above the last hit's with the timer not run.
+    stuck_since: Option<f32>,
     /// This hit was already judged.
     judged: bool,
     held: u32,
@@ -71,18 +78,41 @@ pub struct HealthWatch {
 }
 
 impl HealthWatch {
-    /// A sample; Some(hits) when health put back up after hits is to be told.
+    /// A sample without the stuck-timer rule (the tests' hits).
+    #[cfg(test)]
     pub fn sample(&mut self, current: f32, after_hit: f32, since_hit: f32) -> Option<u32> {
-        // A new hit: the timer went back.
-        if since_hit < self.last_timer {
+        self.sample_at(0.0, current, after_hit, since_hit, true)
+    }
+
+    /// A sample at `now` (seconds). A freeze that holds health at max keeps the regen timer
+    /// from running (it runs only below max), so after the first hit it stays at 0 and a later
+    /// hit doesn't set it back (the gamebox, 2 Dec): health above the hit's with the timer not
+    /// run, for [`STUCK_FOR`], is one more hit held, again every [`STUCK_FOR`]. In play health
+    /// only rises seconds after the timer starts, so that never lasts; not in co-op (`coop`),
+    /// where a revive raises it.
+    pub fn sample_at(&mut self, now: f32, current: f32, after_hit: f32, since_hit: f32, coop: bool) -> Option<u32> {
+        // A new hit: the timer went back, or the hit left another value.
+        if since_hit < self.last_timer || self.last_after.is_some_and(|a| (a - after_hit).abs() > 0.5) {
             self.judged = false;
         }
         self.last_timer = since_hit;
-        if self.judged || since_hit > HIT_FRESH || since_hit < 0.0 {
+        self.last_after = Some(after_hit);
+        let raised = current > after_hit + RAISED;
+        let fresh = (0.0..=HIT_FRESH).contains(&since_hit);
+        if !coop && raised && fresh {
+            let since = *self.stuck_since.get_or_insert(now);
+            if now - since >= STUCK_FOR {
+                self.stuck_since = Some(now);
+                self.judged = false;
+            }
+        } else {
+            self.stuck_since = None;
+        }
+        if self.judged || !fresh {
             return None;
         }
         self.judged = true;
-        if current > after_hit + RAISED {
+        if raised {
             self.held += 1;
             if self.held >= HEALTH_TOLD_AT && !self.said {
                 self.said = true;
@@ -247,10 +277,10 @@ pub struct HeldValues {
 
 impl HeldValues {
     /// A sample of the own character `pawn` at `now`: what's to be told, as (check detail) lines.
-    pub fn sample(&mut self, now: f32, pawn: usize) -> Vec<String> {
+    pub fn sample(&mut self, now: f32, pawn: usize, coop: bool) -> Vec<String> {
         let mut out = Vec::new();
         if let Some((current, after_hit, since_hit)) = health(pawn) {
-            if let Some(n) = self.health.sample(current, after_hit, since_hit) {
+            if let Some(n) = self.health.sample_at(now, current, after_hit, since_hit, coop) {
                 out.push(format!("health put back up right after a hit, {n} times this match (now {current:.0}, the hit left {after_hit:.0})"));
             }
         }
@@ -297,6 +327,46 @@ mod tests {
             }
         }
         assert_eq!(told, Some(HEALTH_TOLD_AT));
+    }
+
+    #[test]
+    fn health_frozen_at_max_with_the_timer_stuck_is_said_and_regen_is_not() {
+        // A freeze: one hit, health straight back to max, the timer never runs.
+        let mut w = HealthWatch::default();
+        let mut told = None;
+        w.sample_at(0.0, 90.0, 90.0, 0.0, false);
+        for k in 1..100 {
+            let t = k as f32 * 0.1;
+            if let Some(n) = w.sample_at(t, 90.0, 60.0, 0.0, false) {
+                told = Some((n, t));
+            }
+        }
+        let (n, t) = told.expect("told");
+        assert_eq!(n, HEALTH_TOLD_AT);
+        assert!(t >= 2.0 * STUCK_FOR, "{t}");
+        // Play: hit, the timer runs, regen raises health seconds later.
+        let mut w = HealthWatch::default();
+        let mut timer = 10.0;
+        let mut current = 90.0f32;
+        let mut after = 90.0f32;
+        for k in 0..600 {
+            let t = k as f32 * 0.1;
+            if k % 100 == 0 {
+                current -= 30.0;
+                after = current;
+                timer = 0.0;
+            }
+            timer += 0.1;
+            if timer > 3.0 {
+                current = (current + 1.0).min(90.0);
+            }
+            assert_eq!(w.sample_at(t, current, after, timer, false), None, "at {t}");
+        }
+        // Co-op: not counted while stuck.
+        let mut w = HealthWatch::default();
+        for k in 0..100 {
+            assert_eq!(w.sample_at(k as f32 * 0.1, 90.0, 60.0, 0.0, true), None);
+        }
     }
 
     #[test]

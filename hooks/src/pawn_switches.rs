@@ -229,7 +229,7 @@ impl pawns::Watcher for PawnSwitches {
         }
         // Health, the execute meter and gadgets held (every sample).
         if let Some(own) = characters.iter().find(|c| self.own(c)) {
-            for detail in self.held.sample(now.duration_since(self.started).as_secs_f32(), own.object) {
+            for detail in self.held.sample(now.duration_since(self.started).as_secs_f32(), own.object, coop(&state)) {
                 warn!("Character switches: {detail}");
                 let spawned = std::thread::Builder::new().name("fe-held-check".into()).spawn(move || {
                     crate::api::fair_play_check("held", &detail, 1.0, hooks_config::running_under_wine());
