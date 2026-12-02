@@ -19,6 +19,8 @@
 //!   how many item objects a group holds. A throw takes the item out; a refill cheat gives a new
 //!   object of the same class at once (`0xAEEA70`). Taken out and a new one in within
 //!   [`REFILL_WITHIN`], or the same item twice in a group (a count frozen over the list), is held.
+//!   Only the doubled item is reported: the gamebox (2 Dec) showed the game itself replacing
+//!   items with new ones of the same kind, so a refill is only logged.
 
 use std::collections::HashSet;
 
@@ -260,7 +262,9 @@ impl HeldValues {
         }
         if let Some(groups) = gadgets(pawn) {
             match self.gadgets.sample(now, &groups, &class_of) {
-                GadgetsSeen::Refilled(n) => out.push(format!("gadgets refilled as they were used, {n} times this match (an item out and a new one of the same kind in within {REFILL_WITHIN} s)")),
+                // Not reported: on the gamebox (2 Dec) an honest merc who threw nothing was seen
+                // "refilled" 4 times, so the game replaces its items' objects itself. Logged only.
+                GadgetsSeen::Refilled(n) => tracing::info!("Character switches: gadget items replaced by new ones of the same kind {n} times this match (not reported: the game does it too)"),
                 GadgetsSeen::Doubled => out.push(String::from("a gadget group lists the same item twice (its count written over)")),
                 GadgetsSeen::Nothing => {}
             }

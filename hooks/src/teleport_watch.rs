@@ -71,6 +71,15 @@ impl TeleportWatch {
         }
         if let Some((then, before)) = self.last {
             let length = distance(at, before);
+            #[cfg(feature = "test-commands")]
+            if length > JUMP {
+                tracing::info!(
+                    "Teleport watch: test: a move of {length:.0} in {:.2} s, {:.1} s after the character was new, pending {:?}, snapped back {snapped_back}",
+                    now - then,
+                    now - self.since,
+                    self.pending.map(|p| p.2)
+                );
+            }
             if !snapped_back && now - then <= GAP && length > JUMP && now - self.since >= NEW_FOR && self.pending.is_none() {
                 self.pending = Some((now, at, length));
             }

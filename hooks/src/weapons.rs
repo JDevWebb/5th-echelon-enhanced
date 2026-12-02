@@ -319,6 +319,31 @@ fn held_archetypes(f: &Found) -> (Vec<(String, usize)>, usize) {
     (out, unnamed)
 }
 
+/// A held weapon's firing components (WeaponFiringComponent, whose outer is the weapon): where
+/// the game keeps its ammo (`ammo_watch`). The weapon itself holds none (the gamebox, 2 Dec: its
+/// +0x154 and +0x158 are 0); the game's out-of-ammo check and the shot's spending run on the
+/// component (DX11 `0xe00560`, `0xe0abe0`, beside the switch word at +0xEC). Looked up in the
+/// object table once per weapon.
+pub fn firing_components(weapon: usize) -> Vec<usize> {
+    static CACHE: Mutex<Option<(usize, Instant, Vec<usize>)>> = Mutex::new(None);
+    let Some((class, _)) = found().and_then(|f| f.firing.as_ref()) else { return Vec::new() };
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((w, at, found)) = cache.as_ref() {
+        // A miss is looked for again after a while (the component may load after the weapon).
+        if *w == weapon && (!found.is_empty() || at.elapsed() < Duration::from_secs(5)) {
+            return found.clone();
+        }
+    }
+    let mut out = Vec::new();
+    crate::round_state::each_object(|o| {
+        if out.len() < 8 && crate::round_state::of_class(o, *class) && read_u32(o + 0x18) == Some(weapon as u32) {
+            out.push(o);
+        }
+    });
+    *cache = Some((weapon, Instant::now(), out.clone()));
+    out
+}
+
 /// Each loaded archetype's hash, by its name (attachments' too).
 fn read_all(f: &Found) -> BTreeMap<String, u32> {
     let mut out = BTreeMap::new();

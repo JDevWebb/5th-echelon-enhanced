@@ -61,10 +61,14 @@ fn gauge(pawn: usize) -> Option<usize> {
 
 /// The own weapon's ammo entries: (clip, reserve) addresses and values.
 fn ammo_entries(weapon: usize) -> Option<Vec<(usize, i32, i32)>> {
-    crate::ammo_watch::total(weapon)?;
-    let count = read_u32(weapon + 0x158)? as usize;
-    let list = read_u32(weapon + 0x154)? as usize;
-    (0..count).map(|i| list + i * 12).map(|e| Some((e, read::<i32>(e + 4)?, read::<i32>(e + 8)?))).collect()
+    let mut out = Vec::new();
+    for c in crate::weapons::firing_components(weapon) {
+        let Some((list, count)) = crate::ammo_watch::entries(c) else { continue };
+        for e in (0..count).map(|i| list + i * 12) {
+            out.push((e, read::<i32>(e + 4)?, read::<i32>(e + 8)?));
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn command() -> Option<String> {

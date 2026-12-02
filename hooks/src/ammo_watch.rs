@@ -5,7 +5,7 @@
 //! drop. Held level across [`SHOTS`] shots, with nothing refilling it, is told the server
 //! (`fair_play`, check `ammo`), once a match.
 //!
-//! The ammo is the weapon's own list (`+0x154`, its count at `+0x158`, entries of 12 bytes: an
+//! The ammo is the weapon's firing component's list (`+0x154`, its count at `+0x158`, entries of 12 bytes: an
 //! id, the clip at `+4`, the reserve at `+8`): where the game's out-of-ammo check and the shot's
 //! ammo spending read it (DX11 `0xe00560`, `0xe0abe0`, called from the weapon's fire at
 //! `0xe557c0`), and where the public tables and trainers write it. Read only when it looks like
@@ -23,8 +23,22 @@ const ENTRY: usize = 12;
 /// The most rounds a stock weapon carries in one entry (clip or reserve).
 const MOST: i32 = 2000;
 
-/// A weapon's total ammo (clips and reserves of every entry), when its list reads as one.
+/// A weapon's total ammo: its firing components' ([`crate::weapons::firing_components`]), each
+/// whose list reads as one; none when none does.
 pub fn total(weapon: usize) -> Option<i64> {
+    let totals: Vec<i64> = crate::weapons::firing_components(weapon).into_iter().filter_map(component_total).collect();
+    (!totals.is_empty()).then(|| totals.iter().sum())
+}
+
+/// A firing component's ammo entries' addresses (the cheat stand-ins hold them).
+#[cfg(feature = "test-commands")]
+pub fn entries(component: usize) -> Option<(usize, usize)> {
+    component_total(component)?;
+    Some((read_u32(component + LIST_AT)? as usize, read_u32(component + COUNT_AT)? as usize))
+}
+
+/// A firing component's total ammo (clips and reserves of every entry), when its list reads as one.
+fn component_total(weapon: usize) -> Option<i64> {
     let count = read_u32(weapon + COUNT_AT)?;
     if !(1..=8).contains(&count) {
         return None;
