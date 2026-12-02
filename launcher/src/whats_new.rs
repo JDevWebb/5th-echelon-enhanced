@@ -69,6 +69,22 @@ pub const RELEASES: &[Release] = &[
                 lead: "Joining a friend from the overlay",
                 rest: " works with more than 100 friends: the game said \"host has changed\" and never got in, while joining by search worked.",
             },
+            Fix {
+                lead: "Three more crashes in the game's own code",
+                rest: " are patched: a hit from something the game had lost track of, a noise reaching a computer-controlled character with nothing controlling it, and asking what a player holds when they hold nothing.",
+            },
+            Fix {
+                lead: "Quitting the game",
+                rest: " no longer ends now and then in a crash or a hang at the last moment.",
+            },
+            Fix {
+                lead: "A crash at start in the game's audio,",
+                rest: " set off by 0.5.6's own audio crash fix as it went in, is gone.",
+            },
+            Fix {
+                lead: "FusionMod",
+                rest: ", Fusion Fix's older releases, no longer crashes at start: 5th Echelon's changes wait for it, as they do for Fusion Fix.",
+            },
         ],
     },
     Release {
