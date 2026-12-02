@@ -67,6 +67,8 @@ struct Found {
     /// The archetypes' `m_Name` (an FName), when found: a name for an archetype reached through a
     /// held weapon whose own object name doesn't read.
     name_at: Option<u16>,
+    /// The archetypes' `m_SkeletalMesh` (the weapon's model, `SK_…`, one per gun), when found.
+    mesh_at: Option<u16>,
     /// The live weapons' class (WeaponFiringComponent) and its switches: (name, offset, bit).
     firing: Option<(u32, Vec<(&'static str, u16, u32)>)>,
 }
@@ -75,7 +77,7 @@ fn found() -> Option<&'static Found> {
     static FOUND: std::sync::OnceLock<Option<Found>> = std::sync::OnceLock::new();
     FOUND
         .get_or_init(|| {
-            let mut wanted = vec!["EWeaponArchetype", "WeaponFiringComponent", "Class", "m_Name"];
+            let mut wanted = vec!["EWeaponArchetype", "WeaponFiringComponent", "Class", "m_Name", "m_SkeletalMesh"];
             wanted.extend(STATS);
             wanted.extend(SWITCHES);
             let names = crate::round_state::name_indices(&wanted);
@@ -99,12 +101,15 @@ fn found() -> Option<&'static Found> {
                     Some((*stat, read::<u16>(prop + 0x3a)?, mask))
                 })
                 .collect::<Vec<_>>();
-            let name_at = names.get("m_Name").and_then(|i| {
-                let prop = crate::round_state::named(pack(*i, 0))
-                    .into_iter()
-                    .find(|p| read_u32(p + 0x18).is_some_and(|outer| owners.contains(&outer)))?;
-                read::<u16>(prop + 0x3a)
-            });
+            let field_at = |name: &str| {
+                names.get(name).and_then(|i| {
+                    let prop = crate::round_state::named(pack(*i, 0))
+                        .into_iter()
+                        .find(|p| read_u32(p + 0x18).is_some_and(|outer| owners.contains(&outer)))?;
+                    read::<u16>(prop + 0x3a)
+                })
+            };
+            let (name_at, mesh_at) = (field_at("m_Name"), field_at("m_SkeletalMesh"));
             let firing_classes = crate::round_state::classes_named(&names, "WeaponFiringComponent");
             let firing = firing_classes.first().and_then(|class| {
                 let owners: Vec<u32> = firing_classes.iter().map(|c| *c as u32).collect();
@@ -134,6 +139,7 @@ fn found() -> Option<&'static Found> {
                 class: read_u32(class + 0x20)?,
                 offsets,
                 name_at,
+                mesh_at,
                 firing,
             })
         })
@@ -262,27 +268,54 @@ fn usable_name(n: String) -> Option<String> {
     (!n.is_empty() && n != "None" && n.len() <= 96 && n.bytes().all(|b| b.is_ascii_graphic())).then_some(n)
 }
 
+/// What an archetype reached through a held weapon could be called, in the order tried. Its
+/// object name is no use in this build: it reads as its class's, `EWeaponArchetype`, for every
+/// gun (gamebox, 2 Dec: a merc's and a spy's weapon under one key, reported as an edit), so a
+/// name equal to the class's is never taken.
+fn name_candidates(f: &Found, a: usize) -> [Option<String>; 4] {
+    let class_name = read_u32(a + 0x24).and_then(|c| read_u32(c as usize + 0x20)).and_then(name_text);
+    let not_class = |n: String| usable_name(n).filter(|n| class_name.as_deref() != Some(n.as_str()) && n != "EWeaponArchetype");
+    [
+        read_u32(a + 0x20).and_then(name_text).and_then(not_class),
+        f.name_at.and_then(|at| read_u32(a + usize::from(at))).and_then(name_text).and_then(not_class),
+        f.name_at.and_then(|at| crate::pawns::fstring(a + usize::from(at))).and_then(not_class),
+        f.mesh_at
+            .and_then(|at| read_u32(a + usize::from(at)))
+            .filter(|m| *m >= 0x10000)
+            .and_then(|m| read_u32(m as usize + 0x20))
+            .and_then(name_text)
+            .and_then(usable_name)
+            .filter(|n| n.starts_with("SK_"))
+            .map(|n| format!("mesh:{n}")),
+    ]
+}
+
 /// The archetypes of the weapons characters hold, by name: (name, object). One whose name
-/// doesn't read is left out (never keyed by something two different weapons could share, which
-/// would read as an edit).
+/// doesn't read is left out, and so is a name two different archetypes share (never keyed by
+/// something two weapons could share, which would read as an edit).
 fn held_archetypes(f: &Found) -> (Vec<(String, usize)>, usize) {
     let mut out: Vec<(String, usize)> = Vec::new();
+    let mut shared: Vec<String> = Vec::new();
     let mut unnamed = 0;
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     for weapon in crate::pawns::live_weapons() {
         let Some(a) = archetype_of(f, weapon) else { continue };
         if out.iter().any(|(_, o)| *o == a) {
             continue;
         }
-        let name = read_u32(a + 0x20)
-            .and_then(name_text)
-            .and_then(usable_name)
-            .or_else(|| f.name_at.and_then(|at| read_u32(a + usize::from(at))).and_then(name_text).and_then(usable_name));
-        match name {
-            Some(n) if !out.iter().any(|(m, _)| *m == n) => out.push((n, a)),
-            Some(_) => {}
+        let candidates = name_candidates(f, a);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!("Weapons: a held weapon's archetype (at +{:#x} of it) could be called: object {:?}, m_Name {:?} / {:?}, mesh {:?}",
+                (0..WEAPON_SCAN).step_by(4).find(|at| read_u32(weapon + at) == Some(a as u32)).unwrap_or(0),
+                candidates[0], candidates[1], candidates[2], candidates[3]);
+        }
+        match candidates.into_iter().flatten().next() {
+            Some(n) if out.iter().any(|(m, _)| *m == n) => shared.push(n),
+            Some(n) => out.push((n, a)),
             None => unnamed += 1,
         }
     }
+    out.retain(|(n, _)| !shared.contains(n));
     (out, unnamed)
 }
 

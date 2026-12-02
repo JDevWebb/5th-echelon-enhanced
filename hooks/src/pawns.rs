@@ -252,7 +252,7 @@ fn characters(t: &Tables, from: &mut HashMap<&'static str, u32>) -> Vec<(usize, 
 }
 
 /// An FString's text: (pointer to its 8-bit characters, count with the NUL).
-fn fstring(at: usize) -> Option<String> {
+pub(crate) fn fstring(at: usize) -> Option<String> {
     let (data, count) = (read_u32(at)? as usize, read::<i32>(at + 4)?);
     if data == 0 || !(1..=64).contains(&count) {
         return None;
