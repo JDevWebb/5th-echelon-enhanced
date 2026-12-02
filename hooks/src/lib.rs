@@ -44,6 +44,8 @@ mod chat_relay;
 mod code_cave;
 mod cheat_catalogue;
 mod ammo_watch;
+#[cfg(feature = "test-commands")]
+mod cheat_test;
 mod held_values;
 mod teleport_watch;
 mod code_check;
@@ -479,6 +481,8 @@ fn init(hmodule: Option<HMODULE>) {
         code_check::start();
         // Known cheat tools running beside the game (0.5.8, report only; the launcher says so).
         tool_scan::start();
+        #[cfg(feature = "test-commands")]
+        cheat_test::start();
         // The checks' heartbeat in a match, and the add-on's check of its own code (H).
         fair_play_beat::start();
         // The characters, sampled for witness reports (F9) and match recordings (replays),

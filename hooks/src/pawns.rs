@@ -77,6 +77,12 @@ struct Bullets {
 }
 
 impl Tables {
+    /// Actor.Location's offset (the gamebox's cheat stand-ins: `cheat_test`).
+    #[cfg(feature = "test-commands")]
+    pub(crate) fn location_at(&self) -> u16 {
+        self.location
+    }
+
     pub fn has_classes(&self) -> bool {
         !self.pawn_classes.is_empty()
     }

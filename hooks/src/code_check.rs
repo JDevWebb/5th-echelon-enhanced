@@ -291,7 +291,7 @@ pub fn start() {
                 }
             }
             #[cfg(feature = "test-commands")]
-            test_poke(text, &before);
+            test_poke(text, &before, &sites);
             let now = snapshot();
             let found = crate::cheat_catalogue::without_harmless(foreign(text, &before, &now, original.as_deref(), mine), &sites);
             tell(&found, When::Running, wine);
@@ -308,15 +308,28 @@ pub fn start() {
 /// the game's code: one byte of padding between functions (a run of int3, never run) made a
 /// nop, written as a tool would (not through this add-on's own writes, which the check knows).
 #[cfg(feature = "test-commands")]
-fn test_poke(text: usize, code: &[u8]) {
+fn test_poke(text: usize, code: &[u8], sites: &[crate::cheat_catalogue::Site]) {
     let Some(file) = crate::LOG_PATH.get().and_then(|p| p.parent()).map(|d| d.join("gamebox-command")) else {
         return;
     };
-    if !std::fs::read_to_string(&file).is_ok_and(|t| t.trim() == "poke") {
-        return;
-    }
+    let Ok(command) = std::fs::read_to_string(&file) else { return };
+    // `poke known`: a padding byte within a known cheat's site (the STN table's health getter is
+    // followed by int3s), so the change is put down to that cheat.
+    let known = match command.trim() {
+        "poke" => false,
+        "poke known" => true,
+        _ => return,
+    };
     let _ = std::fs::remove_file(&file);
-    let Some(off) = code.windows(16).position(|w| w.iter().all(|b| *b == 0xcc)).map(|o| o + 8) else {
+    let off = if known {
+        sites
+            .iter()
+            .filter(|s| !s.known.harmless)
+            .find_map(|s| (s.at..s.at + s.len).find(|i| code.get(*i..*i + 2).is_some_and(|w| w == [0xcc, 0xcc])))
+    } else {
+        code.windows(16).position(|w| w.iter().all(|b| *b == 0xcc)).map(|o| o + 8)
+    };
+    let Some(off) = off else {
         warn!("Code check: test: no padding found to poke");
         return;
     };
