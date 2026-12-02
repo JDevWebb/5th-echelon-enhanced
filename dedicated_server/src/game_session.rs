@@ -1752,6 +1752,17 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
                     "under_way": crate::match_started::host_says_under_way(request.game_session_key.session_id),
                 }),
             );
+            // Their game may be the one that lost its connection (the host's drops it within
+            // seconds, the server's a minute later): remembered, for their seat (rejoin.rs).
+            crate::rejoin::removed(
+                removed,
+                crate::rejoin::Seat {
+                    room: request.game_session_key.session_id,
+                    host: user_id,
+                    session_type: request.game_session_key.type_id,
+                },
+                std::time::Instant::now(),
+            );
         }
         Ok(RemoveParticipantsResponse)
     }
@@ -2767,22 +2778,50 @@ pub fn forget_rooms(user_id: u32) {
 /// `user_id`'s game went quiet (not a quit): when they're a member of a public match, hosted by
 /// someone else, the seat is theirs for a minute (rejoin.rs, 0.5.8's R12). Call before their
 /// sessions are cleaned up.
-pub fn note_lost_seat(storage: &Storage, user_id: u32) {
-    let Ok(Ok(rooms)) = crate::storage::run(storage.member_sessions_async(user_id)) else {
-        return;
+pub fn note_lost_seat(logger: &Logger, storage: &Storage, user_id: u32) {
+    let rooms = match crate::storage::run(storage.member_sessions_async(user_id)) {
+        Ok(Ok(rooms)) => rooms,
+        Ok(Err(e)) | Err(e) => {
+            warn!(logger, "rejoin: couldn't read {user_id}'s rooms: {e}");
+            return;
+        }
     };
     let now = std::time::Instant::now();
-    for g in rooms.into_iter().filter(|g| attribute_value(&g.attributes, 113) == Some(0)) {
-        crate::rejoin::lost(
-            user_id,
-            crate::rejoin::Seat {
-                room: g.session_id,
-                host: g.creator_id,
-                session_type: g.session_type,
-            },
-            now,
-        );
-        break;
+    let mut seat = rooms.iter().find(|g| attribute_value(&g.attributes, 113) == Some(0)).map(|g| crate::rejoin::Seat {
+        room: g.session_id,
+        host: g.creator_id,
+        session_type: g.session_type,
+    });
+    // Not a member now: the host's game may have removed them already (it drops a game whose
+    // connection went within seconds, a minute before this connection expires), from a match
+    // that is still a public one with the host in it.
+    let mut after_removal = false;
+    if seat.is_none() {
+        if let Some(removed) = crate::rejoin::removed_from(user_id, now) {
+            if let Ok(Ok(Some((host, session_type, attributes)))) = crate::storage::run(storage.joinable_public_room_async(removed.room, user_id)) {
+                if attribute_value(&attributes, 113) == Some(0) {
+                    seat = Some(crate::rejoin::Seat {
+                        room: removed.room,
+                        host,
+                        session_type,
+                    });
+                    after_removal = true;
+                }
+            }
+        }
+    }
+    info!(
+        logger,
+        "rejoin: {user_id} lost their game's connection in {} room(s) as a member{}",
+        rooms.len(),
+        seat.map_or_else(String::new, |s| format!(
+            "; their seat in match {} is theirs for a minute{}",
+            s.room,
+            if after_removal { " (the host's game removed them first)" } else { "" }
+        ))
+    );
+    if let Some(seat) = seat {
+        crate::rejoin::lost(user_id, seat, now);
     }
 }
 

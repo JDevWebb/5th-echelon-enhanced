@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use hooks_addresses::catalogue;
 use hooks_addresses::chat_relay;
+use hooks_addresses::crash_fixes::ai_guards;
 use hooks_addresses::crash_fixes::async_linker;
 use hooks_addresses::crash_fixes::disruption;
 use hooks_addresses::crash_fixes::gear_list;
@@ -21,6 +22,7 @@ use hooks_addresses::crash_fixes::migration;
 use hooks_addresses::crash_fixes::movement;
 use hooks_addresses::crash_fixes::null_guards;
 use hooks_addresses::crash_fixes::particle;
+use hooks_addresses::crash_fixes::peer_wait;
 use hooks_addresses::crash_fixes::perception;
 use hooks_addresses::crash_fixes::ragdoll;
 use hooks_addresses::crash_fixes::scheme_pool;
@@ -122,6 +124,22 @@ fn check(path: &Path) -> bool {
         null_guards::stimulus(&img).map(|s| format!("site {:#010x}, next character {:#010x}", s.site, s.next_character)),
     );
     report("held-item-fix", null_guards::held_item(&img).map(|g| format!("getter {g:#010x}")));
+    report(
+        "group-fix",
+        ai_guards::group_member(&img).map(|g| format!("member test {:#010x}, next member {:#010x}", g.site, g.fail)),
+    );
+    report(
+        "slot-fix",
+        ai_guards::player_slot(&img).map(|g| format!("array read {:#010x}, goes on at {:#010x}", g.site, g.fail)),
+    );
+    report(
+        "zone-fix",
+        ai_guards::zone(&img).map(|g| format!("zone read {:#010x}, no-zone exit {:#010x}", g.site, g.fail)),
+    );
+    report(
+        "peer-wait-fix",
+        peer_wait::locate(&img).map(|w| format!("Sleep call operand {:#010x} (import {:#010x})", w.operand, w.sleep_import)),
+    );
     // DirectX 11 only: DirectX 9 uploads its video another way, without this code.
     if path.file_name().is_some_and(|n| n.to_string_lossy().contains("DX11")) {
         report(

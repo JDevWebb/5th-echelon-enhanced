@@ -4,6 +4,7 @@
 //! runs them on an executable on disk, to see that every fix finds its place in a build without
 //! starting the game. Nothing here writes anything.
 
+pub mod ai_guards;
 pub mod async_linker;
 pub mod disruption;
 pub mod gear_list;
@@ -12,6 +13,7 @@ pub mod migration;
 pub mod movement;
 pub mod null_guards;
 pub mod particle;
+pub mod peer_wait;
 pub mod perception;
 pub mod ragdoll;
 pub mod scheme_pool;

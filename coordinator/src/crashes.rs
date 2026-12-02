@@ -42,6 +42,14 @@ const MOST_FROM_A_REPORT: usize = 10;
 /// A crash from a report and one the game sent this close together, at the same place, by the
 /// same player, are one.
 const SAME_CRASH_WITHIN: i64 = 120;
+/// Two rows of one player at one place whose crash times are this close (seconds) are one
+/// crash stored twice (a game sends a run's last five at each start).
+const DUPLICATE_WITHIN: i64 = 2;
+/// A teardown record counts as after a normal exit if the game said it was closing up to this
+/// long before it (a player's clock is not the server's, so the window is wide) ...
+const EXIT_BEFORE: i64 = 120;
+/// ... or this long after.
+const EXIT_AFTER: i64 = 300;
 /// The setting that says the reports already here were read for crashes (once, on the first
 /// start with CT).
 const FROM_REPORTS_DONE: &str = "crashes_from_reports";
@@ -113,6 +121,83 @@ fn since_fix(release: &str, fixed_in: &str) -> bool {
         (Some(r), Some(f)) => r >= f,
         _ => false,
     }
+}
+
+/// Crashes known to be fixed, as data: (module contains (lowercase, empty for any), offset,
+/// release it was fixed in, note). The page shows them as marked `fixed`, like an admin's mark
+/// (which wins), and a crash seen again from that release on is an alert as for any fixed one.
+const BUILT_IN_FIXES: &[(&str, &str, &str, &str)] = &[
+    ("dx11", "+0x121efb", "0.5.6", "Customize Gear package (CG)"),
+    ("dx9", "+0x3ccf0b", "0.5.6", "Customize Gear package (CG)"),
+    ("blacklist", "+0x504e8", "0.5.0", ""),
+    ("blacklist", "+0x5bdb36", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
+    ("blacklist", "+0x5b9b03", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
+    ("dx9", "+0x8533e3", "0.5.6", "Ragdoll in co-op (the DX9 one)"),
+    ("blacklist", "+0x2ebf7", "0.5.6", "Boot video freeze"),
+    ("blacklist", "+0x2ed4a", "0.5.6", "Boot video freeze"),
+    ("blacklist", "+0xa72c73", "0.5.0", ""),
+    ("blacklist", "+0x6a88ce", "0.5.0", ""),
+    ("dx9", "+0x94129e", "0.5.0", ""),
+    ("blacklist", "+0x6f205a", "0.5.0", ""),
+    ("blacklist", "+0xb116b5", "0.5.0", ""),
+    ("", "+0xfa96", "0.4.6", ""),
+    ("fusionfix", "+0x55b8f", "0.5.4", "FusionFix, our hook was the cause"),
+    ("fusionfix", "+0x4ebfa", "0.5.4", "FusionFix, our hook was the cause"),
+    ("xaudio2", "+0x3da72", "0.5.6", "XAudio2 2.7, guarded since 0.5.6; not the driver"),
+    ("blacklist", "+0x9ee589", "0.5.8", "Pawn hit handler with no hit actor"),
+    ("blacklist", "+0xaec8a8", "0.5.8", "Noise stimulus to an NPC with no controller"),
+    ("blacklist", "+0xa5eb40", "0.5.8", "Item getter with no item held"),
+];
+
+/// The built-in `fixed` mark for a group's signature, if it is one of [`BUILT_IN_FIXES`].
+fn builtin_mark(sig: &str) -> Option<Mark> {
+    let place = sig.strip_prefix("freeze at ").unwrap_or(sig).to_ascii_lowercase();
+    let (module, offset) = place.split_once("+0x")?;
+    BUILT_IN_FIXES
+        .iter()
+        .find(|(m, off, _, _)| module.contains(m) && off.strip_prefix("+0x") == Some(offset))
+        .map(|(_, _, release, note)| Mark {
+            status: "fixed".into(),
+            fixed_in: (*release).into(),
+            note: (*note).into(),
+            by: "built-in".into(),
+            at: 0,
+        })
+}
+
+/// What a crash's module is, for the page: Some(label) for the ones that aren't plainly the
+/// game's own. `uplay_r1_loader.dll` is our add-on (it is installed under that name; the game's
+/// own loader is kept as `uplay_r1_loader.orig.dll`).
+fn module_label(sig: &str, stack: &str) -> Option<&'static str> {
+    let place = sig.strip_prefix("freeze at ").unwrap_or(sig).to_ascii_lowercase();
+    let module = place.split_once("+0x").map_or(place.as_str(), |(m, _)| m);
+    let cheat = |t: &str| t.contains("trainer.dll") || t.contains("trainerlibplugin") || t.contains("celib");
+    if cheat(module) || cheat(&stack.to_ascii_lowercase()) {
+        return Some("cheat tool (Trainer / CELIB): a fair-play signal");
+    }
+    match module {
+        "uplay_r1_loader.orig.dll" => Some("Ubisoft's loader"),
+        "uplay_r1_loader.dll" => Some("our add-on (installed under the loader's name)"),
+        _ => None,
+    }
+}
+
+/// Whether `place` is one of the places Windows tears a thread down at when the game quits:
+/// `ntdll+0x38fec`, `ntdll+0x4df7f` and the D3DRenderer teardown `+0x125077d`.
+fn teardown_place(place: &str) -> bool {
+    let p = place.to_ascii_lowercase();
+    p.ends_with("+0x125077d") || (p.starts_with("ntdll") && (p.ends_with("+0x38fec") || p.ends_with("+0x4df7f")))
+}
+
+/// Whether a crash at `crash_at` is a teardown record after a normal exit: `d` says so itself
+/// (`at_exit`, stored with it), or it's at a [`teardown_place`] and the player's game said it
+/// was closing (`closings`: the first and last time of each) around then.
+fn at_exit(d: &Value, crash_at: i64, closings: &[(i64, i64)]) -> bool {
+    d["at_exit"] == true
+        || (d["place"].as_str().is_some_and(teardown_place)
+            && closings
+                .iter()
+                .any(|(first, last)| crash_at >= first - EXIT_BEFORE && crash_at <= (*last).max(*first) + EXIT_AFTER))
 }
 
 struct Mark {
@@ -198,6 +283,25 @@ impl Coordinator {
 
     /// The crash events since `since`, grouped by signature.
     async fn crash_groups(&self, since: i64) -> sqlx::Result<BTreeMap<String, Group>> {
+        Ok(self.crash_groups_split(since).await?.0)
+    }
+
+    /// The groups, and apart from them how many teardown records after a normal exit there were,
+    /// by place (not in the groups, so not in the counts or the alerts). A crash one player's
+    /// game stored more than once counts once.
+    async fn crash_groups_split(&self, since: i64) -> sqlx::Result<(BTreeMap<String, Group>, BTreeMap<String, i64>)> {
+        // Each player's "game is closing" (a `signout` event), a few days before the range too:
+        // a crash is sent at the next start.
+        let closing_rows: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT server_id, player, last_at, at FROM session_events WHERE kind = 'signout' AND at >= ? AND player IS NOT NULL AND json_extract(detail, '$.how') = 'closing'",
+        )
+        .bind(since - 7 * 86_400)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut closings: HashMap<(String, i64), Vec<(i64, i64)>> = HashMap::new();
+        for (server, player, last_at, at) in closing_rows {
+            closings.entry((server, player)).or_default().push((at, last_at.unwrap_or(at)));
+        }
         let rows: Vec<(String, Option<i64>, Option<String>, i64, i64, String)> =
             sqlx::query_as("SELECT server_id, player, name, at, count, detail FROM session_events WHERE kind = 'crash' AND at >= ? ORDER BY at")
                 .bind(since)
@@ -217,13 +321,30 @@ impl Coordinator {
         }
         let mut from_reports_seen: BTreeSet<(String, Option<i64>, String, i64)> = BTreeSet::new();
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+        let mut at_exit_places: BTreeMap<String, i64> = BTreeMap::new();
+        // The crash times seen for each player (or name) and signature, for the duplicates.
+        let mut stored: HashMap<(String, Option<i64>, String, String), Vec<i64>> = HashMap::new();
         for (server, player, name, at, count, d) in rows {
             if !d["place"].as_str().is_some_and(valid_place) {
                 continue;
             }
+            let crash_at = d["at"].as_i64().unwrap_or(at);
+            let key = (
+                server.clone(),
+                player,
+                if player.is_some() { String::new() } else { name.clone().unwrap_or_default() },
+                signature(&d),
+            );
+            if stored.get(&key).is_some_and(|times| times.iter().any(|t| (t - crash_at).abs() <= DUPLICATE_WITHIN)) {
+                continue;
+            }
+            if at_exit(&d, crash_at, player.and_then(|p| closings.get(&(server.clone(), p))).map_or(&[][..], Vec::as_slice)) {
+                stored.entry(key).or_default().push(crash_at);
+                *at_exit_places.entry(d["place"].as_str().unwrap_or("?").to_string()).or_default() += count;
+                continue;
+            }
             let from_report = d.get("report").is_some();
             if from_report {
-                let crash_at = d["at"].as_i64().unwrap_or(at);
                 let game_sent = player.is_some_and(|p| {
                     sent.get(&(server.clone(), p, signature(&d)))
                         .is_some_and(|times| times.iter().any(|t| (t - crash_at).abs() <= SAME_CRASH_WITHIN))
@@ -232,6 +353,9 @@ impl Coordinator {
                     continue;
                 }
             }
+            // Counted: a later row of the same crash is a duplicate (a report's crash a game
+            // also sent was skipped above, so it doesn't hide the game's own).
+            stored.entry(key).or_default().push(crash_at);
             let g = groups.entry(signature(&d)).or_default();
             g.kind = d["kind"].as_str().unwrap_or("exception").to_string();
             g.count += count;
@@ -272,7 +396,7 @@ impl Coordinator {
                 "report": d["report"],
             });
         }
-        Ok(groups)
+        Ok((groups, at_exit_places))
     }
 
     /// The crashes in the game logs of report `report` (sent by `player`, `name`, on `server`),
@@ -345,7 +469,7 @@ impl Coordinator {
     pub(crate) async fn crashes_view(&self, days: i64) -> sqlx::Result<Value> {
         let days = days.clamp(1, LONGEST_DAYS);
         let since = identity::now() - days * 86_400;
-        let groups = self.crash_groups(since).await?;
+        let (groups, at_exit_places) = self.crash_groups_split(since).await?;
         let marks = self.crash_marks().await?;
         let servers: HashMap<String, String> = sqlx::query_as::<_, (String, Option<String>)>("SELECT id, json_extract(listing, '$.name') FROM servers")
             .fetch_all(&self.pool)
@@ -380,7 +504,8 @@ impl Coordinator {
                     }
                 }
             }
-            let mark = marks.get(sig);
+            let builtin = builtin_mark(sig);
+            let mark = marks.get(sig).or(builtin.as_ref());
             let again: Vec<&String> = mark
                 .filter(|m| m.status == "fixed")
                 .map(|m| g.releases.iter().filter(|r| since_fix(r, &m.fixed_in)).collect())
@@ -400,6 +525,8 @@ impl Coordinator {
                 "latest": g.latest,
                 "reports": reports,
                 "mark": mark.map(|m| json!({ "status": m.status, "fixed_in": m.fixed_in, "note": m.note, "by": m.by, "at": m.at })),
+                "builtin": mark.is_some_and(|m| m.by == "built-in"),
+                "label": module_label(sig, &joined(&g.latest["stack"], ", ")),
                 "seen_since_fix": again,
             }));
         }
@@ -428,6 +555,8 @@ impl Coordinator {
             "players": everyone.len(),
             "diagnostics": { "sending": sending, "signed_in": signed_in },
             "groups": out,
+            // Teardown records after a normal exit: not in the counts above.
+            "at_exit": at_exit_places.iter().map(|(place, n)| json!({ "place": place, "count": n })).collect::<Vec<_>>(),
             "fixes": self.fix_counts(since).await?,
             "marked_unseen": unseen,
         }))
@@ -520,7 +649,8 @@ impl Coordinator {
             // Where it crashed, as the players' games said: shown as code in the webhook's
             // channel, so on one line, cut, and with no backtick to end the code early.
             let at: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").replace('`', "'").chars().take(120).collect();
-            match marks.get(&sig) {
+            let builtin = builtin_mark(&sig);
+            match marks.get(&sig).or(builtin.as_ref()) {
                 None if g.players.len() >= ALERT_PLAYERS => found.push((
                     "crash".to_string(),
                     sig.clone(),
@@ -569,6 +699,40 @@ mod tests {
         assert!(!since_fix("0.4.7", "0.5.0"));
         assert!(!since_fix("", "0.5.0"));
         assert!(!since_fix("0.5.0", "soon"));
+    }
+
+    #[test]
+    fn known_fixes_are_marked_by_place() {
+        let m = builtin_mark("Blacklist_DX11_game.exe+0x121efb").unwrap();
+        assert_eq!((m.status.as_str(), m.fixed_in.as_str()), ("fixed", "0.5.6"));
+        // The DX9 offset in the DX11 exe is another place; a longer offset isn't a match.
+        assert!(builtin_mark("Blacklist_DX11_game.exe+0x3ccf0b").is_none());
+        assert!(builtin_mark("Blacklist_DX11_game.exe+0x1121efb").is_none());
+        assert_eq!(builtin_mark("freeze at Blacklist_DX9_game.exe+0x2ebf7").unwrap().fixed_in, "0.5.6");
+        assert_eq!(builtin_mark("Blacklist_DX11_game.exe+0xA5EB40").unwrap().fixed_in, "0.5.8");
+        assert!(builtin_mark("0x1e41f20").is_none());
+    }
+
+    #[test]
+    fn modules_are_labelled() {
+        assert!(module_label("Trainer.dll+0x10", "").unwrap().contains("cheat"));
+        assert!(module_label("x.exe+0x1", "a.dll+0x1, TrainerLibPlugin_x86.dll+0x2").unwrap().contains("cheat"));
+        assert_eq!(module_label("uplay_r1_loader.orig.dll+0x5", ""), Some("Ubisoft's loader"));
+        assert!(module_label("uplay_r1_loader.dll+0x5", "").unwrap().starts_with("our add-on"));
+        assert_eq!(module_label("Blacklist_DX11_game.exe+0x1", ""), None);
+    }
+
+    #[test]
+    fn teardown_after_closing_is_at_exit() {
+        let d = json!({"place": "ntdll.dll+0x38fec"});
+        assert!(at_exit(&d, 1000, &[(990, 990)]));
+        assert!(at_exit(&d, 1000 + EXIT_AFTER, &[(1000, 1000)]));
+        assert!(!at_exit(&d, 1000 + EXIT_AFTER + 1, &[(1000, 1000)]));
+        assert!(!at_exit(&d, 1000, &[]));
+        // Not a teardown place, or a different place at the same time: a real crash.
+        assert!(!at_exit(&json!({"place": "Blacklist_DX11_game.exe+0x121efb"}), 1000, &[(1000, 1000)]));
+        assert!(at_exit(&json!({"place": "x.exe+0x1", "at_exit": true}), 1000, &[]));
+        assert!(at_exit(&json!({"place": "Blacklist_DX11_game.exe+0x125077d"}), 1000, &[(1000, 1000)]));
     }
 
     #[test]

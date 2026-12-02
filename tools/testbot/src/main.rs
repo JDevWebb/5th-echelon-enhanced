@@ -5127,6 +5127,9 @@ async fn run() -> Result<()> {
     if args.first().map(String::as_str) == Some("beta") {
         return beta_cmd::run(server, &args[1..]).await;
     }
+    if args.first().map(String::as_str) == Some("calls") {
+        return calls_as(server, &args[1..]).await;
+    }
     if args.first().map(String::as_str) == Some("new-match") {
         return new_match_as(server, &args[1..]).await;
     }
@@ -5517,6 +5520,24 @@ async fn new_match_as(server: IpAddr, args: &[String]) -> Result<()> {
         let p = testbot::bot::ApiPlayer::sign_in(server, name, &password).await?;
         let seconds = p.new_match(on).await.map_err(|e| eyre!("{name}: {}", e.message()))?;
         println!("{name}: new match {} ({seconds} s)", if on { "on" } else { "off" });
+    }
+    Ok(())
+}
+
+/// `calls [rejoin] NAME...`: 0.5.8's calls for the dedicated host's screens as these players'
+/// launcher asks them (the gamebox's runs): why their last sign-in was refused or session ended
+/// (LastRefusal), their search options, and the seat a lost connection left in a match (Rejoin;
+/// `rejoin` first asks for the join back).
+async fn calls_as(server: IpAddr, args: &[String]) -> Result<()> {
+    let ask = args.first().is_some_and(|a| a == "rejoin");
+    let names = if ask { &args[1..] } else { args };
+    let password = account_password()?;
+    for name in names {
+        let p = testbot::bot::ApiPlayer::sign_in(server, name, &password).await?;
+        let refusal = p.last_refusal().await.map_err(|e| eyre!("{name}: last refusal: {}", e.message()))?;
+        let options = p.search_options().await.map_err(|e| eyre!("{name}: search options: {}", e.message()))?;
+        let seat = p.rejoin(ask).await.map_err(|e| eyre!("{name}: rejoin: {}", e.message()))?;
+        println!("{name}: refusal {refusal:?}; options {options:?}; seat {seat:?}");
     }
     Ok(())
 }

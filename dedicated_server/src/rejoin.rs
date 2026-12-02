@@ -26,6 +26,14 @@ pub struct Seat {
     pub session_type: u32,
 }
 
+/// Players the host's game removed from a match, who may be about to lose their connection: a
+/// game whose connection goes is dropped by the host's own within seconds, a minute before the
+/// server's gives up on it, so by then the player is no longer a member (found on the gamebox,
+/// 3 Dec). Remembered this long, for [`lost_after_removal`].
+pub const REMOVED_FOR: Duration = Duration::from_secs(300);
+
+static REMOVED: LazyLock<Mutex<HashMap<u32, (Seat, Instant)>>> = LazyLock::new(Mutex::default);
+
 static HELD: LazyLock<Mutex<HashMap<u32, (Seat, Instant)>>> = LazyLock::new(Mutex::default);
 
 fn held() -> std::sync::MutexGuard<'static, HashMap<u32, (Seat, Instant)>> {
@@ -44,6 +52,29 @@ pub fn lost(user: u32, seat: Seat, now: Instant) {
     all.insert(user, (seat, now));
 }
 
+/// The host's game removed `user` from the match `seat` while they were still signed in.
+pub fn removed(user: u32, seat: Seat, now: Instant) {
+    let mut all = REMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if all.len() >= MOST && !all.contains_key(&user) {
+        all.retain(|_, (_, at)| now.saturating_duration_since(*at) < REMOVED_FOR);
+        if all.len() >= MOST {
+            return;
+        }
+    }
+    all.insert(user, (seat, now));
+}
+
+/// The match the host removed `user` from lately, if any.
+pub fn removed_from(user: u32, now: Instant) -> Option<Seat> {
+    let mut all = REMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let &(seat, at) = all.get(&user)?;
+    if now.saturating_duration_since(at) >= REMOVED_FOR {
+        all.remove(&user);
+        return None;
+    }
+    Some(seat)
+}
+
 /// `user`'s seat and how long it's still theirs, while it is.
 pub fn of(user: u32, now: Instant) -> Option<(Seat, Duration)> {
     let mut all = held();
@@ -59,6 +90,7 @@ pub fn of(user: u32, now: Instant) -> Option<(Seat, Duration)> {
 /// `user` is in a room again (or the room is gone): the seat is no longer held.
 pub fn took(user: u32) {
     held().remove(&user);
+    REMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&user);
 }
 
 /// `user` joined `room`: their seat there is taken back.
@@ -66,6 +98,11 @@ pub fn joined(user: u32, room: u32) {
     let mut all = held();
     if all.get(&user).is_some_and(|(seat, _)| seat.room == room) {
         all.remove(&user);
+    }
+    drop(all);
+    let mut removed = REMOVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if removed.get(&user).is_some_and(|(seat, _)| seat.room == room) {
+        removed.remove(&user);
     }
 }
 
@@ -112,6 +149,18 @@ mod tests {
         assert!(!holds_seats(5_002, b, 1, now + HELD_FOR), "lapsed");
         took(a);
         assert_eq!(held_for_others(5_002, b, now), 0);
+    }
+
+    #[test]
+    fn a_player_the_host_removed_is_remembered_for_a_while() {
+        let (user, now) = (8_200_005, Instant::now());
+        assert_eq!(removed_from(user, now), None);
+        removed(user, seat(5_005), now);
+        assert_eq!(removed_from(user, now + Duration::from_secs(60)).map(|s| s.room), Some(5_005));
+        assert_eq!(removed_from(user, now + REMOVED_FOR), None, "lapsed");
+        removed(user, seat(5_006), now);
+        joined(user, 5_006);
+        assert_eq!(removed_from(user, now), None, "back in the room");
     }
 
     #[test]

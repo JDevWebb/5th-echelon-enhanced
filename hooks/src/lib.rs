@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::MessageBoxA;
 use windows::Win32::UI::WindowsAndMessaging::MB_OK;
 
 mod addresses;
+mod ai_guards;
 mod ammo_watch;
 mod api;
 mod async_linker_fix;
@@ -88,6 +89,7 @@ mod particle_fix;
 mod party_follow;
 mod pawn_switches;
 mod pawns;
+mod peer_wait;
 mod perception_fix;
 mod quickstart;
 mod ragdoll_fix;

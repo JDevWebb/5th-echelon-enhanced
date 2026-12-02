@@ -1861,6 +1861,30 @@ impl ApiPlayer {
             .seconds)
     }
 
+    /// Why this player's last sign-in was refused or session ended (0.5.8's R17).
+    pub async fn last_refusal(&self) -> std::result::Result<server_api::misc::LastRefusalResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .last_refusal(self.authed(server_api::misc::LastRefusalRequest {}))
+            .await?
+            .into_inner())
+    }
+
+    /// This player's search options (0.5.8's R10).
+    pub async fn search_options(&self) -> std::result::Result<server_api::misc::SearchOptionsResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .search_options(self.authed(server_api::misc::SearchOptionsRequest::default()))
+            .await?
+            .into_inner())
+    }
+
+    /// The seat a lost connection left in a match, read or taken back (0.5.8's R12).
+    pub async fn rejoin(&self, now: bool) -> std::result::Result<server_api::misc::RejoinResponse, tonic::Status> {
+        Ok(MiscClient::new(self.api.clone())
+            .rejoin(self.authed(server_api::misc::RejoinRequest { now }))
+            .await?
+            .into_inner())
+    }
+
     /// The public matches as the launcher's Matches tab gets them.
     pub async fn lobbies(&self) -> Result<server_api::friends::LobbiesResponse> {
         Ok(FriendsClient::new(self.api.clone())

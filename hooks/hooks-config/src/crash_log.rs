@@ -76,6 +76,8 @@ const CALLERS: &str = "hooks::crash: Crash callers: ";
 const UNHANDLED: &str = "hooks::crash: The game is closing on an unhandled exception";
 const FROZE: &str = "hooks::crash: The game froze: no frame for ";
 const CLOSING: &str = "The game is closing";
+/// The freeze watch's line when frames come again after a freeze: it recovered.
+const FRAMES_BACK: &str = "The game's frames came back";
 /// The add-on's line after `attaching` that names its release (from 0.5.5).
 pub const RELEASE_LINE: &str = "5th Echelon add-on release ";
 /// The add-on's first line in a run (`hooks: 591: attaching`).
@@ -107,6 +109,8 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
     // The freeze being read: its drawing thread's line seen, waiting for the main thread's.
     let mut freeze: Option<usize> = None;
     let mut release: Option<String> = None;
+    // The last crash found was a freeze whose frames came back.
+    let mut recovered = false;
     for line in lines {
         let time = crate::diagnostics::line_time(line);
         if time.is_some() {
@@ -121,6 +125,7 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
             if let Some(c) = exception(rest, time.unwrap_or(0)) {
                 found.push(c);
                 last_exception = Some(found.len() - 1);
+                recovered = false;
             }
             freeze = None;
         } else if let Some(rest) = after(line, REGISTERS) {
@@ -163,9 +168,12 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
                     if let Some(c) = froze(rest, time.unwrap_or(0)) {
                         found.push(c);
                         freeze = Some(found.len() - 1);
+                        recovered = false;
                     }
                 }
             }
+        } else if line.contains(FRAMES_BACK) && line.contains("hooks::crash") {
+            recovered = true;
         } else if line.contains(CLOSING) && line.contains(" hooks: ") {
             closed = true;
         }
@@ -179,8 +187,9 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
             c.fatal = true;
         }
     }
-    // A run that didn't close, and ended soon after its last crash: that one ended it.
-    if !closed {
+    // A run that didn't close, and ended soon after its last crash: that one ended it. Not a
+    // freeze whose frames came back: the game went on.
+    if !closed && !recovered {
         if let (Some(c), Some(end)) = (found.last_mut(), last_time) {
             if end - c.at <= ENDED_WITHIN {
                 c.fatal = true;
@@ -362,6 +371,27 @@ mod tests {
         assert_eq!(c.signature(), "freeze at Blacklist_DX11_game.exe+0x123456");
         assert!(c.stack.ends_with("; main thread at ntdll.dll+0x7858c. On the stack: ntdll.dll+0x93dc9"));
         assert!(!c.fatal);
+    }
+
+    #[test]
+    fn a_freeze_whose_frames_came_back_didnt_end_the_game() {
+        let frozen = "\
+2026-12-02T18:39:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-02T18:39:42.988000Z ERROR hooks::crash: The game froze: no frame for 11 s; the thread that draws (thread 1) is at ntdll.dll+0x7826c. On the stack: Blacklist_DX11_game.exe+0x123456
+2026-12-02T18:39:42.989000Z ERROR hooks::crash: The game froze: no frame for 11 s; the main thread (thread 2) is at Blacklist_DX11_game.exe+0x88d802. On the stack: ntdll.dll+0x93dc9
+2026-12-02T18:39:42.993654Z  WARN      freeze-watch ThreadId(02) hooks::crash: 419: The game froze: no frame for 11 s with its window marked not responding by Windows (where its threads were is above)
+2026-12-02T18:40:12.000000Z  WARN      freeze-watch ThreadId(02) hooks::crash: 419: The game is still frozen: no frame for 41 s, Windows says it's not responding
+";
+        // The run ends soon after, without a normal close: the freeze ended it.
+        let ended = format!("{frozen}2026-12-02T18:40:20.000000Z  INFO ThreadId(17) hooks::chat: 325: last line\n");
+        assert!(crashes(&ended)[0].fatal, "no frames again, no close");
+        // Frames came back: the game went on, whatever its end was.
+        let back = format!(
+            "{frozen}2026-12-02T18:40:20.000000Z  INFO      freeze-watch ThreadId(02) hooks::crash: 1: The game's frames came back: it was frozen for 50 s\n2026-12-02T18:40:25.000000Z  INFO ThreadId(17) hooks::chat: 325: last line\n"
+        );
+        let c = crashes(&back);
+        assert_eq!(c.len(), 1, "neither of the later lines is another freeze");
+        assert!(!c[0].fatal, "it recovered");
     }
 
     #[test]

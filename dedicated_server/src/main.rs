@@ -232,7 +232,7 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
                 // A member of a public match whose game went quiet keeps their seat a minute
                 // (0.5.8's R12), as they'd come back.
                 if !closed {
-                    game_session::note_lost_seat(storage, user_id);
+                    game_session::note_lost_seat(logger, storage, user_id);
                 }
                 session_events::note(session_events::Who::Id(user_id), "signout", serde_json::json!({ "how": how }));
                 game_session::host_signed_out(logger, storage, user_id);
@@ -257,7 +257,7 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
             }
         });
     }
-    let seats_storage = Arc::clone(storage);
+    let (seats_storage, seats_logger) = (Arc::clone(storage), logger.clone());
     quazal::prudp::set_signed_in_elsewhere(move |user_id, same_address| {
         // A newer sign-in from another address is "signed in elsewhere"; one from the same
         // address (a restarted game) is the same player coming back. Either way the old game's
@@ -266,7 +266,7 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
         if !same_address {
             refusals::note(user_id, refusals::Reason::SignedInElsewhere, "");
         }
-        game_session::note_lost_seat(&seats_storage, user_id);
+        game_session::note_lost_seat(&seats_logger, &seats_storage, user_id);
     });
     // The service accounts are shared (Tracking's password is the game's own): signing in to
     // one must not close everyone else's connections to it.

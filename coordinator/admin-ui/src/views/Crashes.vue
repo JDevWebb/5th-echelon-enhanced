@@ -12,6 +12,7 @@
       />
       <Stat :value="fmt.n(newOnes)" label="Not marked" :tone="newOnes ? 'warn' : 'ok'" />
     </template>
+    <div v-if="data?.at_exit?.length" class="small muted">Not counted: {{ fmt.n(data.at_exit.reduce((n, x) => n + x.count, 0)) }} records after a normal exit (Windows closing the game's threads): {{ data.at_exit.map(x => `${x.place} ×${x.count}`).join(', ') }}</div>
     <div class="seg" role="group" aria-label="Range">
       <button v-for="d in [1, 7, 30]" :key="d" type="button" :aria-pressed="String(days === d)" @click="days = d">{{ d === 1 ? '24 h' : `${d} d` }}</button>
     </div>
@@ -34,6 +35,7 @@
           <div class="row small" style="gap: 6px; flex-wrap: wrap">
             <span v-if="g.mark" class="pill" :class="g.mark.status === 'fixed' ? 'ok' : 'info'">{{ markText(g.mark) }}</span>
             <span v-else class="pill warn">not marked</span>
+            <span v-if="g.label" class="pill info">{{ g.label }}</span>
             <span v-if="g.seen_since_fix.length" class="pill bad">seen again on {{ g.seen_since_fix.join(', ') }}</span>
             <span class="muted">{{ g.kind === 'freeze' ? 'Freeze' : g.latest.code }} · releases {{ g.releases.join(', ') || '?' }} · {{ g.servers.join(', ') }}</span>
           </div>

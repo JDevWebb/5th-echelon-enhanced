@@ -457,7 +457,10 @@ unsafe fn export_name(base: usize) -> Option<&'static [u8]> {
     while length < 64 && readable(name + length, 1) && *((name + length) as *const u8) != 0 {
         length += 1;
     }
-    (length > 0).then(|| std::slice::from_raw_parts(name as *const u8, length))
+    let name = std::slice::from_raw_parts(name as *const u8, length);
+    // Only what a module's name has: another byte (a damaged or odd image) would be written
+    // into the log raw, and the log's reader takes a line for text.
+    (length > 0 && name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))).then_some(name)
 }
 
 /// The time as the log's other lines have it (`2026-10-16T19:43:27.038000Z`).
@@ -533,6 +536,8 @@ impl std::fmt::Write for Line {
 /// No frame for this long, with the game's window in front: frozen.
 const FROZEN_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_FREEZES: u32 = 3;
+/// How often a freeze that goes on is said to.
+const STILL_FROZEN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// `CONTEXT_i386 | CONTEXT_CONTROL`: EIP, ESP and the rest of the control registers.
 const CONTEXT_CONTROL: u32 = 0x0001_0001;
 /// `THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION`.
@@ -610,6 +615,7 @@ extern "system" {
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
     fn IsIconic(window: isize) -> i32;
+    fn IsHungAppWindow(window: isize) -> i32;
 }
 
 /// The game's main thread (the one that loaded this DLL), the one that last drew a frame, and
@@ -652,6 +658,9 @@ pub fn watch_for_freezes() {
         // How long the game was in front with the overlay ready but no frame yet.
         let mut no_frame = std::time::Duration::ZERO;
         let mut no_frame_said = false;
+        // How long the last freeze has gone on, and when it was last said to be going on.
+        let mut frozen_for = std::time::Duration::ZERO;
+        let mut still_said = std::time::Duration::ZERO;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             refresh_doing();
@@ -668,13 +677,31 @@ pub fn watch_for_freezes() {
             }
             let quiet = std::time::Duration::from_millis(since_start().saturating_sub(last));
             if last == 0 || quiet < FROZEN_AFTER {
+                // Frames again after a freeze: it recovered (a freeze with no such line, and no
+                // normal close, was the one that ended the game).
+                if written {
+                    tracing::info!("The game's frames came back: it was frozen for {} s", frozen_for.as_secs());
+                }
                 written = false;
                 continue;
             }
-            if written || !in_front() {
+            // In front, or marked as not responding by Windows (its window then isn't the one in
+            // front, which hid hangs that lasted).
+            let hung = marked_hung();
+            if written {
+                frozen_for = quiet;
+                if quiet >= still_said + STILL_FROZEN_EVERY {
+                    still_said = quiet;
+                    tracing::warn!("The game is still frozen: no frame for {} s{}", quiet.as_secs(), if hung { ", Windows says it's not responding" } else { "" });
+                }
+                continue;
+            }
+            if !in_front() && !hung {
                 continue;
             }
             written = true;
+            frozen_for = quiet;
+            still_said = quiet;
             if FREEZES.fetch_add(1, Ordering::Relaxed) >= MAX_FREEZES {
                 continue;
             }
@@ -693,8 +720,9 @@ pub fn watch_for_freezes() {
                 }
             }
             tracing::warn!(
-                "The game froze: no frame for {} s with its window in front (where its threads were is above)",
-                quiet.as_secs()
+                "The game froze: no frame for {} s with its window {} (where its threads were is above)",
+                quiet.as_secs(),
+                if hung { "marked not responding by Windows" } else { "in front" }
             );
         }
     });
@@ -703,6 +731,9 @@ pub fn watch_for_freezes() {
     }
 }
 
+/// The game's window as last seen in front (0: none yet).
+static GAME_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 /// Whether the window in front is the game's, and not minimised: a fullscreen game that lost the
 /// focus (another program's window, Alt+Tab) can be in front again but still minimised, drawing
 /// nothing until it's restored, which read as a freeze (seen on a Surface, DirectX 9).
@@ -710,7 +741,21 @@ fn in_front() -> bool {
     unsafe {
         let window = GetForegroundWindow();
         let mut process = 0;
-        window != 0 && GetWindowThreadProcessId(window, &mut process) != 0 && process == GetCurrentProcessId() && IsIconic(window) == 0
+        let ours = window != 0 && GetWindowThreadProcessId(window, &mut process) != 0 && process == GetCurrentProcessId();
+        if ours {
+            GAME_WINDOW.store(window, Ordering::Relaxed);
+        }
+        ours && IsIconic(window) == 0
+    }
+}
+
+/// Whether Windows has marked the game's window as not responding (it gave the window up as a
+/// hang: once it did, the window in front is its ghost, another process's, so [`in_front`] no
+/// longer says it's the game's), and the window isn't minimised.
+fn marked_hung() -> bool {
+    unsafe {
+        let window = GAME_WINDOW.load(Ordering::Relaxed);
+        window != 0 && IsHungAppWindow(window) != 0 && IsIconic(window) == 0
     }
 }
 
