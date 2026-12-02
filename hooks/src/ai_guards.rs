@@ -51,16 +51,28 @@ fn jmp(code: &mut Vec<u8>, stub: u32, target: u32) {
     code.extend_from_slice(&r);
 }
 
+/// A short conditional jump (`opcode`, then its displacement, filled in by [`land`]): where it is.
+fn short_jump(code: &mut Vec<u8>, opcode: u8) -> usize {
+    code.extend_from_slice(&[opcode, 0]);
+    code.len() - 1
+}
+
+/// The short jump at `at` (from [`short_jump`]) lands here, at the code's end so far.
+#[allow(clippy::cast_possible_truncation)]
+fn land(code: &mut [u8], at: usize) {
+    code[at] = u8::try_from(code.len() - (at + 1)).expect("a short jump");
+}
+
 /// The group loop's stub: a null member goes on to the next; else the replaced load and test,
 /// and on to `cont` (its `je`, on the test's flags).
 fn assemble_group(stub: u32, g: Guard, counter: u32) -> Vec<u8> {
     let mut code = Vec::with_capacity(40);
     code.extend_from_slice(&[0x8B, 0x10]); // mov edx,[eax]
     code.extend_from_slice(&[0x85, 0xD2]); // test edx,edx
-    code.extend_from_slice(&[0x74, 0x0F]); // jz none
+    let none = short_jump(&mut code, 0x74); // jz none
     code.extend_from_slice(&[0xF6, 0x82, 0x2C, 0x03, 0x00, 0x00, 0x01]); // test byte [edx+0x32c],1
     jmp(&mut code, stub, g.cont as u32);
-    // none:
+    land(&mut code, none);
     count(&mut code, counter);
     jmp(&mut code, stub, g.fail as u32);
     code
@@ -77,10 +89,10 @@ fn assemble_slot(stub: u32, g: Guard, counter: u32) -> Vec<u8> {
     code.extend_from_slice(&SLOT_SIZE.to_le_bytes());
     code.extend_from_slice(&[0x3B, 0xDA]); // cmp ebx,edx
     code.push(0x5A); // pop edx (flags kept)
-    code.extend_from_slice(&[0x73, 0x0D]); // jae none
+    let none = short_jump(&mut code, 0x73); // jae none
     code.extend_from_slice(&[0x8B, 0x94, 0x19, 0x0C, 0x02, 0x00, 0x00]); // mov edx,[ecx+ebx+0x20c]
     jmp(&mut code, stub, g.cont as u32);
-    // none:
+    land(&mut code, none);
     count(&mut code, counter);
     jmp(&mut code, stub, g.fail as u32);
     code
@@ -91,12 +103,12 @@ fn assemble_slot(stub: u32, g: Guard, counter: u32) -> Vec<u8> {
 fn assemble_zone(stub: u32, g: Guard, counter: u32) -> Vec<u8> {
     let mut code = Vec::with_capacity(40);
     code.extend_from_slice(&[0x85, 0xC0]); // test eax,eax
-    code.extend_from_slice(&[0x74, 0x10]); // jz none
+    let none = short_jump(&mut code, 0x74); // jz none
     code.extend_from_slice(&[0x0F, 0x57, 0xC0]); // xorps xmm0,xmm0
     code.extend_from_slice(&[0x8B, 0xC8]); // mov ecx,eax
     code.extend_from_slice(&[0x8B, 0x81, 0xE8, 0x00, 0x00, 0x00]); // mov eax,[ecx+0xe8]
     jmp(&mut code, stub, g.cont as u32);
-    // none:
+    land(&mut code, none);
     count(&mut code, counter);
     jmp(&mut code, stub, g.fail as u32);
     code
@@ -187,6 +199,13 @@ mod tests {
         (stub + at as u32 + 4).wrapping_add(u32::from_le_bytes(code[at..at + 4].try_into().unwrap()))
     }
 
+    /// The short jump whose displacement is at `at` lands on the start of the stub's counter
+    /// increment (`lock inc dword [counter]`), not in the middle of an instruction.
+    fn assert_lands_on_the_counter(code: &[u8], at: usize) {
+        let lands = at + 1 + usize::from(code[at]);
+        assert_eq!(&code[lands..lands + 3], &[0xF0, 0xFF, 0x05], "the jump at {at} lands at {lands}");
+    }
+
     fn guard() -> Guard {
         Guard {
             site: 0x1183b90,
@@ -199,11 +218,11 @@ mod tests {
     fn a_null_group_member_goes_on_to_the_next() {
         let (stub, counter) = (0x1000_0000, 0x2000_0000);
         let code = assemble_group(stub, guard(), counter);
-        assert_eq!(&code[..6], &[0x8B, 0x10, 0x85, 0xD2, 0x74, 0x0F]);
+        assert_eq!(&code[..5], &[0x8B, 0x10, 0x85, 0xD2, 0x74]);
+        assert_lands_on_the_counter(&code, 5);
         assert_eq!(&code[6..13], &[0xF6, 0x82, 0x2C, 0x03, 0x00, 0x00, 0x01], "the game's own test");
         assert_eq!(code[13], 0xE9);
         assert_eq!(target(&code, stub, 14), 0x1183b99);
-        assert_eq!(6 + 0x0F, 18, "jz lands right after the jmp");
         assert_eq!(&code[18..21], &[0xF0, 0xFF, 0x05]);
         assert_eq!(code[25], 0xE9);
         assert_eq!(target(&code, stub, 26), 0x1183bc8);
@@ -225,13 +244,11 @@ mod tests {
         assert_eq!(&code[7..9], &[0x69, 0xD2]);
         assert_eq!(&code[9..13], &0x420u32.to_le_bytes());
         assert_eq!(&code[13..16], &[0x3B, 0xDA, 0x5A]);
-        assert_eq!(&code[16..18], &[0x73, 0x0D]);
+        assert_eq!(code[16], 0x73);
+        assert_lands_on_the_counter(&code, 17);
         assert_eq!(&code[18..25], &[0x8B, 0x94, 0x19, 0x0C, 0x02, 0x00, 0x00], "the game's own read");
         assert_eq!(code[25], 0xE9);
-        assert_eq!(target(&code, stub, 26), g.cont);
-        assert_eq!(18 + 7 + 5 + 0, 30);
-        assert_eq!(16 + 2 + 0x0D, 31, "jae lands on none: the counter");
-        assert_eq!(&code[30..33], &[0xF0, 0xFF, 0x05]);
+        assert_eq!(target(&code, stub, 26), g.cont as u32);
     }
 
     #[test]
@@ -243,16 +260,16 @@ mod tests {
             fail: 0x1316119,
         };
         let code = assemble_zone(stub, g, counter);
-        assert_eq!(&code[..4], &[0x85, 0xC0, 0x74, 0x10]);
+        assert_eq!(&code[..3], &[0x85, 0xC0, 0x74]);
+        assert_lands_on_the_counter(&code, 3);
         assert_eq!(
             &code[4..16],
             &[0x0F, 0x57, 0xC0, 0x8B, 0xC8, 0x8B, 0x81, 0xE8, 0x00, 0x00, 0x00, 0xE9][..12],
             "the game's own bytes"
         );
-        assert_eq!(target(&code, stub, 12), g.cont);
-        assert_eq!(4 + 0x10, 20);
+        assert_eq!(target(&code, stub, 16), g.cont as u32);
         assert_eq!(&code[20..23], &[0xF0, 0xFF, 0x05]);
         assert_eq!(code[27], 0xE9);
-        assert_eq!(target(&code, stub, 28), g.fail);
+        assert_eq!(target(&code, stub, 28), g.fail as u32);
     }
 }

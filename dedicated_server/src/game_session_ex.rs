@@ -166,7 +166,7 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                     return true;
                 }
                 // Nobody waiting for it and no seat held in it: nothing to leave alone.
-                if crate::match_queue::of(session.session_id, user_id, now).0 == 0 && crate::rejoin::held_for_others(session.session_id, user_id, now) == 0 {
+                if crate::match_queue::of(session.session_id, user_id, now).0 == 0 && crate::rejoin::held_for_others(session.session_id, user_id, now, &[]) == 0 {
                     return true;
                 }
                 let seats = [3, 4].into_iter().map(|a| attrs.get(&a).copied().unwrap_or(0)).fold(0u32, u32::saturating_add);
@@ -175,7 +175,7 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                 let free = (seats as usize).saturating_sub(members.len());
                 // Nor one whose free seats are held for players who lost their connection in it
                 // (rejoin.rs, 0.5.8's R12).
-                !crate::match_queue::holds_seats(session.session_id, user_id, free, now) && !crate::rejoin::holds_seats(session.session_id, user_id, free, now)
+                !crate::match_queue::holds_seats(session.session_id, user_id, free, now) && !crate::rejoin::holds_seats(session.session_id, user_id, free, now, &members)
             })
             .collect();
         let held_for_queue = before_queue.saturating_sub(scanned.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count());
@@ -275,17 +275,12 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
         // A player who prefers dedicated hosts (search_options.rs, 0.5.8's R10) hears of their
         // matches first, whatever their rank (the sort is stable: nearness stays within each).
         let prefer_dedicated = !invitation_search && crate::search_options::of(user_id, now).0.prefer_dedicated;
-        let dedicated_hosts: Vec<String> = if prefer_dedicated { crate::beta::bot_accounts() } else { Vec::new() };
-        let dedicated = |creator: u32| {
-            !dedicated_hosts.is_empty()
-                && self
-                    .storage
-                    .find_username_by_user_id(creator)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|name| dedicated_hosts.iter().any(|d| d.eq_ignore_ascii_case(&name)))
+        let dedicated_hosts = if prefer_dedicated {
+            crate::beta::bot_account_ids(&self.storage)
+        } else {
+            Default::default()
         };
-        let mut ranked: Vec<_> = ranked.into_iter().map(|(rank, s)| ((!dedicated(s.creator_id), rank), s)).collect();
+        let mut ranked: Vec<_> = ranked.into_iter().map(|(rank, s)| ((!dedicated_hosts.contains(&s.creator_id), rank), s)).collect();
         ranked.sort_by_key(|(rank, _)| *rank);
         let sessions: Vec<_> = ranked.into_iter().map(|(_, s)| s).take(crate::game_session::MAX_SEARCH_RESULTS as usize).collect();
         // The game QoS-pings the first hosts it got within 2 s (E3): their relays are told of the

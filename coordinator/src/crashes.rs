@@ -123,30 +123,48 @@ fn since_fix(release: &str, fixed_in: &str) -> bool {
     }
 }
 
-/// Crashes known to be fixed, as data: (module contains (lowercase, empty for any), offset,
-/// release it was fixed in, note). The page shows them as marked `fixed`, like an admin's mark
-/// (which wins), and a crash seen again from that release on is an alert as for any fixed one.
-const BUILT_IN_FIXES: &[(&str, &str, &str, &str)] = &[
-    ("dx11", "+0x121efb", "0.5.6", "Customize Gear package (CG)"),
-    ("dx9", "+0x3ccf0b", "0.5.6", "Customize Gear package (CG)"),
-    ("blacklist", "+0x504e8", "0.5.0", ""),
-    ("blacklist", "+0x5bdb36", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
-    ("blacklist", "+0x5b9b03", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
-    ("dx9", "+0x8533e3", "0.5.6", "Ragdoll in co-op (the DX9 one)"),
-    ("blacklist", "+0x2ebf7", "0.5.6", "Boot video freeze"),
-    ("blacklist", "+0x2ed4a", "0.5.6", "Boot video freeze"),
-    ("blacklist", "+0xa72c73", "0.5.0", ""),
-    ("blacklist", "+0x6a88ce", "0.5.0", ""),
-    ("dx9", "+0x94129e", "0.5.0", ""),
-    ("blacklist", "+0x6f205a", "0.5.0", ""),
-    ("blacklist", "+0xb116b5", "0.5.0", ""),
-    ("", "+0xfa96", "0.4.6", ""),
-    ("fusionfix", "+0x55b8f", "0.5.4", "FusionFix, our hook was the cause"),
-    ("fusionfix", "+0x4ebfa", "0.5.4", "FusionFix, our hook was the cause"),
-    ("xaudio2", "+0x3da72", "0.5.6", "XAudio2 2.7, guarded since 0.5.6; not the driver"),
-    ("blacklist", "+0x9ee589", "0.5.8", "Pawn hit handler with no hit actor"),
-    ("blacklist", "+0xaec8a8", "0.5.8", "Noise stimulus to an NPC with no controller"),
-    ("blacklist", "+0xa5eb40", "0.5.8", "Item getter with no item held"),
+/// A predicate on a `session_events` row of kind `crash` that leaves out the records Windows
+/// makes as a game quits (thread teardown after "The game is closing"): for the readers that
+/// count crash rows in SQL (the Home page, the beta's health), which don't have the Crashes
+/// page's account of each player's exit.
+pub(crate) const NOT_TEARDOWN: &str = "(COALESCE(json_extract(detail, '$.place'), '') NOT LIKE '%+0x125077d' \
+     AND COALESCE(json_extract(detail, '$.place'), '') NOT LIKE 'ntdll%+0x38fec' \
+     AND COALESCE(json_extract(detail, '$.place'), '') NOT LIKE 'ntdll%+0x4df7f')";
+
+/// The game's two executables, as a crash's place names them (lowercase): DirectX 11, and
+/// DirectX 9 (which is `Blacklist_game.exe`).
+const DX11: &str = "blacklist_dx11_game.exe";
+const DX9: &str = "blacklist_game.exe";
+
+/// Crashes known to be fixed, as data: (the modules it's seen in, exactly, lowercase; offset;
+/// release it was fixed in; note). The page shows them as marked `fixed`, like an admin's mark
+/// (an admin's own mark wins, but not the one the setup migration seeded), and a crash seen again
+/// from that release on is an alert as for any fixed one. A place is only ever one module's:
+/// an offset is nothing without it.
+const BUILT_IN_FIXES: &[(&[&str], &str, &str, &str)] = &[
+    (&[DX11], "+0x121efb", "0.5.6", "Customize Gear package (CG)"),
+    (&[DX9], "+0x3ccf0b", "0.5.6", "Customize Gear package (CG)"),
+    (&[DX11], "+0x504e8", "0.5.0", ""),
+    (&[DX11], "+0x5bdb36", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
+    (&[DX11], "+0x5b9b03", "0.5.6", "Ragdoll in co-op, narrowed in 0.5.7; co-op is still guarded"),
+    (&[DX9], "+0x8533e3", "0.5.6", "Ragdoll in co-op (the DX9 one)"),
+    (&[DX11, DX9], "+0x2ebf7", "0.5.6", "Boot video freeze"),
+    (&[DX11, DX9], "+0x2ed4a", "0.5.6", "Boot video freeze"),
+    (&[DX11], "+0xa72c73", "0.5.0", ""),
+    (&[DX11], "+0x6a88ce", "0.5.0", ""),
+    (&[DX9], "+0x94129e", "0.5.0", ""),
+    (&[DX11], "+0x6f205a", "0.5.0", ""),
+    (&[DX11], "+0xb116b5", "0.5.0", ""),
+    (&["splintercellblacklist.fusionfix.asi"], "+0x55b8f", "0.5.4", "FusionFix, our hook was the cause"),
+    (&["splintercellblacklist.fusionfix.asi"], "+0x4ebfa", "0.5.4", "FusionFix, our hook was the cause"),
+    (&["xaudio2.dll", "xaudio2_7.dll"], "+0x3da72", "0.5.6", "XAudio2 2.7, guarded since 0.5.6; not the driver"),
+    // 0.5.8
+    (&[DX11], "+0x9ee589", "0.5.8", "Pawn hit handler with no hit actor"),
+    (&[DX11], "+0xaec8a8", "0.5.8", "Noise stimulus to an NPC with no controller"),
+    (&[DX11], "+0xa5eb40", "0.5.8", "Item getter with no item held"),
+    (&[DX11], "+0xd83b92", "0.5.8", "An AI group with a null member"),
+    (&[DX11], "+0xd4a8a6", "0.5.8", "A player joining a co-op match under way, past the per-player array"),
+    (&[DX11], "+0xf15e90", "0.5.8", "A pawn whose zone can't be found"),
 ];
 
 /// The built-in `fixed` mark for a group's signature, if it is one of [`BUILT_IN_FIXES`].
@@ -155,7 +173,7 @@ fn builtin_mark(sig: &str) -> Option<Mark> {
     let (module, offset) = place.split_once("+0x")?;
     BUILT_IN_FIXES
         .iter()
-        .find(|(m, off, _, _)| module.contains(m) && off.strip_prefix("+0x") == Some(offset))
+        .find(|(modules, off, _, _)| modules.contains(&module) && off.strip_prefix("+0x") == Some(offset))
         .map(|(_, _, release, note)| Mark {
             status: "fixed".into(),
             fixed_in: (*release).into(),
@@ -163,6 +181,16 @@ fn builtin_mark(sig: &str) -> Option<Mark> {
             by: "built-in".into(),
             at: 0,
         })
+}
+
+/// The mark a signature has: an admin's own, else the built-in one. What the setup migration
+/// seeded (`marked_by` "setup") gives way to the built-in table, which is kept up to date.
+fn mark_of<'a>(stored: Option<&'a Mark>, builtin: Option<&'a Mark>) -> Option<&'a Mark> {
+    match (stored, builtin) {
+        (Some(m), Some(b)) if m.by == "setup" => Some(b),
+        (Some(m), _) => Some(m),
+        (None, b) => b,
+    }
 }
 
 /// What a crash's module is, for the page: Some(label) for the ones that aren't plainly the
@@ -194,7 +222,9 @@ fn teardown_place(place: &str) -> bool {
 /// was closing (`closings`: the first and last time of each) around then.
 fn at_exit(d: &Value, crash_at: i64, closings: &[(i64, i64)]) -> bool {
     d["at_exit"] == true
-        || (d["place"].as_str().is_some_and(teardown_place)
+        // An exception only: a freeze at one of these places after "closing" is a hang at exit.
+        || (d["kind"].as_str().unwrap_or("exception") == "exception"
+            && d["place"].as_str().is_some_and(teardown_place)
             && closings
                 .iter()
                 .any(|(first, last)| crash_at >= first - EXIT_BEFORE && crash_at <= (*last).max(*first) + EXIT_AFTER))
@@ -292,10 +322,14 @@ impl Coordinator {
     async fn crash_groups_split(&self, since: i64) -> sqlx::Result<(BTreeMap<String, Group>, BTreeMap<String, i64>)> {
         // Each player's "game is closing" (a `signout` event), a few days before the range too:
         // a crash is sent at the next start.
+        // Only the players who have a crash in the range (the index is on kind and time).
         let closing_rows: Vec<(String, i64, Option<i64>, i64)> = sqlx::query_as(
-            "SELECT server_id, player, last_at, at FROM session_events WHERE kind = 'signout' AND at >= ? AND player IS NOT NULL AND json_extract(detail, '$.how') = 'closing'",
+            "SELECT server_id, player, last_at, at FROM session_events
+              WHERE kind = 'signout' AND at >= ?1 AND player IN (SELECT DISTINCT player FROM session_events WHERE kind = 'crash' AND at >= ?2)
+                AND json_extract(detail, '$.how') = 'closing'",
         )
         .bind(since - 7 * 86_400)
+        .bind(since)
         .fetch_all(&self.pool)
         .await?;
         let mut closings: HashMap<(String, i64), Vec<(i64, i64)>> = HashMap::new();
@@ -335,7 +369,8 @@ impl Coordinator {
                 if player.is_some() { String::new() } else { name.clone().unwrap_or_default() },
                 signature(&d),
             );
-            if stored.get(&key).is_some_and(|times| times.iter().any(|t| (t - crash_at).abs() <= DUPLICATE_WITHIN)) {
+            // A crash with no time (a log line without one) is never taken for another's twin.
+            if crash_at > 0 && stored.get(&key).is_some_and(|times| times.iter().any(|t| (t - crash_at).abs() <= DUPLICATE_WITHIN)) {
                 continue;
             }
             if at_exit(&d, crash_at, player.and_then(|p| closings.get(&(server.clone(), p))).map_or(&[][..], Vec::as_slice)) {
@@ -505,7 +540,7 @@ impl Coordinator {
                 }
             }
             let builtin = builtin_mark(sig);
-            let mark = marks.get(sig).or(builtin.as_ref());
+            let mark = mark_of(marks.get(sig), builtin.as_ref());
             let again: Vec<&String> = mark
                 .filter(|m| m.status == "fixed")
                 .map(|m| g.releases.iter().filter(|r| since_fix(r, &m.fixed_in)).collect())
@@ -650,7 +685,7 @@ impl Coordinator {
             // channel, so on one line, cut, and with no backtick to end the code early.
             let at: String = sig.split_whitespace().collect::<Vec<_>>().join(" ").replace('`', "'").chars().take(120).collect();
             let builtin = builtin_mark(&sig);
-            match marks.get(&sig).or(builtin.as_ref()) {
+            match mark_of(marks.get(&sig), builtin.as_ref()) {
                 None if g.players.len() >= ALERT_PLAYERS => found.push((
                     "crash".to_string(),
                     sig.clone(),
@@ -707,10 +742,39 @@ mod tests {
         assert_eq!((m.status.as_str(), m.fixed_in.as_str()), ("fixed", "0.5.6"));
         // The DX9 offset in the DX11 exe is another place; a longer offset isn't a match.
         assert!(builtin_mark("Blacklist_DX11_game.exe+0x3ccf0b").is_none());
+        assert_eq!(
+            builtin_mark("Blacklist_game.exe+0x3ccf0b").unwrap().fixed_in,
+            "0.5.6",
+            "DirectX 9's exe is Blacklist_game.exe"
+        );
+        assert!(builtin_mark("Blacklist_game.exe+0x121efb").is_none(), "an offset of the other exe");
+        assert!(builtin_mark("d3d9.dll+0x121efb").is_none(), "another module's");
+        assert!(
+            builtin_mark("SplinterCellBlacklist.FusionMod.asi+0x504e8").is_none(),
+            "a module that merely has Blacklist in its name"
+        );
+        assert!(builtin_mark("d3d9.dll+0xfa96").is_none());
         assert!(builtin_mark("Blacklist_DX11_game.exe+0x1121efb").is_none());
-        assert_eq!(builtin_mark("freeze at Blacklist_DX9_game.exe+0x2ebf7").unwrap().fixed_in, "0.5.6");
+        assert_eq!(builtin_mark("freeze at Blacklist_game.exe+0x2ebf7").unwrap().fixed_in, "0.5.6");
         assert_eq!(builtin_mark("Blacklist_DX11_game.exe+0xA5EB40").unwrap().fixed_in, "0.5.8");
         assert!(builtin_mark("0x1e41f20").is_none());
+    }
+
+    #[test]
+    fn the_setup_seed_gives_way_to_the_built_in_mark_and_an_admins_doesnt() {
+        let mk = |by: &str, status: &str| Mark {
+            status: status.into(),
+            fixed_in: String::new(),
+            note: String::new(),
+            by: by.into(),
+            at: 1,
+        };
+        let builtin = builtin_mark("xaudio2.dll+0x3da72");
+        let (seeded, admin) = (mk("setup", "known"), mk("Alex", "known"));
+        assert_eq!(mark_of(Some(&seeded), builtin.as_ref()).map(|m| m.status.as_str()), Some("fixed"));
+        assert_eq!(mark_of(Some(&admin), builtin.as_ref()).map(|m| m.status.as_str()), Some("known"));
+        assert_eq!(mark_of(None, builtin.as_ref()).map(|m| m.status.as_str()), Some("fixed"));
+        assert!(mark_of(None, None).is_none());
     }
 
     #[test]
@@ -732,6 +796,10 @@ mod tests {
         // Not a teardown place, or a different place at the same time: a real crash.
         assert!(!at_exit(&json!({"place": "Blacklist_DX11_game.exe+0x121efb"}), 1000, &[(1000, 1000)]));
         assert!(at_exit(&json!({"place": "x.exe+0x1", "at_exit": true}), 1000, &[]));
+        assert!(
+            !at_exit(&json!({"place": "ntdll.dll+0x38fec", "kind": "freeze"}), 1000, &[(1000, 1000)]),
+            "a hang at exit isn't teardown"
+        );
         assert!(at_exit(&json!({"place": "Blacklist_DX11_game.exe+0x125077d"}), 1000, &[(1000, 1000)]));
     }
 

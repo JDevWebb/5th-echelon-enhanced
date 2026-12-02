@@ -391,6 +391,12 @@ impl MyFriends {
 impl MyFriends {
     /// A match's free seats: its public and private seats (attributes 3 and 4) less its players.
     async fn free_seats(&self, room: u32) -> Result<usize, Status> {
+        self.free_seats_for(room, None).await
+    }
+
+    /// [`Self::free_seats`] for `me`: less the seats held in it for players who lost their
+    /// connection (rejoin.rs), who aren't theirs.
+    async fn free_seats_for(&self, room: u32, me: Option<u32>) -> Result<usize, Status> {
         let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
         Ok(sessions.iter().find(|s| s.id == room).map_or(0, |s| {
             crate::match_queue::seated(room, &s.player_ids);
@@ -398,7 +404,11 @@ impl MyFriends {
                 .into_iter()
                 .map(|a| crate::game_session::attribute_value(&s.attributes, a).unwrap_or(0))
                 .fold(0u32, u32::saturating_add);
-            (seats as usize).saturating_sub(s.player_ids.len())
+            let free = (seats as usize).saturating_sub(s.player_ids.len());
+            match me {
+                Some(me) => free.saturating_sub(crate::rejoin::held_for_others(room, me, std::time::Instant::now(), &s.player_ids)),
+                None => free,
+            }
         }))
     }
 
@@ -759,7 +769,7 @@ impl Friends for MyFriends {
         // it has free seats, and anyone beyond them.
         let now = std::time::Instant::now();
         // Seats held for players who lost their connection in it are theirs (rejoin.rs).
-        let free = self.free_seats(room).await?.saturating_sub(crate::rejoin::held_for_others(room, me, now));
+        let free = self.free_seats_for(room, Some(me)).await?;
         let (waiting, place) = crate::match_queue::of(room, me, now);
         if !crate::match_queue::let_in(room, me, free, now) {
             queue_event(
@@ -2857,15 +2867,21 @@ impl Misc for MyMisc {
         if !request.into_inner().now {
             return Ok(Response::new(reply));
         }
-        // Still there, still a public match, still with a seat for them (theirs is held).
-        let Some((host, session_type, attributes)) = self.storage.joinable_public_room_async(seat.room, me).await.map_err(internal)? else {
+        // Asking for the join is JoinRoom's, and as limited.
+        if !crate::rate_limit::invites().check(me) {
+            return Err(Status::resource_exhausted("Too many requests; try again in a minute"));
+        }
+        // Still there, a public match with its host in it (their own row in it, if the server
+        // has one still, doesn't matter).
+        let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
+        let Some(live) = sessions
+            .iter()
+            .find(|s| s.id == seat.room && !s.private && crate::game_session::attribute_value(&s.attributes, 113) == Some(0))
+        else {
             crate::rejoin::took(me);
             return Ok(Response::new(misc::RejoinResponse::default()));
         };
-        if crate::game_session::attribute_value(&attributes, 113) != Some(0) {
-            crate::rejoin::took(me);
-            return Ok(Response::new(misc::RejoinResponse::default()));
-        }
+        let (host, session_type) = (live.host_id, seat.session_type);
         // As JoinRoom checks it: not a match whose host they blocked or who blocked them, nor
         // with players of either kind in it, nor one that isn't taking players now. Said
         // as it says it: nothing is asked, and the seat stays held for a retry.
@@ -2885,18 +2901,24 @@ impl Misc for MyMisc {
         if crate::match_started::refusing(seat.room) {
             return Ok(Response::new(reply));
         }
-        let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
-        let free = sessions.iter().find(|s| s.id == seat.room).map_or(0, |s| {
-            let seats = [3, 4]
-                .into_iter()
-                .map(|a| crate::game_session::attribute_value(&s.attributes, a).unwrap_or(0))
-                .fold(0u32, u32::saturating_add);
-            (seats as usize).saturating_sub(s.player_ids.len())
-        });
+        // Seats free for them: the match's, less the others in it, less the seats held for
+        // other players (theirs is among what's left), and the players waiting for it go first.
+        let seats = [3, 4]
+            .into_iter()
+            .map(|a| crate::game_session::attribute_value(&live.attributes, a).unwrap_or(0))
+            .fold(0u32, u32::saturating_add) as usize;
+        let others: Vec<u32> = live.player_ids.iter().copied().filter(|p| *p != me).collect();
+        let free = seats
+            .saturating_sub(others.len())
+            .saturating_sub(crate::rejoin::held_for_others(seat.room, me, now, &live.player_ids));
         if free == 0 {
+            // Full as it stands: they may have to wait for a seat (the seat stays theirs for the
+            // time it's held), which the game's refusal says as it does for anyone.
             crate::refusals::note(me, crate::refusals::Reason::MatchFull, "");
-            crate::rejoin::took(me);
-            return Ok(Response::new(misc::RejoinResponse::default()));
+            return Ok(Response::new(reply));
+        }
+        if !crate::match_queue::let_in(seat.room, me, free, now) {
+            return Ok(Response::new(reply));
         }
         let target = crate::join_now::Target {
             session_type,

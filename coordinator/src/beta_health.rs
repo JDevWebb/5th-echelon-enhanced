@@ -164,12 +164,14 @@ impl Coordinator {
                 h.entry(b).or_default().secs += (end - started.max(first)).max(0);
             }
         }
-        let events: Vec<(Option<i64>, i64, String)> =
-            sqlx::query_as("SELECT player, at, kind FROM session_events WHERE server_id = ? AND kind IN ('crash', 'relay_drop') AND at >= ?")
-                .bind(&server)
-                .bind(first)
-                .fetch_all(&self.pool)
-                .await?;
+        let events: Vec<(Option<i64>, i64, String)> = sqlx::query_as(&format!(
+            "SELECT player, at, kind FROM session_events WHERE server_id = ? AND kind IN ('crash', 'relay_drop') AND at >= ? AND (kind != 'crash' OR {})",
+            crate::crashes::NOT_TEARDOWN
+        ))
+        .bind(&server)
+        .bind(first)
+        .fetch_all(&self.pool)
+        .await?;
         for (p, at, kind) in events {
             let b = p.and_then(|p| if kind == "crash" { before(p, at) } else { after(p, at) }).or_else(|| by_time(at));
             if let Some(b) = b {

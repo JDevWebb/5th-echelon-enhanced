@@ -319,11 +319,30 @@ pub fn gate() -> &'static Gate {
     &GATE
 }
 
-/// The names on this server's [`BOT_ACCOUNTS`] list (the dedicated hosts among them).
-pub fn bot_accounts() -> Vec<String> {
-    std::fs::read_to_string(BOT_ACCOUNTS)
-        .map(|list| list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect())
+/// The listed bot accounts' ids (the dedicated hosts among them), looked up at most once a
+/// minute: a search that prefers dedicated hosts needs them for every room it found.
+pub fn bot_account_ids(storage: &crate::storage::Storage) -> std::sync::Arc<std::collections::HashSet<u32>> {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+    const FRESH: Duration = Duration::from_secs(60);
+    static KEPT: Mutex<Option<(Instant, Arc<std::collections::HashSet<u32>>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, ids)) = kept.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
+        let _ = at;
+        return Arc::clone(ids);
+    }
+    let ids: std::collections::HashSet<u32> = std::fs::read_to_string(BOT_ACCOUNTS)
         .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|name| storage.find_user_id_by_name(name).ok().flatten())
+        .collect();
+    let ids = Arc::new(ids);
+    *kept = Some((Instant::now(), Arc::clone(&ids)));
+    ids
 }
 
 /// Whether `name` is on this server's [`BOT_ACCOUNTS`] list.

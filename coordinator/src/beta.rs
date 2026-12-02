@@ -785,11 +785,14 @@ impl Coordinator {
             .fetch_all(&self.pool)
             .await?;
         let first = builds.first().map_or(i64::MAX, |b| b.1);
-        let crashes: Vec<(Option<i64>, i64)> = sqlx::query_as("SELECT player, at FROM session_events WHERE server_id = ? AND kind = 'crash' AND at >= ?")
-            .bind(&server)
-            .bind(first)
-            .fetch_all(&self.pool)
-            .await?;
+        let crashes: Vec<(Option<i64>, i64)> = sqlx::query_as(&format!(
+            "SELECT player, at FROM session_events WHERE server_id = ? AND kind = 'crash' AND at >= ? AND {}",
+            crate::crashes::NOT_TEARDOWN
+        ))
+        .bind(&server)
+        .bind(first)
+        .fetch_all(&self.pool)
+        .await?;
         let mut health: std::collections::HashMap<i64, (i64, i64)> = Default::default();
         for (_, _, build) in &logs {
             health.entry(*build).or_default().0 += 1;

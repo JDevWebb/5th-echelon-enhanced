@@ -173,7 +173,9 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
                 }
             }
         } else if line.contains(FRAMES_BACK) && line.contains("hooks::crash") {
-            recovered = true;
+            // Of the last crash found, when that is a freeze (a freeze the watch didn't write
+            // lines for has no recovery line either).
+            recovered = found.last().is_some_and(|c| c.kind == Kind::Freeze);
         } else if line.contains(CLOSING) && line.contains(" hooks: ") {
             closed = true;
         }

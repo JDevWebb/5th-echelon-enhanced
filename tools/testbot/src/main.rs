@@ -4363,6 +4363,37 @@ async fn game_ux_calls(ctx: &mut Ctx) -> Result<()> {
     guest.disconnect().await?;
     seeker.disconnect().await?;
 
+    // R12, the host removing a member: one still talking to the server was sent away (a kick, or
+    // a leave): no seat is held for them; one that has gone quiet lost their connection, and
+    // their seat is held from the removal, without waiting for the server's own to expire.
+    let rattrs = format!("113 => 0;103 => 0;102 => 7;101 => {}", 980_000 + ctx.run);
+    let room_attrs = format!("{rattrs};3 => 4;4 => 0");
+    let (mut rhost, mut talking, mut quiet) = (ctx.player("RemHost").await?, ctx.player("RemTalking").await?, ctx.player("RemQuiet").await?);
+    rhost.register_urls(&["prudp:/address=127.0.0.1;port=3076;sid=15;type=3"]).await?;
+    let rroom = rhost.create_session(&room_attrs).await?;
+    rhost.add_participants(rroom, &[], &[rhost.pid]).await?;
+    // As a real game joins: a participant (a guest's removal is read as their own leave).
+    talking.add_participants(rroom, &[talking.pid], &[]).await?;
+    quiet.add_participants(rroom, &[quiet.pid], &[]).await?;
+    // Quiet for longer than a healthy game's pings leave it; the other one speaks just now.
+    for _ in 0..7 {
+        rhost.update_session(rroom, &room_attrs).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    talking.search_sessions(&rattrs).await?;
+    rhost.remove_participants(rroom, &[talking.pid, quiet.pid]).await?;
+    ensure!(
+        !talking.rejoin(false).await.map_err(status("rejoin"))?.held,
+        "a seat was held for a player the host removed while they were talking to the server"
+    );
+    let seat = quiet.rejoin(false).await.map_err(status("rejoin"))?;
+    ensure!(
+        seat.held && seat.room == rroom && seat.seconds_left > 50,
+        "no seat was held at once for a quiet player the host removed: {seat:?}"
+    );
+    rhost.disconnect().await?;
+    talking.disconnect().await?;
+
     // R12: a member whose game goes quiet keeps their seat a minute.
     let attrs = format!("113 => 0;103 => 0;102 => 7;101 => {}", 970_000 + ctx.run);
     let (mut host, mut member) = (ctx.player("SeatHost").await?, ctx.player("SeatMember").await?);

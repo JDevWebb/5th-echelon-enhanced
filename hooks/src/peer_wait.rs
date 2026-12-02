@@ -6,9 +6,11 @@
 //! 4 of which ended the game, the largest group of freezes once they're grouped by what the
 //! main thread was doing.
 //!
-//! The loop's `call [Sleep]` goes to [`peer_sleep`] instead: it sleeps as asked, and once a wait
-//! has gone on for 2 s it also looks at the thread's message queue (`PeekMessageW`, no message
-//! removed) every 250 ms, which is all Windows asks of a responsive window. The wait itself, how
+//! The loop's `call [Sleep]` goes to [`peer_sleep`] instead: it sleeps as asked, and every 250 ms
+//! it also looks at the thread's message queue (`PeekMessageW`, no message removed), which is
+//! all Windows asks of a responsive window. While it does, a window message sent from another
+//! thread is handled as it would be in the game's own message loop; a posted one (the close
+//! button, Alt+F4) waits in the queue until the wait is over. The wait itself, how
 //! long it lasts and what it waits for, is the game's, unchanged. A long wait is logged.
 //!
 //! Done by pointing the call's operand at a pointer to the function: the game's code isn't
@@ -32,14 +34,16 @@ use windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE;
 
 /// What the call's operand points at: [`peer_sleep`]'s address.
 static SLEEP_THUNK: AtomicUsize = AtomicUsize::new(0);
-/// Waits that went past [`LOOK_AFTER`] (each counted once): freezes the game would have shown.
+/// Waits that went past [`LONG_AFTER`] (each counted once): freezes the game would have shown.
 static LONG_WAITS: AtomicU32 = AtomicU32::new(0);
 
-/// Sleeps this close together are one wait.
-const SAME_WAIT: Duration = Duration::from_millis(500);
-/// From this long into a wait, the messages are looked at.
-const LOOK_AFTER: Duration = Duration::from_secs(2);
-/// How often.
+/// Sleeps this close together are one wait (a pass of the game's loop can take a good while
+/// when the other games are slow to answer).
+const SAME_WAIT: Duration = Duration::from_secs(3);
+/// A wait is said to be long from this on.
+const LONG_AFTER: Duration = Duration::from_secs(2);
+/// How often the thread's messages are looked at, in any wait: Windows asks a window to answer
+/// within 5 s, and a look costs nothing.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// How often a long wait is logged.
 const LOG_EVERY: Duration = Duration::from_secs(10);
@@ -54,9 +58,14 @@ struct Wait {
 
 static WAIT: Mutex<Option<Wait>> = Mutex::new(None);
 
-/// Whether a wait that began at `started` and last slept at `last_sleep` is over by `now`.
+/// Whether a wait that last slept at `last_sleep` is over by `now`.
 fn is_over(last_sleep: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last_sleep) > SAME_WAIT
+}
+
+/// Whether the thread's messages are due a look at `now`, the last having been at `last_look`.
+fn look_due(last_look: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_look) >= LOOK_EVERY
 }
 
 /// Whether the first sleep of the run was said (once, so a run's log shows the fix is reached).
@@ -69,41 +78,51 @@ unsafe extern "system" fn peer_sleep(ms: u32) {
         info!("peer wait: the game's first wait for the other players' games (the fix is in the loop)");
     }
     let now = Instant::now();
-    let mut guard = WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.as_ref().is_some_and(|w| is_over(w.last_sleep, now)) {
-        if let Some(w) = guard.take().filter(|w| w.counted) {
-            info!("peer wait: ended after {} s", w.last_sleep.saturating_duration_since(w.started).as_secs());
+    // What's to be done is worked out under the lock; the look at the messages (which can run
+    // the game's own window code) and the logging are not.
+    let (look, said) = {
+        let mut guard = WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ended = None;
+        if guard.as_ref().is_some_and(|w| is_over(w.last_sleep, now)) {
+            ended = guard.take().filter(|w| w.counted).map(|w| w.last_sleep.saturating_duration_since(w.started));
         }
-    }
-    let w = guard.get_or_insert(Wait {
-        started: now,
-        last_sleep: now,
-        last_look: now,
-        last_log: now,
-        counted: false,
-    });
-    w.last_sleep = now;
-    let waited = now.saturating_duration_since(w.started);
-    if waited < LOOK_AFTER {
-        return;
-    }
-    if !w.counted {
-        w.counted = true;
-        LONG_WAITS.fetch_add(1, Ordering::Relaxed);
-        info!(
-            "peer wait: the game has waited for the other players' games {} s: keeping its window answering",
-            waited.as_secs()
-        );
-        w.last_log = now;
-    }
-    if now.saturating_duration_since(w.last_look) >= LOOK_EVERY {
-        w.last_look = now;
+        let w = guard.get_or_insert(Wait {
+            started: now,
+            last_sleep: now,
+            last_look: now,
+            last_log: now,
+            counted: false,
+        });
+        w.last_sleep = now;
+        let waited = now.saturating_duration_since(w.started);
+        let look = look_due(w.last_look, now);
+        if look {
+            w.last_look = now;
+        }
+        let mut said = Vec::new();
+        if let Some(took) = ended {
+            said.push(format!("peer wait: ended after {} s", took.as_secs()));
+        }
+        if waited >= LONG_AFTER && !w.counted {
+            w.counted = true;
+            w.last_log = now;
+            LONG_WAITS.fetch_add(1, Ordering::Relaxed);
+            said.push(format!(
+                "peer wait: the game has waited for the other players' games {} s: keeping its window answering",
+                waited.as_secs()
+            ));
+        } else if w.counted && now.saturating_duration_since(w.last_log) >= LOG_EVERY {
+            w.last_log = now;
+            said.push(format!("peer wait: still waiting for the other players' games, {} s", waited.as_secs()));
+        }
+        (look, said)
+    };
+    if look {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
     }
-    if now.saturating_duration_since(w.last_log) >= LOG_EVERY {
-        w.last_log = now;
-        info!("peer wait: still waiting for the other players' games, {} s", waited.as_secs());
+    for line in said {
+        info!("{line}");
     }
 }
 
@@ -125,10 +144,7 @@ pub unsafe fn guard_peer_wait() {
     let thunk = std::ptr::addr_of!(SLEEP_THUNK) as u32;
     if crate::writemem(wait.operand as *mut u8, &thunk.to_le_bytes()) {
         crate::fix_stats::installed("peer-wait-fix", &[&LONG_WAITS]);
-        info!(
-            "peer-wait-fix: the peer wait's sleep @ {:#010x} keeps the window answering in a long wait",
-            wait.operand - 2
-        );
+        info!("peer-wait-fix: the peer wait's sleep @ {:#010x} keeps the window answering in a wait", wait.operand - 2);
     } else {
         warn!("peer-wait-fix: its operand didn't go in");
     }
@@ -144,5 +160,12 @@ mod tests {
         assert!(!is_over(t, t + Duration::from_millis(40)));
         assert!(!is_over(t, t + SAME_WAIT));
         assert!(is_over(t, t + SAME_WAIT + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn the_messages_are_looked_at_every_quarter_second() {
+        let t = Instant::now();
+        assert!(!look_due(t, t + Duration::from_millis(100)));
+        assert!(look_due(t, t + LOOK_EVERY));
     }
 }

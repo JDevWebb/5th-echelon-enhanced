@@ -114,10 +114,11 @@ impl Coordinator {
             .fetch_all(&self.pool)
             .await?;
         // Crashes, and the players they hit.
-        let crashes: Vec<(i64, i64, i64)> = sqlx::query_as(
+        let crashes: Vec<(i64, i64, i64)> = sqlx::query_as(&format!(
             "SELECT at - (at % 86400) AS d, COALESCE(SUM(count), 0), COUNT(DISTINCT COALESCE(name, server_id || ':' || player))
-               FROM session_events WHERE kind = 'crash' AND at >= ? GROUP BY d",
-        )
+               FROM session_events WHERE kind = 'crash' AND at >= ? AND {} GROUP BY d",
+            crate::crashes::NOT_TEARDOWN
+        ))
         .bind(since)
         .fetch_all(&self.pool)
         .await?;
@@ -161,11 +162,12 @@ impl Coordinator {
         .bind(day_ago)
         .fetch_all(&self.pool)
         .await?;
-        let crash_places: Vec<(String, i64, i64, String)> = sqlx::query_as(
+        let crash_places: Vec<(String, i64, i64, String)> = sqlx::query_as(&format!(
             "SELECT COALESCE(json_extract(detail, '$.place'), '?') AS p, COALESCE(SUM(count), 0), COUNT(DISTINCT name),
                     COALESCE(group_concat(DISTINCT name), '')
-               FROM session_events WHERE kind = 'crash' AND at >= ? GROUP BY p ORDER BY 2 DESC LIMIT 5",
-        )
+               FROM session_events WHERE kind = 'crash' AND at >= ? AND {} GROUP BY p ORDER BY 2 DESC LIMIT 5",
+            crate::crashes::NOT_TEARDOWN
+        ))
         .bind(day_ago)
         .fetch_all(&self.pool)
         .await?;

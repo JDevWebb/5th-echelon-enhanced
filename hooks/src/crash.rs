@@ -538,6 +538,8 @@ const FROZEN_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_FREEZES: u32 = 3;
 /// How often a freeze that goes on is said to.
 const STILL_FROZEN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most of them one freeze gets.
+const MOST_STILL_FROZEN_LINES: u32 = 10;
 /// `CONTEXT_i386 | CONTEXT_CONTROL`: EIP, ESP and the rest of the control registers.
 const CONTEXT_CONTROL: u32 = 0x0001_0001;
 /// `THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION`.
@@ -616,6 +618,7 @@ extern "system" {
     fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
     fn IsIconic(window: isize) -> i32;
     fn IsHungAppWindow(window: isize) -> i32;
+    fn IsWindow(window: isize) -> i32;
 }
 
 /// The game's main thread (the one that loaded this DLL), the one that last drew a frame, and
@@ -661,11 +664,18 @@ pub fn watch_for_freezes() {
         // How long the last freeze has gone on, and when it was last said to be going on.
         let mut frozen_for = std::time::Duration::ZERO;
         let mut still_said = std::time::Duration::ZERO;
+        // The freeze has its lines in the log (the first MAX_FREEZES of a run do), and how many
+        // "still frozen" lines it has had.
+        let mut reported = false;
+        let mut still_lines = 0u32;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             refresh_doing();
+            // The game's window, kept while it's the one in front: once the game hangs Windows
+            // puts its own ghost in front, which is when the hang has to be asked about.
+            let front = in_front();
             let last = LAST_FRAME.load(Ordering::Relaxed);
-            if last == 0 && OVERLAY_READY.load(Ordering::Relaxed) && !no_frame_said && in_front() {
+            if last == 0 && OVERLAY_READY.load(Ordering::Relaxed) && !no_frame_said && front {
                 no_frame += std::time::Duration::from_secs(2);
                 if no_frame >= NO_FRAME_WARNING {
                     no_frame_said = true;
@@ -679,10 +689,12 @@ pub fn watch_for_freezes() {
             if last == 0 || quiet < FROZEN_AFTER {
                 // Frames again after a freeze: it recovered (a freeze with no such line, and no
                 // normal close, was the one that ended the game).
-                if written {
+                if written && reported {
                     tracing::info!("The game's frames came back: it was frozen for {} s", frozen_for.as_secs());
                 }
                 written = false;
+                reported = false;
+                still_lines = 0;
                 continue;
             }
             // In front, or marked as not responding by Windows (its window then isn't the one in
@@ -690,19 +702,24 @@ pub fn watch_for_freezes() {
             let hung = marked_hung();
             if written {
                 frozen_for = quiet;
-                if quiet >= still_said + STILL_FROZEN_EVERY {
+                // Said only of a freeze that has its lines, while the window is still the one
+                // in front or marked as hung (not while the player has it minimised), and not
+                // for ever.
+                if reported && (hung || front) && still_lines < MOST_STILL_FROZEN_LINES && quiet >= still_said + STILL_FROZEN_EVERY {
                     still_said = quiet;
+                    still_lines += 1;
                     tracing::warn!("The game is still frozen: no frame for {} s{}", quiet.as_secs(), if hung { ", Windows says it's not responding" } else { "" });
                 }
                 continue;
             }
-            if !in_front() && !hung {
+            if !front && !hung {
                 continue;
             }
             written = true;
             frozen_for = quiet;
             still_said = quiet;
-            if FREEZES.fetch_add(1, Ordering::Relaxed) >= MAX_FREEZES {
+            reported = FREEZES.fetch_add(1, Ordering::Relaxed) < MAX_FREEZES;
+            if !reported {
                 continue;
             }
             let (main, drawing) = (MAIN_THREAD.load(Ordering::Relaxed), FRAME_THREAD.load(Ordering::Relaxed));
@@ -755,7 +772,7 @@ fn in_front() -> bool {
 fn marked_hung() -> bool {
     unsafe {
         let window = GAME_WINDOW.load(Ordering::Relaxed);
-        window != 0 && IsHungAppWindow(window) != 0 && IsIconic(window) == 0
+        window != 0 && IsWindow(window) != 0 && IsHungAppWindow(window) != 0 && IsIconic(window) == 0
     }
 }
 
