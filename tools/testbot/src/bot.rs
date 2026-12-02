@@ -1368,19 +1368,12 @@ impl Bot {
     }
 
     /// This player's search options, read (`set` false) or set (0.5.8's R10).
-    pub async fn search_options(
-        &self,
-        set: bool,
-        widen_after_secs: u32,
-        prefer_dedicated: bool,
-        start_lobby: bool,
-    ) -> std::result::Result<server_api::misc::SearchOptionsResponse, tonic::Status> {
+    pub async fn search_options(&self, set: bool, nearby_only: bool, prefer_dedicated: bool) -> std::result::Result<server_api::misc::SearchOptionsResponse, tonic::Status> {
         Ok(MiscClient::new(self.api.clone())
             .search_options(self.authed(server_api::misc::SearchOptionsRequest {
                 set,
-                widen_after_secs,
+                nearby_only,
                 prefer_dedicated,
-                start_lobby,
             }))
             .await?
             .into_inner())

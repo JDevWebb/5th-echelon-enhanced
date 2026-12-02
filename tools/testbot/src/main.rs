@@ -4343,29 +4343,22 @@ async fn game_ux_calls(ctx: &mut Ctx) -> Result<()> {
     let r = seeker.last_refusal().await.map_err(status("last refusal"))?;
     ensure!(r.found && r.reason == Reason::MatchFull as i32, "after a full match: {r:?}");
 
-    // R10: options are read back, a request's omissions go back to the defaults, and the
-    // widening wait is cut.
-    let d = seeker.search_options(false, 0, false, true).await.map_err(status("options"))?;
-    ensure!(
-        (d.widen_after_secs, d.prefer_dedicated, d.start_lobby, d.seconds_left) == (0, false, true, 0),
-        "defaults: {d:?}"
-    );
-    let o = seeker.search_options(true, 99_999, true, true).await.map_err(status("options"))?;
-    ensure!(o.widen_after_secs == 600 && o.prefer_dedicated && o.start_lobby && o.seconds_left > 3_500, "set: {o:?}");
-    let read = seeker.search_options(false, 0, false, false).await.map_err(status("options"))?;
-    ensure!(
-        (read.widen_after_secs, read.prefer_dedicated, read.start_lobby) == (600, true, true) && read.seconds_left > 3_500,
-        "a read changed them: {read:?}"
-    );
-    let o = seeker.search_options(true, 0, false, true).await.map_err(status("options"))?;
-    ensure!(o.seconds_left == 0 && !o.prefer_dedicated, "back to the defaults: {o:?}");
-    // Searching with options set (narrow, dedicated first, no lobby) still finds a room: this
-    // server places no one, so nothing is left out.
-    seeker.search_options(true, 120, true, true).await.map_err(status("options"))?;
-    let open = format!("{attrs};113 => 0");
-    let found = seeker.search_sessions(&open).await?;
+    // R10: options are read back, a request's omissions go back to the defaults, and a read
+    // changes nothing.
+    let d = seeker.search_options(false, false, false).await.map_err(status("options"))?;
+    ensure!((d.nearby_only, d.prefer_dedicated, d.seconds_left) == (false, false, 0), "defaults: {d:?}");
+    let o = seeker.search_options(true, true, true).await.map_err(status("options"))?;
+    ensure!(o.nearby_only && o.prefer_dedicated && o.seconds_left > 3_500, "set: {o:?}");
+    let read = seeker.search_options(false, false, false).await.map_err(status("options"))?;
+    ensure!(read.nearby_only && read.prefer_dedicated && read.seconds_left > 3_500, "a read changed them: {read:?}");
+    let o = seeker.search_options(true, false, false).await.map_err(status("options"))?;
+    ensure!(o.seconds_left == 0 && !o.nearby_only && !o.prefer_dedicated, "back to the defaults: {o:?}");
+    // Searching with the options set (nearby only, dedicated first) never finds a full match.
+    // This server places no one, so nobody is "far" and the open rooms stay.
+    seeker.search_options(true, true, true).await.map_err(status("options"))?;
+    let found = seeker.search_sessions(&attrs).await?;
     ensure!(found.iter().all(|(s, _)| *s != full), "a full match was found: {found:?}");
-    seeker.search_options(true, 0, false, true).await.map_err(status("options"))?;
+    seeker.search_options(true, false, false).await.map_err(status("options"))?;
     host.disconnect().await?;
     guest.disconnect().await?;
     seeker.disconnect().await?;

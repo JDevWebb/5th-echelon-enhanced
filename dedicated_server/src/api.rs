@@ -2821,9 +2821,8 @@ impl Misc for MyMisc {
         let now = std::time::Instant::now();
         if request.set {
             let options = crate::search_options::Options {
-                widen_after_secs: request.widen_after_secs,
+                nearby_only: request.nearby_only,
                 prefer_dedicated: request.prefer_dedicated,
-                start_lobby: request.start_lobby,
             };
             if !crate::search_options::set(user_id, options, now) {
                 return Err(Status::resource_exhausted("Too many players have options set; try again in a minute"));
@@ -2831,9 +2830,8 @@ impl Misc for MyMisc {
         }
         let (o, seconds_left) = crate::search_options::of(user_id, now);
         Ok(Response::new(misc::SearchOptionsResponse {
-            widen_after_secs: o.widen_after_secs,
+            nearby_only: o.nearby_only,
             prefer_dedicated: o.prefer_dedicated,
-            start_lobby: o.start_lobby,
             seconds_left,
         }))
     }

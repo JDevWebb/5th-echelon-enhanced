@@ -234,11 +234,10 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
             (sessions, 0)
         } else {
             let me = crate::tunnel::source_ip(*ci.address());
-            // The player's own options (search_options.rs, 0.5.8's R10): near only until their
-            // run of searches is old enough, or as far as it takes when their game may not host.
+            // The player's own options (search_options.rs, 0.5.8's R10): nearby only leaves far
+            // rooms out even when nothing nearer matches.
             let (options, _) = crate::search_options::of(user_id, now);
-            let run_secs = crate::search_status::of(user_id, std::time::Instant::now()).map_or(0, |r| std::time::Instant::now().saturating_duration_since(r.first).as_secs());
-            let limit = crate::search_options::limit(options, run_secs, crate::far_rooms::far_ms());
+            let limit = crate::search_options::limit(options, crate::far_rooms::far_ms());
             let members = self.storage.member_counts(&sessions.iter().map(|s| s.session_id).collect::<Vec<_>>()).unwrap_or_else(|e| {
                 warn!(logger, "couldn't count the found sessions' players: {e}");
                 HashMap::new()

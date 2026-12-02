@@ -371,22 +371,20 @@ message SearchOptionsRequest {
     // False: only read what's set. True: set the options below (all of them; what a request
     // leaves out goes back to its default).
     bool set = 1;
-    // Search only near the player for this many seconds of one search, then everywhere
-    // (0: off, the server's own `far_ms` setting alone). Near is the server's `far_ms`, or 150 ms.
-    uint32 widen_after_secs = 2;
+    // Only matches near the player: rooms farther than the server's `far_ms` (150 ms when it sets
+    // none) are left out, even when nothing nearer matches. Then their game, finding nothing,
+    // starts a lobby by itself (it does after two empty searches), which players near them find.
+    // Off (the default): nearest first, far matches allowed. To widen a search later, set it off
+    // and search again.
+    bool nearby_only = 2;
     // Matches hosted by the network's dedicated hosts come first.
     bool prefer_dedicated = 3;
-    // Whether the player's game may start a lobby when nothing is found. It does by itself
-    // after two empty searches, which the server can't stop: with this off, a search is never
-    // narrowed to nothing, so it finds a far match instead of hosting.
-    bool start_lobby = 4;
 }
 message SearchOptionsResponse {
-    uint32 widen_after_secs = 1;
+    bool nearby_only = 1;
     bool prefer_dedicated = 2;
-    bool start_lobby = 3;
     // The options are kept this long since they were set, in seconds (0: none are set).
-    uint32 seconds_left = 4;
+    uint32 seconds_left = 3;
 }
 
 message RejoinRequest {
