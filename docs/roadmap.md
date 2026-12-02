@@ -4,21 +4,17 @@ What's being worked on next, roughly in order. Plans change as testing and the g
 
 ## Next
 
-### Fair play, round two
+### Dedicated servers
 
-Changed game data (the match's rules, weapons, a character's speed, names) read from each game and compared between the players in a match, reported to the admins as 0.5.0's checks are. Still report only.
-
-### Playing where UDP is blocked
-
-A connection to the relay over TCP on port 443, for players on networks (some schools, workplaces and ISPs) that let no game traffic out.
+In beta from 0.5.7: Spies vs Mercs matches on servers instead of a player's PC, with no host advantage, no host migration, and every hit refereed by the server. The other online modes come to the beta in turn; co-op and the campaign stay player-hosted. Ask to join from the launcher's Play screen or **Settings › Beta testing**.
 
 ### Turning speed at high frame rates
 
-0.4.6's first beta (**Settings › Beta features**) fixes the view turning slower with the mouse above 60 fps. If the beta's logs and players say it's right, it becomes a normal game option, chosen once like 0.4.5's.
+A beta (**Settings › Beta features**) fixes the view turning slower with the mouse above 60 fps. From 0.5.8 its logs carry the frame rate, to settle whether turning is the same at any rate. If the logs and players say it's right, it becomes a normal game option, chosen once like 0.4.5's.
 
-### Code signing for Windows
+### Screen shake and field of view
 
-A signed `launcher.exe` and client DLL, so antivirus programs stop guessing (see [Antivirus warnings](../README.md#antivirus-warnings)). Until then, each release is sent to Microsoft for review.
+Camera shake off and a wider field of view are beta features too, and become normal game options the same way.
 
 ### Failover for the coordinator
 
@@ -26,9 +22,13 @@ The community coordinator behind Cloudflare, with standby coordinators on the re
 
 ## Later
 
-### Suggestions
+### Code signing for Windows
 
-Screen shake off, and a wider field of view.
+A signed `launcher.exe` and client DLL, so antivirus programs stop guessing (see [Antivirus warnings](../README.md#antivirus-warnings)). Until then, each release is sent to Microsoft for review.
+
+### More relays
+
+A relay comes, or comes back, where enough players are far from the four (Falkenstein, Beauharnois, Santiago, Singapore).
 
 ## Cross-region play
 
@@ -47,7 +47,7 @@ Also worth an experiment: switching servers without restarting the game.
 ## Running servers
 
 - **The admin UI:** more reports as operators ask for them; the bandwidth, players and alerts reports are new.
-- **More relays** for the community network, as players turn up from further away.
+- **Relays** for the community network follow the players: Silicon Valley and Sydney were retired in 0.5.7 for lack of use.
 
 ## On hold
 
@@ -65,6 +65,11 @@ The fix, if players ask for it:
 
 ## Done recently
 
+- **0.5.8:** the game's lost content for every player (the pre-order, DLC and Uplay-reward weapons, suits, skins and missions) and the 75-SP1 pistol back; fair play that knows the public cheat tables and trainers by name, looks for cheat tools beside the game and notices values a trainer holds, and a weapon check that reads the guns themselves (report only); the sonar goggles on AMD graphics under Linux; a launcher that says why a server can't be reached; joining a friend from the overlay with more than 100 friends. See the [release notes](releases/v0.5.8.md).
+- **0.5.7:** beta testing from the launcher, with dedicated servers as the first beta; match hours and stones for testers; fair play without the noise (mods, sprinting and nicknames no longer reported); two little-used relays retired. See the [release notes](releases/v0.5.7.md).
+- **0.5.6:** joining a friend's public match or one on the Matches tab without an invitation, Quick match filling matches under way first, in-match chat that can be muted and goes with reports. See the [release notes](releases/v0.5.6.md).
+- **0.5.5:** joining a match under way, a queue for a seat, signing in through the relay near you, and joins that keep failing moved to the relay. See the [release notes](releases/v0.5.5.md).
+- **0.5.2 to 0.5.4:** fair play, round two (rules and weapons compared between the games in a match), playing where UDP is blocked (through the server on port 443), notices from the admins, starting with Windows, maintenance windows that say so, joins across relays, and no crash at start with Fusion Fix. See the release notes of [0.5.2](releases/v0.5.2.md) and [0.5.4](releases/v0.5.4.md).
 - **0.5.0:** one matchmaking server for the whole community network, with relays near the players; fair play (bans that hold for the PC, report-only checks, witness reports, match recordings and replays for the admins, reporting a player from the overlay); the lobby carrying on when its host leaves; the Matches page; a new launcher, the same on Windows, Linux and the Steam Deck. See the [release notes](releases/v0.5.0.md).
 - **0.4.7:** a fix for 0.4.6: chat, friend lists and signing in answer straight away again on busy servers. See the [release notes](releases/v0.4.7.md).
 - **0.4.6:** [chat](chat.md): Global across the network, your lobby, and friends on any server, in the launcher and the overlay, with who's online on your server. Join a friend's party or public match without an invite; Play SvM and Play Coop straight into the online lobby. Searches no longer hang on a match that has started, four crashes in the game's own code patched, host migrations that give up instead of spinning for ever, and freezes that note where they stuck. Beta features in Settings. The community network moved to `scbl.jdevwebb.net`, ready for failover. See the [release notes](releases/v0.4.6.md).

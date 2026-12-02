@@ -35,6 +35,43 @@ pub struct Release {
 /// Newest first. A release with nothing a player would notice has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.5.8",
+        thanks: &["Iceman", "Major"],
+        new: &[
+            Item {
+                title: "The game's lost content",
+                text: "The pre-order, DLC and Uplay-reward items only Ubisoft's servers could hand out are yours: the tactical crossbow, the USP45, G36C, MP5-10, ACS-12 and PP-19, the Upper Echelon, 4E Eclipse and Raven suits, the suit lights, the exclusive skins, and the Dead Coast and Billionaire's Yacht missions. What play gives stays earned.",
+                community: false,
+            },
+            Item {
+                title: "The 75-SP1 pistol is back",
+                text: "The game has the whole weapon, but only its demo ever listed it. It's now among Sam's 4E pistols and the spies', after the USP45 and unlocked with it, read from your own game files. The spies' one fires at the USP45's rate, as the game's data never gave it one.",
+                community: false,
+            },
+            Item {
+                title: "Fair play knows the cheats by name",
+                text: "The public cheat tables and trainers are recognised by what they change, and while Blacklist runs the game looks for known cheat tools beside it, telling the admins only the names of those it finds, never a list of your programs. Ammo, health or an execute meter a trainer holds is noticed too. Still report only.",
+                community: false,
+            },
+            Item {
+                title: "Sonar goggles on AMD graphics under Linux",
+                text: "On DirectX 11 under Proton the spies' sonar could be a flat white screen. The checklist now gives the line to paste into Steam's launch options, and Settings › Game shows it with Copy.",
+                community: false,
+            },
+            Item {
+                title: "A server that can't be reached says why",
+                text: "The sign-in message and the launcher's log now give the cause: a refused connection, a timeout, a certificate that isn't trusted, or a name that resolves to the wrong address.",
+                community: false,
+            },
+        ],
+        fixed: &[
+            Fix {
+                lead: "Joining a friend from the overlay",
+                rest: " works with more than 100 friends: the game said \"host has changed\" and never got in, while joining by search worked.",
+            },
+        ],
+    },
+    Release {
         version: "0.5.7",
         thanks: &[],
         new: &[

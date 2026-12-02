@@ -6,18 +6,18 @@ export const PROMOTE_LANES = [['requested', 'Requested'], ['next', 'Next'], ['la
 export const AREAS = ['Launcher', 'Overlay', 'Server', 'Admin', 'Network'];
 export const SUGGESTION_STATUSES = [['new', 'New'], ['planned', 'Planned'], ['done', 'Done'], ['declined', 'Declined']];
 /** Statuses offered when editing an item (any other text up to 24 characters works too). */
-export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
+export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'In 0.5.7', 'In 0.5.8', 'In beta', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
 /** The lanes the project's roadmap fills; Requested is the players' and admins' own. */
 export const PROJECT_LANES = ['shipping', 'next', 'later'];
 
 /** Lane releases the project's roadmap sets. */
-export const STARTING_RELEASES = { shipping: '0.5.5', next: '0.5.6' };
+export const STARTING_RELEASES = { shipping: '0.5.8', next: '0.5.9' };
 
 /** The project's roadmap as it stands for this release (STARTING_RELEASES.shipping): what an
  * empty roadmap starts from, and what "Update from the project's roadmap" brings one up to.
  * Requested items start hidden from players. */
 export const STARTING_ITEMS = [
-  ['shipping', 'Global matchmaking', 'One matchmaking server for everyone on the community network, so every search finds players from every region, and the game plays through the nearest of six relays: Falkenstein, Beauharnois, Silicon Valley, Santiago, Singapore and Sydney.', ['Server', 'Network'], 'In 0.5.0'],
+  ['shipping', 'Global matchmaking', 'One matchmaking server for everyone on the community network, so every search finds players from every region, and the game plays through the nearest relay: Falkenstein, Beauharnois, Santiago and Singapore (Silicon Valley and Sydney were retired in 0.5.7).', ['Server', 'Network'], 'In 0.5.0'],
   ['shipping', 'Fair play', 'Bans that hold across the network and for the PC, the game reporting a sped-up clock or changed code, other players\' games noticing impossible movement, Report a player from the overlay, and match recordings for the admins. Report only: people decide.', ['Overlay', 'Server'], 'In 0.5.0'],
   ['shipping', 'Crash and rubberbanding fixes', 'Six crashes in the game\'s own code patched, and the rubberbanding of long sessions in 0.4.6 and 0.4.7 found and fixed.', ['Overlay'], 'In 0.5.0'],
   ['shipping', 'A redesigned launcher', 'One native app for Windows, Linux and the Steam Deck, in a dark or a light look, with a Play button that says whether you\'re ready, and the overlay to match.', ['Launcher', 'Overlay'], 'In 0.5.0'],
@@ -33,11 +33,19 @@ export const STARTING_ITEMS = [
   ['shipping', 'Signing in through a nearby relay', 'For players whose connection to the matchmaking server in Canada loses its answers, or doesn\'t answer at all: the sign-in, the game\'s online services and the launcher\'s connection go through the relay near them instead.', ['Network', 'Launcher'], 'In 0.5.5'],
   ['shipping', 'Joining a match under way', 'Quick match, Join and the Matches tab take you into a match whose round has started; the queue is for full matches, and you join by yourself when a seat opens.', ['Launcher', 'Server'], 'In 0.5.5'],
   ['shipping', 'Joins that keep failing, round three', 'A player whose joins keep failing into a host others get into, or whose router forwards another port than the game uses, goes through the relay, for a week on that network; the game names the player it couldn\'t reach.', ['Network', 'Overlay'], 'In 0.5.5'],
-  ['next', 'Fair play: characters and names', 'Health and movement speed on a player\'s own character, names shown to others, rank and XP. Report only.', ['Overlay', 'Server'], 'Planned'],
+  ['shipping', 'Join without an invitation', 'Join on a friend in a public match, or on a match in the Matches tab, takes you straight in, even when its round is under way; Quick match fills matches under way first.', ['Launcher', 'Overlay', 'Server'], 'In 0.5.6'],
+  ['shipping', 'In-match chat: mute, and in reports', 'The overlay\'s Match tab mutes a player\'s in-match chat, players you\'ve blocked are never shown, and a report of a player carries their chat lines.', ['Overlay'], 'In 0.5.6'],
+  ['shipping', 'Beta testing', 'Ask from the launcher to test what\'s coming: beta mode plays a beta\'s build on its own test server and puts your normal files back when you turn it off.', ['Launcher', 'Server'], 'In 0.5.7'],
+  ['shipping', 'Fair play without the noise', 'Mods that load with the game aren\'t counted as cheating, sprinting isn\'t taken for speeding, and another player\'s nickname isn\'t taken for yours.', ['Overlay', 'Server'], 'In 0.5.7'],
+  ['shipping', 'The game\'s lost content', 'The pre-order, DLC and Uplay-reward weapons, suits, skins and missions only Ubisoft\'s servers could hand out, for every player, and the 75-SP1 pistol the released game left out.', ['Overlay', 'Server'], 'In 0.5.8'],
+  ['shipping', 'Fair play: known cheats and cheat tools', 'The public cheat tables and trainers recognised by what they change, known cheat tools running beside the game (only their names), and values a trainer holds: health, ammo, the execute meter, gadgets. Report only.', ['Overlay', 'Server'], 'In 0.5.8'],
+  ['shipping', 'Sonar goggles on AMD graphics under Linux', 'The launcher gives the Steam launch option that fixes the spies\' sonar on DirectX 11 under Proton.', ['Launcher'], 'In 0.5.8'],
+  ['shipping', 'A server that can\'t be reached says why', 'The launcher\'s sign-in message and log give the cause and where the server\'s name resolved.', ['Launcher'], 'In 0.5.8'],
+  ['next', 'Dedicated servers', 'Spies vs Mercs matches on servers instead of a player\'s PC: no host advantage, no host migration, and every hit refereed by the server. In beta; the other online modes come to it in turn.', ['Server', 'Network'], 'In beta'],
+  ['next', 'Turning speed at high frame rates', 'The view turns slower with the mouse above 60 fps; a fix is in Settings › Beta features, now measuring the frame rate.', ['Launcher'], 'In beta'],
+  ['next', 'Screen shake and field of view', 'Camera shake off and a wider field of view are in Settings › Beta features; they become normal game options once testers say they\'re right.', ['Launcher'], 'In beta'],
   ['next', 'Matchmaking failover', 'Another server takes over matchmaking if the matchmaking server goes down.', ['Network'], 'Planned'],
-  ['next', 'Screen shake and field of view', 'Options to turn the camera shake off and to widen the view, once their values are found in the game.', ['Launcher'], 'Planned'],
-  ['next', 'Turning speed at high frame rates', 'The view turns slower with the mouse above 60 fps; a fix is being tested.', ['Launcher'], 'Building'],
-  ['later', 'More relays where players are', 'Only once the Sessions page shows relayed players far from the six.', ['Network'], 'When data says'],
+  ['later', 'More relays where players are', 'A relay comes, or comes back, where the Sessions page shows enough relayed players far from the four.', ['Network'], 'When data says'],
   ['later', 'Code signing for Windows', 'A signed launcher and DLL, so antivirus programs stop guessing.', ['Release'], 'Later'],
   // Requests quote players: admins only until someone chooses to show them. (0.4.2's two are
   // answered: disconnects by Sessions' endings, chat under Next.)
