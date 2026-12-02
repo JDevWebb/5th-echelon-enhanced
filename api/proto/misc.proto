@@ -43,6 +43,15 @@ service Misc {
     rpc SearchStatus(SearchStatusRequest) returns (SearchStatusResponse);
     // Players online on this server and in matches (0.5.7's R15). Counted every few seconds.
     rpc OnlineCounts(OnlineCountsRequest) returns (OnlineCountsResponse);
+    // Why the caller's last sign-in was refused or their session ended (0.5.8's R17): signed in
+    // elsewhere, a client too old, a match full. Kept a few minutes, for the game's error cards.
+    rpc LastRefusal(LastRefusalRequest) returns (LastRefusalResponse);
+    // The caller's search options (0.5.8's R10): read them, or set them (kept an hour) for the
+    // matchmaking of their next searches.
+    rpc SearchOptions(SearchOptionsRequest) returns (SearchOptionsResponse);
+    // The seat a lost connection left in a match (0.5.8's R12): kept for the player 60 s, to
+    // read or to take back.
+    rpc Rejoin(RejoinRequest) returns (RejoinResponse);
     // Match hours and stone of up to 16 players by account name, for the names the game shows
     // (lists, scoreboard, HUD). Unknown names are left out.
     rpc PlayerHours(PlayerHoursRequest) returns (PlayerHoursResponse);
@@ -336,6 +345,64 @@ message SearchStatusResponse {
     bool new_match = 9;
     // The relay their game is registered with, by name (empty: this server, or not registered).
     string relay = 10;
+}
+
+message LastRefusalRequest {}
+message LastRefusalResponse {
+    enum Reason {
+        NONE = 0;
+        SIGNED_IN_ELSEWHERE = 1;
+        CLIENT_TOO_OLD = 2;
+        MATCH_FULL = 3;
+        OTHER = 4;
+    }
+    // False: nothing in the last few minutes (and every other field is empty).
+    bool found = 1;
+    Reason reason = 2;
+    // A short line: the client that was refused, or for OTHER what it was (maintenance, beta,
+    // name_not_allowed, banned, ...). Never anything about other players.
+    string detail = 3;
+    // When, in Unix seconds, and how long ago by the server's clock.
+    int64 at = 4;
+    uint32 seconds_ago = 5;
+}
+
+message SearchOptionsRequest {
+    // False: only read what's set. True: set the options below (all of them; what a request
+    // leaves out goes back to its default).
+    bool set = 1;
+    // Search only near the player for this many seconds of one search, then everywhere
+    // (0: off, the server's own `far_ms` setting alone). Near is the server's `far_ms`, or 150 ms.
+    uint32 widen_after_secs = 2;
+    // Matches hosted by the network's dedicated hosts come first.
+    bool prefer_dedicated = 3;
+    // Whether the player's game may start a lobby when nothing is found. It does by itself
+    // after two empty searches, which the server can't stop: with this off, a search is never
+    // narrowed to nothing, so it finds a far match instead of hosting.
+    bool start_lobby = 4;
+}
+message SearchOptionsResponse {
+    uint32 widen_after_secs = 1;
+    bool prefer_dedicated = 2;
+    bool start_lobby = 3;
+    // The options are kept this long since they were set, in seconds (0: none are set).
+    uint32 seconds_left = 4;
+}
+
+message RejoinRequest {
+    // False: only say whether a seat is held. True: ask for the join (their game's next friend
+    // search is answered with the match, as JoinRoom's is).
+    bool now = 1;
+}
+message RejoinResponse {
+    // A seat is held: the player's connection was lost in a match, 60 s ago at most.
+    bool held = 1;
+    uint32 room = 2;
+    uint32 seconds_left = 3;
+    // The join is asked for (now was set and the match still has the seat).
+    bool asked = 4;
+    // The match's host, as JoinRoom gives it, so a game can raise the accept event.
+    string host_id = 5;
 }
 
 message OnlineCountsRequest {}

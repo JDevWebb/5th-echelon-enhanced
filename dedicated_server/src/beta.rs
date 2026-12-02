@@ -319,6 +319,13 @@ pub fn gate() -> &'static Gate {
     &GATE
 }
 
+/// The names on this server's [`BOT_ACCOUNTS`] list (the dedicated hosts among them).
+pub fn bot_accounts() -> Vec<String> {
+    std::fs::read_to_string(BOT_ACCOUNTS)
+        .map(|list| list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 /// Whether `name` is on this server's [`BOT_ACCOUNTS`] list.
 pub fn listed_bot(name: &str) -> bool {
     std::fs::read_to_string(BOT_ACCOUNTS).is_ok_and(|list| is_bot_account(&list, name))

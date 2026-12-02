@@ -757,8 +757,9 @@ impl Friends for MyFriends {
         }
         // Players waiting for it (match_queue.rs) go first: only the first in line, as many as
         // it has free seats, and anyone beyond them.
-        let free = self.free_seats(room).await?;
         let now = std::time::Instant::now();
+        // Seats held for players who lost their connection in it are theirs (rejoin.rs).
+        let free = self.free_seats(room).await?.saturating_sub(crate::rejoin::held_for_others(room, me, now));
         let (waiting, place) = crate::match_queue::of(room, me, now);
         if !crate::match_queue::let_in(room, me, free, now) {
             queue_event(
@@ -2779,6 +2780,126 @@ impl Misc for MyMisc {
             }
         };
         Ok(Response::new(misc::OnlineCountsResponse { online, in_matches }))
+    }
+
+    /// Why the caller's last sign-in was refused or their session ended (0.5.8's R17), kept ten
+    /// minutes: for the game's error cards.
+    async fn last_refusal(&self, request: Request<misc::LastRefusalRequest>) -> Result<Response<misc::LastRefusalResponse>, Status> {
+        use misc::last_refusal_response::Reason as Wire;
+
+        use crate::refusals::Reason;
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let Some(r) = crate::refusals::last(user_id) else {
+            return Ok(Response::new(misc::LastRefusalResponse::default()));
+        };
+        let reason = match r.reason {
+            Reason::SignedInElsewhere => Wire::SignedInElsewhere,
+            Reason::ClientTooOld => Wire::ClientTooOld,
+            Reason::MatchFull => Wire::MatchFull,
+            Reason::Other => Wire::Other,
+        };
+        Ok(Response::new(misc::LastRefusalResponse {
+            found: true,
+            reason: reason as i32,
+            detail: r.detail,
+            at: r.at,
+            seconds_ago: r.seconds_ago,
+        }))
+    }
+
+    /// The caller's search options, to read or to set (0.5.8's R10): honoured by their next
+    /// searches (search_options.rs).
+    async fn search_options(&self, request: Request<misc::SearchOptionsRequest>) -> Result<Response<misc::SearchOptionsResponse>, Status> {
+        let user_id = caller(&request)?;
+        if !crate::rate_limit::polls().check(user_id) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let request = request.into_inner();
+        let now = std::time::Instant::now();
+        if request.set {
+            let options = crate::search_options::Options {
+                widen_after_secs: request.widen_after_secs,
+                prefer_dedicated: request.prefer_dedicated,
+                start_lobby: request.start_lobby,
+            };
+            if !crate::search_options::set(user_id, options, now) {
+                return Err(Status::resource_exhausted("Too many players have options set; try again in a minute"));
+            }
+        }
+        let (o, seconds_left) = crate::search_options::of(user_id, now);
+        Ok(Response::new(misc::SearchOptionsResponse {
+            widen_after_secs: o.widen_after_secs,
+            prefer_dedicated: o.prefer_dedicated,
+            start_lobby: o.start_lobby,
+            seconds_left,
+        }))
+    }
+
+    /// The seat a lost connection left in a public match (0.5.8's R12), to read or to take back
+    /// (rejoin.rs). Taking it back asks for the join as JoinRoom's `direct` does: their game's
+    /// next friend search is answered with the match (join_now.rs).
+    async fn rejoin(&self, request: Request<misc::RejoinRequest>) -> Result<Response<misc::RejoinResponse>, Status> {
+        let me = caller(&request)?;
+        if !crate::rate_limit::polls().check(me) {
+            return Err(Status::resource_exhausted("Too many requests; slow down"));
+        }
+        let now = std::time::Instant::now();
+        let Some((seat, left)) = crate::rejoin::of(me, now) else {
+            return Ok(Response::new(misc::RejoinResponse::default()));
+        };
+        let mut reply = misc::RejoinResponse {
+            held: true,
+            room: seat.room,
+            seconds_left: u32::try_from(left.as_secs()).unwrap_or(0),
+            ..Default::default()
+        };
+        if !request.into_inner().now {
+            return Ok(Response::new(reply));
+        }
+        // Still there, still a public match, still with a seat for them (theirs is held).
+        let Some((host, session_type, attributes)) = self.storage.joinable_public_room_async(seat.room, me).await.map_err(internal)? else {
+            crate::rejoin::took(me);
+            return Ok(Response::new(misc::RejoinResponse::default()));
+        };
+        if crate::game_session::attribute_value(&attributes, 113) != Some(0) {
+            crate::rejoin::took(me);
+            return Ok(Response::new(misc::RejoinResponse::default()));
+        }
+        let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
+        let free = sessions.iter().find(|s| s.id == seat.room).map_or(0, |s| {
+            let seats = [3, 4]
+                .into_iter()
+                .map(|a| crate::game_session::attribute_value(&s.attributes, a).unwrap_or(0))
+                .fold(0u32, u32::saturating_add);
+            (seats as usize).saturating_sub(s.player_ids.len())
+        });
+        if free == 0 {
+            crate::refusals::note(me, crate::refusals::Reason::MatchFull, "");
+            crate::rejoin::took(me);
+            return Ok(Response::new(misc::RejoinResponse::default()));
+        }
+        let target = crate::join_now::Target {
+            session_type,
+            room: seat.room,
+            host,
+            via: None,
+            friend: host,
+        };
+        if !crate::join_now::ask(me, target) {
+            return Err(Status::resource_exhausted("Too many players are joining at once; try again in a minute"));
+        }
+        crate::session_events::note(
+            crate::session_events::Who::Id(me),
+            "join-request",
+            serde_json::json!({ "host": host, "room": seat.room, "via": "rejoin", "direct": true }),
+        );
+        info!(self.logger, "Rejoin: {me} takes back their seat in {host}'s public match {}", seat.room);
+        reply.asked = true;
+        reply.host_id = self.storage.find_ubi_id_by_user_id_async(host).await.map_err(internal)?.unwrap_or_default();
+        Ok(Response::new(reply))
     }
 
     /// Match hours and stone of up to 16 players by account name (R2): for the names the game

@@ -411,6 +411,35 @@ pub fn online_counts() -> Result<server_api::misc::OnlineCountsResponse, Error> 
     }))
 }
 
+/// Why this player's last sign-in was refused or their session ended (0.5.8's R17). Not used by
+/// the overlay yet: for builds that show it.
+#[allow(dead_code)]
+pub fn last_refusal() -> Result<server_api::misc::LastRefusalResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.last_refusal(tonic::Request::new(server_api::misc::LastRefusalRequest {})).await?.into_inner())
+    }))
+}
+
+/// Reads or sets this player's search options (0.5.8's R10). Not used by the overlay yet.
+#[allow(dead_code)]
+pub fn search_options(request: server_api::misc::SearchOptionsRequest) -> Result<server_api::misc::SearchOptionsResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.search_options(tonic::Request::new(request.clone())).await?.into_inner())
+    }))
+}
+
+/// The seat a lost connection left in a match, read (`now` false) or taken back (0.5.8's R12).
+/// Not used by the overlay yet.
+#[allow(dead_code)]
+pub fn rejoin(now: bool) -> Result<server_api::misc::RejoinResponse, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(MiscClient);
+        Ok(client.rejoin(tonic::Request::new(server_api::misc::RejoinRequest { now })).await?.into_inner())
+    }))
+}
+
 /// Match hours and stones of up to 16 players by name, with the server's stone bands (R2,
 /// 0.5.7's R16). Not used by the overlay yet.
 #[allow(dead_code)]

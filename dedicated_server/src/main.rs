@@ -121,11 +121,14 @@ mod rate_limit;
 mod reboot;
 mod recent_log;
 mod recordings;
+mod refusals;
+mod rejoin;
 mod relay_moves;
 mod relay_pass;
 mod relays;
 mod reports;
 mod round_settings;
+mod search_options;
 mod search_status;
 mod search_steer;
 mod secure;
@@ -226,6 +229,11 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
                 // Quiet since it said it was closing: it quit, it didn't drop.
                 let closed = session_events::closed_lately(&session_events::Who::Id(user_id));
                 let how = if closed { "closed" } else { "timed_out" };
+                // A member of a public match whose game went quiet keeps their seat a minute
+                // (0.5.8's R12), as they'd come back.
+                if !closed {
+                    game_session::note_lost_seat(storage, user_id);
+                }
                 session_events::note(session_events::Who::Id(user_id), "signout", serde_json::json!({ "how": how }));
                 game_session::host_signed_out(logger, storage, user_id);
                 game_session::forget_rooms(user_id);
@@ -251,6 +259,7 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
     }
     // The service accounts are shared (Tracking's password is the game's own): signing in to
     // one must not close everyone else's connections to it.
+    quazal::prudp::set_signed_in_elsewhere(|user_id| refusals::note(user_id, refusals::Reason::SignedInElsewhere, ""));
     server.newest_sign_in_wins = |user_id| !SERVICE_ACCOUNTS.contains(&user_id);
     // Nor does signing in to one take a connection out of the limits on those that haven't
     // signed in (32 an address, 4096 in all): anyone can, as many times as they like. Each

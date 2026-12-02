@@ -143,6 +143,20 @@ pub fn order<T>(rooms: Vec<(T, Found)>) -> (Vec<T>, usize) {
     order_with(rooms, u32::from(FAR_MS.load(Ordering::Relaxed)), STRICT.load(Ordering::Relaxed))
 }
 
+/// [`order`] as a player's own options limit it (`search_options::limit`): rooms past `limit.0`
+/// (a round trip, ms) left out, always when `limit.1`; 0 leaves it to the server's setting.
+pub fn order_limited<T>(rooms: Vec<(T, Found)>, limit: (u32, bool)) -> (Vec<T>, usize) {
+    if limit.0 == 0 {
+        return order(rooms);
+    }
+    order_with(rooms, limit.0, limit.1)
+}
+
+/// The server's own `far_ms` (0: off).
+pub fn far_ms() -> u32 {
+    u32::from(FAR_MS.load(Ordering::Relaxed))
+}
+
 fn order_with<T>(rooms: Vec<(T, Found)>, far_ms: u32, strict: bool) -> (Vec<T>, usize) {
     let far = |f: &Found| far_ms > 0 && f.ms.is_some_and(|ms| ms > far_ms);
     let mut rooms = rooms;

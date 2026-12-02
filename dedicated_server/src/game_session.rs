@@ -1556,6 +1556,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         // room its friend search was answered with: done, and the invitations into other rooms
         // go as they would after an invitation's.
         let via_join_now = !via_invitation && targets.contains(&user_id) && crate::join_now::joined(user_id, session_id);
+        crate::rejoin::joined(user_id, session_id);
         if via_join_now {
             info!(logger, "User {user_id} joined session {session_id} it asked to join (via AddParticipants)");
             self.drop_other_invites(logger, user_id, session_id);
@@ -2600,6 +2601,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         // A public match asked to join without an invitation (join_now.rs): done. Nothing more
         // is let in by it - a public match lets anyone in.
         let asked = !invited && crate::join_now::joined(user_id, key.session_id);
+        crate::rejoin::joined(user_id, key.session_id);
         if asked {
             info!(logger, "User {user_id} joined session {} it asked to join", key.session_id);
         }
@@ -2760,6 +2762,28 @@ pub fn joined_by_earlier_games(user_id: u32) -> Vec<u32> {
 pub fn forget_rooms(user_id: u32) {
     ROOMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&user_id);
     membership().remove(&user_id);
+}
+
+/// `user_id`'s game went quiet (not a quit): when they're a member of a public match, hosted by
+/// someone else, the seat is theirs for a minute (rejoin.rs, 0.5.8's R12). Call before their
+/// sessions are cleaned up.
+pub fn note_lost_seat(storage: &Storage, user_id: u32) {
+    let Ok(Ok(rooms)) = crate::storage::run(storage.member_sessions_async(user_id)) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    for g in rooms.into_iter().filter(|g| attribute_value(&g.attributes, 113) == Some(0)) {
+        crate::rejoin::lost(
+            user_id,
+            crate::rejoin::Seat {
+                room: g.session_id,
+                host: g.creator_id,
+                session_type: g.session_type,
+            },
+            now,
+        );
+        break;
+    }
 }
 
 /// Creates a new boxed `GameSessionProtocolServer` instance.
@@ -2926,6 +2950,10 @@ pub(crate) fn note_failed_join(storage: &Storage, logger: &Logger, user_id: u32,
                 warn!(logger, "{user_id} reports too many matches locked; match {} not marked started", join.room);
             }
         }
+    }
+    // The reason, for the game's error card to ask after (0.5.8's R17).
+    if join.outcome == crate::reports::JoinOutcome::Full && !join.own {
+        crate::refusals::note(user_id, crate::refusals::Reason::MatchFull, "");
     }
     let noted = join
         .counts()

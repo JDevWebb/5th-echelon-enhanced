@@ -171,7 +171,10 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                 let seats = [3, 4].into_iter().map(|a| attrs.get(&a).copied().unwrap_or(0)).fold(0u32, u32::saturating_add);
                 let members = self.storage.session_members(session.session_id).ok().flatten().map_or_else(Vec::new, |(_, m)| m);
                 crate::match_queue::seated(session.session_id, &members);
-                !crate::match_queue::holds_seats(session.session_id, user_id, (seats as usize).saturating_sub(members.len()), now)
+                let free = (seats as usize).saturating_sub(members.len());
+                // Nor one whose free seats are held for players who lost their connection in it
+                // (rejoin.rs, 0.5.8's R12).
+                !crate::match_queue::holds_seats(session.session_id, user_id, free, now) && !crate::rejoin::holds_seats(session.session_id, user_id, free, now)
             })
             .collect();
         let held_for_queue = before_queue.saturating_sub(scanned.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count());
@@ -230,11 +233,16 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
             (sessions, 0)
         } else {
             let me = crate::tunnel::source_ip(*ci.address());
+            // The player's own options (search_options.rs, 0.5.8's R10): near only until their
+            // run of searches is old enough, or as far as it takes when their game may not host.
+            let (options, _) = crate::search_options::of(user_id, now);
+            let run_secs = crate::search_status::of(user_id, std::time::Instant::now()).map_or(0, |r| std::time::Instant::now().saturating_duration_since(r.first).as_secs());
+            let limit = crate::search_options::limit(options, run_secs, crate::far_rooms::far_ms());
             let members = self.storage.member_counts(&sessions.iter().map(|s| s.session_id).collect::<Vec<_>>()).unwrap_or_else(|e| {
                 warn!(logger, "couldn't count the found sessions' players: {e}");
                 HashMap::new()
             });
-            crate::far_rooms::order(
+            crate::far_rooms::order_limited(
                 sessions
                     .into_iter()
                     .map(|s| {
@@ -252,6 +260,7 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
                         (s, found)
                     })
                     .collect(),
+                limit,
             )
         };
         // Matches under way before those still in their lobby (0.5.5's JIP: both are answered),
@@ -259,10 +268,24 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
         // full one isn't found) is joined mid-round: filling it beats one more lobby waiting for
         // players, and a match short-handed for the rest of its round. Not one raised past its
         // mode's size, though: it comes after the lobbies (search_rank).
-        let mut ranked: Vec<_> = sessions
+        let ranked: Vec<_> = sessions
             .into_iter()
             .map(|s| (search_rank(!invitation_search && crate::match_started::host_says_under_way(s.session_id), &s.attributes), s))
             .collect();
+        // A player who prefers dedicated hosts (search_options.rs, 0.5.8's R10) hears of their
+        // matches first, whatever their rank (the sort is stable: nearness stays within each).
+        let prefer_dedicated = !invitation_search && crate::search_options::of(user_id, now).0.prefer_dedicated;
+        let dedicated_hosts: Vec<String> = if prefer_dedicated { crate::beta::bot_accounts() } else { Vec::new() };
+        let dedicated = |creator: u32| {
+            !dedicated_hosts.is_empty()
+                && self
+                    .storage
+                    .find_username_by_user_id(creator)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|name| dedicated_hosts.iter().any(|d| d.eq_ignore_ascii_case(&name)))
+        };
+        let mut ranked: Vec<_> = ranked.into_iter().map(|(rank, s)| ((!dedicated(s.creator_id), rank), s)).collect();
         ranked.sort_by_key(|(rank, _)| *rank);
         let sessions: Vec<_> = ranked.into_iter().map(|(_, s)| s).take(crate::game_session::MAX_SEARCH_RESULTS as usize).collect();
         // The game QoS-pings the first hosts it got within 2 s (E3): their relays are told of the

@@ -440,6 +440,14 @@ pub async fn run(logger: Logger, storage: std::sync::Arc<Storage>) {
 
 /// The reason a refused sign-in gives, for `signin_refused`.
 pub fn refused(who: Who, reason: &str, via: &str, client: Option<&str>) {
+    // What the player's game can ask after (0.5.8's R17), for an account known by id.
+    if let (Who::Id(user), Some(why)) = (&who, crate::refusals::of_sign_in(reason)) {
+        let detail = match why {
+            crate::refusals::Reason::ClientTooOld => client.unwrap_or_default(),
+            _ => reason,
+        };
+        crate::refusals::note(*user, why, detail);
+    }
     let mut detail = json!({ "reason": reason, "via": via });
     if let Some(client) = client.filter(|c| !c.is_empty()) {
         detail["client"] = json!(client.chars().take(64).collect::<String>());

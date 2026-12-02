@@ -130,6 +130,15 @@ static TICKET_ACCEPTED: std::sync::OnceLock<Box<dyn Fn(u32, u64) -> bool + Send 
 /// a game resends after about a second, so this never holds up a real one.
 const REPLAY_GAP: Duration = Duration::from_millis(250);
 
+/// Told when a user's older connections are closed because they signed in from another address
+/// (0.5.8's R17): the user. Set once by the server.
+static SIGNED_IN_ELSEWHERE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+/// Sets [`SIGNED_IN_ELSEWHERE`].
+pub fn set_signed_in_elsewhere(told: fn(u32)) {
+    let _ = SIGNED_IN_ELSEWHERE.set(told);
+}
+
 /// Sets [`TICKET_ACCEPTED`].
 pub fn set_ticket_accepted(check: impl Fn(u32, u64) -> bool + Send + Sync + 'static) {
     let _ = TICKET_ACCEPTED.set(Box::new(check));
@@ -1349,6 +1358,11 @@ where
                 first.address()
             ),
             None => info!(logger, "Signing out user {user_id}: closing their {} connection(s)", stale.len()),
+        }
+        if keep.is_some() {
+            if let Some(told) = SIGNED_IN_ELSEWHERE.get() {
+                told(user_id);
+            }
         }
         for ci in &stale {
             if let Err(e) = self.send_disconnect(logger, ci) {
