@@ -17,9 +17,23 @@ use crate::protocols::ubi_account_management_service::ubi_account_management_pro
 use crate::protocols::ubi_account_management_service::ubi_account_management_protocol::UbiAccountManagementProtocolServerTrait;
 use crate::storage::Storage;
 
+/// The most ids one lookup may ask for: the most friends the add-on hands the game
+/// (`MAX_FRIENDS` in hooks' `uplay_r1_loader/types.rs`). The game looks its whole friend list
+/// up at once, at sign-in and before it follows a friend into their game; at 100, a player
+/// with 125 friends was refused every time, so no join of a friend's game from the overlay
+/// ever started for him: "host has changed", then a connection error (Iceman, Nov-Dec 2026).
+const MAX_LOOKUP: usize = 500;
+
+/// Whether a lookup of `asked` ids is over the bound, said in the log with who asked: the
+/// game shows nothing for the refusal, and what it does next fails somewhere else.
+fn over_bound(logger: &slog::Logger, user_id: Option<u32>, call: &str, asked: usize) -> bool {
+    if asked > MAX_LOOKUP {
+        warn!(logger, "{call} of {user_id:?} refused: {asked} ids asked for, {MAX_LOOKUP} at most");
+    }
+    asked > MAX_LOOKUP
+}
+
 /// Implementation of the `UbiAccountManagementProtocolServerTrait` for handling Ubisoft account management requests.
-/// The most ids one lookup may ask for.
-const MAX_LOOKUP: usize = 100;
 
 struct UbiAccountManagementProtocolServerImpl {
     storage: Arc<Storage>,
@@ -40,7 +54,7 @@ impl<T> UbiAccountManagementProtocolServerTrait<T> for UbiAccountManagementProto
     ) -> Result<LookupPrincipalIdsResponse, quazal::rmc::Error> {
         login_required(&*ci)?;
         // Bounded: each id is a query, on the game service's one thread.
-        if request.ubi_account_ids.len() > MAX_LOOKUP || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default()) {
+        if over_bound(logger, ci.user_id, "LookupPrincipalIds", request.ubi_account_ids.len()) || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default()) {
             return Err(quazal::rmc::Error::AccessDenied);
         }
         if request.ubi_account_ids.is_empty() {
@@ -78,7 +92,7 @@ impl<T> UbiAccountManagementProtocolServerTrait<T> for UbiAccountManagementProto
     ) -> Result<LookupUbiAccountIDsByPidsResponse, quazal::rmc::Error> {
         login_required(&*ci)?;
         // Bounded: each id is a query, on the game service's one thread.
-        if request.pids.len() > MAX_LOOKUP || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default()) {
+        if over_bound(logger, ci.user_id, "LookupUbiAccountIDsByPids", request.pids.len()) || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default()) {
             return Err(quazal::rmc::Error::AccessDenied);
         }
         if request.pids.is_empty() {
@@ -126,7 +140,9 @@ impl<T> UbiAccountManagementProtocolServerTrait<T> for UbiAccountManagementProto
     ) -> Result<LookupUsernamesByUbiAccountIDsResponse, quazal::rmc::Error> {
         login_required(&*ci)?;
         // Bounded: each id is a query, on the game service's one thread.
-        if request.ubi_account_ids.len() > MAX_LOOKUP || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default()) {
+        if over_bound(logger, ci.user_id, "LookupUsernamesByUbiAccountIDs", request.ubi_account_ids.len())
+            || !crate::rate_limit::game_requests().check(ci.user_id.unwrap_or_default())
+        {
             return Err(quazal::rmc::Error::AccessDenied);
         }
         if request.ubi_account_ids.is_empty() {
@@ -176,4 +192,18 @@ impl<T> UbiAccountManagementProtocolServerTrait<T> for UbiAccountManagementProto
 /// with the server's protocol dispatcher.
 pub fn new_protocol<T: 'static>(storage: Arc<Storage>) -> Box<dyn Protocol<T>> {
     Box::new(UbiAccountManagementProtocolServer::new(UbiAccountManagementProtocolServerImpl { storage }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_friend_list_is_looked_up_at_once() {
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        // 125 friends (the report), and the most the add-on hands the game.
+        assert!(!over_bound(&logger, Some(1), "LookupPrincipalIds", 125));
+        assert!(!over_bound(&logger, Some(1), "LookupPrincipalIds", 500));
+        assert!(over_bound(&logger, Some(1), "LookupPrincipalIds", 501));
+    }
 }
