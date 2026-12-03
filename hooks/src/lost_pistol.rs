@@ -177,9 +177,7 @@ fn rate_of_fire_watch() {
                     info!("lost-pistol: weapons' archetypes found at their +{at:#x} (this one's rate of fire {now})");
                 }
                 if let Some(rate) = rate_of_fire_for(now) {
-                    let writable = region::query(rate_at as *const u8).is_ok_and(|r| r.is_writable() && rate_at + 4 <= r.as_ptr::<u8>() as usize + r.len());
-                    if writable {
-                        unsafe { std::ptr::write_unaligned(rate_at as *mut f32, rate) };
+                    if crate::dataversion::write(rate_at, rate) {
                         info!("lost-pistol: a held weapon's archetype had no rate of fire (the spy 75-SP1's): {rate} s now");
                     } else {
                         warn!("lost-pistol: the archetype with no rate of fire isn't writable");

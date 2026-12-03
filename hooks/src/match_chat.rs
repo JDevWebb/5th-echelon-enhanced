@@ -177,30 +177,25 @@ pub fn hidden(setting: InMatchChat, name: &str, team_only: bool, blocked: &[Stri
     }
 }
 
-fn readable(at: usize, len: usize) -> bool {
-    at >= 0x1_0000 && unsafe { crate::crash::readable(at, len) }
-}
-
 fn word(at: usize) -> Option<u32> {
-    // SAFETY: checked readable just before.
-    readable(at, 4).then(|| unsafe { std::ptr::read_unaligned(at as *const u32) })
+    crate::dataversion::read::<u32>(at)
 }
 
 fn byte(at: usize) -> Option<u8> {
-    // SAFETY: checked readable just before.
-    readable(at, 1).then(|| unsafe { std::ptr::read(at as *const u8) })
+    crate::dataversion::read::<u8>(at)
 }
 
 /// The text of the game's string at `at` (its buffer's UTF-16 characters), at most `max`.
 fn string(at: usize, max: usize) -> Option<String> {
     let buffer = word(at + 8).filter(|b| *b != 0)? as usize;
     let len = (word(buffer + 4)? as usize).min(max);
-    if !readable(buffer + 0xc, len * 2) {
+    // Copied out (dataversion::copy: a buffer the game frees meanwhile fails the copy).
+    let mut bytes = vec![0u8; len * 2];
+    if len > 0 && !crate::dataversion::copy(buffer + 0xc, &mut bytes) {
         return None;
     }
-    // SAFETY: checked readable just before.
-    let units = unsafe { std::slice::from_raw_parts((buffer + 0xc) as *const u16, len) };
-    Some(String::from_utf16_lossy(units).trim_end_matches('\0').to_string())
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_string())
 }
 
 /// A received chat message's sender, line and whether it's for the team only.

@@ -96,9 +96,8 @@ fn run(no_shake: bool, wider: bool) {
                 if let Some((offset, mask)) = shake_place(&names, class).or_else(|| layout_known(camera).then_some(SHAKE_PLACE)) {
                     let at = camera + usize::from(offset);
                     if let Some(w) = read_u32(at).filter(|w| w & mask != 0) {
-                        // SAFETY: the live camera's bool word, read just before.
-                        unsafe { (at as *mut u32).write_unaligned(w & !mask) };
-                        if !said.0 {
+                        // A checked write: the camera may have gone since the read.
+                        if crate::dataversion::write(at, w & !mask) && !said.0 {
                             info!("Camera: shakes off (m_playCameraShakes at +{offset})");
                             said.0 = true;
                         }
@@ -109,9 +108,7 @@ fn run(no_shake: bool, wider: bool) {
                 if let Some(offset) = rs::offset_in(&names, "m_fFreeFOVOffset", class).or_else(|| layout_known(camera).then_some(FREE_FOV_OFFSET_AT)) {
                     let at = camera + usize::from(offset);
                     if read::<f32>(at).is_some_and(|v| v.is_finite() && (v - WIDER_BY).abs() > 0.01 && v.abs() < 90.0) {
-                        // SAFETY: the live camera's float, read just before.
-                        unsafe { (at as *mut f32).write_unaligned(WIDER_BY) };
-                        if !said.1 {
+                        if crate::dataversion::write(at, WIDER_BY) && !said.1 {
                             info!("Camera: field of view {WIDER_BY} degrees wider (m_fFreeFOVOffset at +{offset})");
                             said.1 = true;
                         }

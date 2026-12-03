@@ -89,7 +89,8 @@ fn remove_observer(ticket: *mut u8, result: *mut c_void, observer: *mut c_void) 
             let n = EXTRA.fetch_add(removed, Ordering::Relaxed) + removed;
             let seq = std::ptr::read_unaligned(ticket.add(0x4).cast::<i32>());
             let state = std::ptr::read_unaligned(ticket.add(0xc).cast::<i32>());
-            let vtable = std::ptr::read_unaligned(observer.cast::<usize>());
+            // For the log only, and the observer may be a freed one: a checked read.
+            let vtable = crate::dataversion::read::<usize>(observer as usize).unwrap_or(0);
             info!(
                 "storm-fix: an observer was listed more than once on a sent-packet ticket: removed {removed} more copies of {observer:p} (vtable {vtable:#010x}; ticket seq {seq}, state {state}, {kept} left; {n} so far)"
             );

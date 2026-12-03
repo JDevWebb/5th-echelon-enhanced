@@ -48,14 +48,9 @@ const ONLINE_ERROR: u32 = 0x10;
 /// The task runner's single task slot.
 const GATE_SLOT: u32 = 0x30;
 
-/// Whether `len` bytes at `at` can be read: a stale pointer costs a `?` in the log, not the game.
-fn readable(at: u32, len: usize) -> bool {
-    crate::dataversion::readable_range(at as usize, len)
-}
-
+/// A word of the game's: a stale pointer costs a `?` in the log, not the game.
 fn word(at: u32) -> Option<u32> {
-    // SAFETY: checked readable just before.
-    readable(at, 4).then(|| unsafe { std::ptr::read_unaligned(at as usize as *const u32) })
+    crate::dataversion::read::<u32>(at as usize)
 }
 
 /// `[[global] + off]`-style pointer follow: the word at `word(base) + off`.
@@ -110,11 +105,7 @@ fn follow_task_observer(this: *mut c_void) -> u32 {
 
 /// Writes a dword the game owns, after checking it is mapped.
 unsafe fn put(at: u32, value: u32) -> bool {
-    if !readable(at, 4) {
-        return false;
-    }
-    std::ptr::write_unaligned(at as usize as *mut u32, value);
-    true
+    crate::dataversion::write(at as usize, value)
 }
 
 /// H8 (docs §14): right after a follow ended, a `FollowLeader` message sets `party414` again and

@@ -60,14 +60,8 @@ const MESSAGE_SENDER: usize = 0x04;
 /// The chat message's line: a string buffer (references, length, capacity, then the characters).
 const MESSAGE_TEXT: usize = 0x40;
 
-/// Whether `len` bytes at `at` can be read.
-fn readable(at: usize, len: usize) -> bool {
-    crate::dataversion::readable_range(at, len)
-}
-
 fn word(at: usize) -> Option<u32> {
-    // SAFETY: checked readable just before.
-    readable(at, 4).then(|| unsafe { std::ptr::read_unaligned(at as *const u32) })
+    crate::dataversion::read::<u32>(at)
 }
 
 /// A pointer in the game's memory, if it's set.

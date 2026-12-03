@@ -270,12 +270,12 @@ fn readable(at: usize, len: usize) -> bool {
 }
 
 pub(crate) fn read_u32(at: usize) -> Option<u32> {
-    // SAFETY: checked readable just before.
-    readable(at, 4).then(|| unsafe { std::ptr::read_volatile(at as *const u32) })
+    crate::dataversion::read::<u32>(at)
 }
 
 unsafe fn bytes_at(at: usize, expected: &[u8]) -> bool {
-    readable(at, expected.len()) && std::slice::from_raw_parts(at as *const u8, expected.len()) == expected
+    let mut found = vec![0u8; expected.len()];
+    crate::dataversion::copy(at, &mut found) && found == expected
 }
 
 /// Online presence is up (`NetOnline+0x4c`).

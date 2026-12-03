@@ -1657,9 +1657,13 @@ fn from_forwarder_in_place(from: *mut u8, fromlen: *mut i32) {
 #[allow(clippy::too_many_arguments)]
 fn wsa_recv_from(s: usize, bufs: *mut c_void, count: u32, got: *mut u32, flags: *mut u32, from: *mut u8, fromlen: *mut i32, ov: *mut c_void, done: *const c_void) -> i32 {
     let tunnel = crate::tunnel::on() && !from.is_null() && !fromlen.is_null();
+    if crate::tunnel::on() && !ov.is_null() {
+        // The OVERLAPPED's earlier receive is over, whatever this one is: its sender buffer
+        // isn't kept (a receive with no sender buffer left the old one's here, 0.5.8).
+        PENDING_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(o, _, _)| *o != ov as usize);
+    }
     if tunnel && !ov.is_null() {
         let mut p = PENDING_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        p.retain(|(o, _, _)| *o != ov as usize);
         p.push((ov as usize, from as usize, fromlen as usize));
         if p.len() > 64 {
             p.remove(0);
@@ -1684,14 +1688,16 @@ fn wsa_recv_from(s: usize, bufs: *mut c_void, count: u32, got: *mut u32, flags: 
 fn wsa_overlapped_result(s: usize, ov: *mut c_void, bytes: *mut u32, wait: i32, flags: *mut u32) -> i32 {
     let r = unsafe { WsaOverlappedResultHook.call(s, ov, bytes, wait, flags) };
     if r != 0 && !ov.is_null() && crate::tunnel::on() {
-        let found = PENDING_FROM
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .find(|(o, _, _)| *o == ov as usize)
-            .map(|(_, f, l)| (*f, *l));
-        if let Some((from, fromlen)) = found {
-            from_forwarder_in_place(from as *mut u8, fromlen as *mut i32);
+        // Taken out: the receive is done, and a later result for an OVERLAPPED at the same
+        // address must not write through this one's sender buffer (0.5.8).
+        let found = {
+            let mut p = PENDING_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            p.iter().position(|(o, _, _)| *o == ov as usize).map(|i| p.remove(i))
+        };
+        if let Some((_, from, fromlen)) = found {
+            if crate::dataversion::writable_range(from, 16) && crate::dataversion::writable_range(fromlen, 4) {
+                from_forwarder_in_place(from as *mut u8, fromlen as *mut i32);
+            }
         }
     }
     r

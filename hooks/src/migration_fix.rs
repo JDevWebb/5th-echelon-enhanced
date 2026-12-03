@@ -90,8 +90,10 @@ pub fn hooked_tick() -> Option<usize> {
 /// The migration being watched: the state machine, its reason, and since when.
 static WAITING: Mutex<Option<(usize, u32, Instant)>> = Mutex::new(None);
 
-unsafe fn read<T>(at: usize) -> T {
-    std::ptr::read_unaligned(at as *const T)
+/// A number or pointer of the game's at `at`; zero when it can't be read (a pointer that has
+/// gone: every reader here takes zero for "none").
+unsafe fn read<T: Copy>(at: usize) -> T {
+    crate::dataversion::read::<T>(at).unwrap_or_else(|| std::mem::zeroed())
 }
 
 /// The migration task's state for `reason`'s session, if there is one.
@@ -133,6 +135,9 @@ unsafe fn leave(game: &Game, this: *mut u8) -> &'static str {
     task[9] = 4;
     task[10] = 1;
     let runner = read::<usize>(game.runner);
+    if runner == 0 {
+        return "no task runner to leave with";
+    }
     let vtable = task[0] as *const usize;
     let clone: unsafe extern "thiscall" fn(*mut usize) -> *mut u8 = std::mem::transmute(*vtable.add(2));
     let started = clone(task.as_mut_ptr());

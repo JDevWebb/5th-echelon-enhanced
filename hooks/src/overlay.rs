@@ -3250,22 +3250,19 @@ impl MyRenderLoop {
 }
 
 fn get_game_settings() -> *mut i32 {
-    if let Some(ncaddr) = unsafe { crate::hooks::NET_CORE_ADDR } {
-        unsafe {
-            // let g_netcore = std::ptr::read(0x32b_5dc4 as *mut *mut *mut i32);
-            let g_netcore = ncaddr as *mut *mut i32;
-            if g_netcore.is_null() {
-                return std::ptr::null_mut();
-            }
-            let game_session = std::ptr::read(g_netcore.byte_add(0x5d0));
-            if game_session.is_null() {
-                return std::ptr::null_mut();
-            }
-            game_session.byte_add(0x594)
-        }
-    } else {
-        std::ptr::null_mut()
+    let Some(netcore) = (unsafe { crate::hooks::NET_CORE_ADDR }).filter(|a| *a != 0) else {
+        return std::ptr::null_mut();
+    };
+    // Checked (0.5.8): the net core's address is kept from its constructor and never cleared,
+    // and the session it names can have gone. The two player counts (+0x1c, +0x20 of the
+    // settings) must be there to read and write.
+    let Some(game_session) = crate::dataversion::read::<usize>(netcore as usize + 0x5d0).filter(|s| *s != 0) else {
+        return std::ptr::null_mut();
+    };
+    if !crate::dataversion::writable_range(game_session + 0x594 + 0x1c, 8) {
+        return std::ptr::null_mut();
     }
+    (game_session + 0x594) as *mut i32
 }
 
 pub(crate) fn get_max_players_var() -> *mut i32 {

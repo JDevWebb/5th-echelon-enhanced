@@ -419,6 +419,26 @@ pub(crate) unsafe fn readable(address: usize, length: usize) -> bool {
     readable_until(address).is_some()
 }
 
+/// Whether `length` bytes at `address` are committed and writable (read-write or copy-on-write,
+/// not guarded), across as many regions as they take.
+pub(crate) unsafe fn writable(address: usize, length: usize) -> bool {
+    const PAGE_WRITABLE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    let Some(last) = address.checked_add(length) else { return false };
+    if length == 0 {
+        return false;
+    }
+    let mut at = address;
+    while at < last {
+        match query(at) {
+            Some(info) if info.state == MEM_COMMIT && info.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && info.protect & PAGE_WRITABLE != 0 && info.base + info.size > at => {
+                at = info.base + info.size;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 unsafe fn is_code(address: usize) -> bool {
     address > 0x10000 && query(address).is_some_and(|i| i.state == MEM_COMMIT && i.kind == MEM_IMAGE && i.protect & PAGE_EXECUTE_ANY != 0)
 }

@@ -60,13 +60,56 @@ pub(crate) fn readable_range(at: usize, len: usize) -> bool {
     at >= 0x1_0000 && len > 0 && unsafe { crate::crash::readable(at, len) }
 }
 
-/// Reads a `T` at `addr`, if the memory there is readable.
-pub(crate) fn read<T: Copy>(addr: usize) -> Option<T> {
-    let size = std::mem::size_of::<T>();
-    if !readable_range(addr, size) {
-        return None;
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReadProcessMemory(process: isize, base: *const std::ffi::c_void, buffer: *mut std::ffi::c_void, size: usize, read: *mut usize) -> i32;
+    fn WriteProcessMemory(process: isize, base: *mut std::ffi::c_void, buffer: *const std::ffi::c_void, size: usize, written: *mut usize) -> i32;
+    fn GetCurrentProcess() -> isize;
+}
+
+/// Whether `len` bytes at `at` are committed, writable and not guarded (`VirtualQuery`, as
+/// [`readable_range`]; not `region::query_range(..).all(..)`, true of free memory).
+pub(crate) fn writable_range(at: usize, len: usize) -> bool {
+    at >= 0x1_0000 && unsafe { crate::crash::writable(at, len) }
+}
+
+/// Writes `value` into the game's memory at `addr`, if it can be written: the page check, then
+/// `WriteProcessMemory` on this process, which fails where a plain write to memory the game
+/// freed in between would be an access violation (as [`copy`] for reads). False when it wasn't
+/// written.
+pub(crate) fn write<T: Copy>(addr: usize, value: T) -> bool {
+    let len = std::mem::size_of::<T>();
+    if !writable_range(addr, len) {
+        return false;
     }
-    Some(unsafe { std::ptr::read_unaligned(addr as *const T) })
+    let mut done = 0usize;
+    // SAFETY: `value` is `len` bytes of ours; the call fails rather than faults.
+    unsafe { WriteProcessMemory(GetCurrentProcess(), addr as *mut _, std::ptr::from_ref(&value).cast(), len, &mut done) != 0 && done == len }
+}
+
+/// Copies `out.len()` bytes of the game's memory at `at` into `out`, if all of them can be read.
+/// The page check first ([`readable_range`]: a guard page must not be touched at all, it is some
+/// thread's stack limit), then the copy by `ReadProcessMemory` on this process: memory the game
+/// frees or protects between the check and the copy (these readers mostly run on the add-on's
+/// own threads, beside the game's) fails the copy, where a plain read would be an access
+/// violation in the add-on and the end of the game (0.5.8).
+pub(crate) fn copy(at: usize, out: &mut [u8]) -> bool {
+    if !readable_range(at, out.len()) {
+        return false;
+    }
+    let mut done = 0usize;
+    // SAFETY: `out` is ours and `out.len()` long; the call fails rather than faults on memory
+    // that can't be read.
+    unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), out.len(), &mut done) != 0 && done == out.len() }
+}
+
+/// Reads a `T` at `addr`, if the memory there is readable ([`copy`]).
+pub(crate) fn read<T: Copy>(addr: usize) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: the bytes of `value`, all written by `copy` before it is taken as a `T` (the
+    // readers' `T`s are plain numbers and arrays of them).
+    let bytes = unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>()) };
+    copy(addr, bytes).then(|| unsafe { value.assume_init() })
 }
 
 pub(crate) fn read_u32(addr: usize) -> Option<u32> {
@@ -323,6 +366,46 @@ mod guard_tests {
         assert!(!readable_range(at + 0xffe, 8), "a read that runs onto it");
         assert_eq!(read::<u32>(at + 0x1000), None);
         assert!(!readable_range(0, 4), "null");
+    }
+
+    /// A read is a copy that fails, not a fault: the values come back as they are, and memory
+    /// made unreadable is "nothing".
+    #[test]
+    fn a_read_copies_what_is_there_and_fails_on_what_is_not() {
+        let page = region::alloc(0x1000, region::Protection::READ_WRITE).unwrap();
+        let at = page.as_ptr::<u8>() as usize;
+        unsafe { (at as *mut u32).add(3).write(0xdead_beef) };
+        assert_eq!(read::<u32>(at + 12), Some(0xdead_beef));
+        assert_eq!(read::<[u8; 2]>(at + 13), Some([0xbe, 0xad]), "unaligned");
+        let mut out = [0u8; 8];
+        assert!(copy(at + 8, &mut out));
+        assert_eq!(out, [0, 0, 0, 0, 0xef, 0xbe, 0xad, 0xde]);
+        assert!(!copy(at + 0xffc, &mut out), "runs past the allocation");
+        unsafe { region::protect(at as *const u8, 0x1000, region::Protection::NONE).unwrap() };
+        assert_eq!(read::<u32>(at + 12), None, "no access");
+        assert!(!copy(at, &mut out));
+        assert!(!write(at + 12, 1u32), "nor written");
+    }
+
+    /// A write goes in where memory is writable, and nowhere else: not read-only memory, not
+    /// freed memory.
+    #[test]
+    fn a_write_goes_in_only_where_memory_is_writable() {
+        let page = region::alloc(0x2000, region::Protection::READ_WRITE).unwrap();
+        let at = page.as_ptr::<u8>() as usize;
+        assert!(write(at + 5, 0x1234_5678u32));
+        assert_eq!(read::<u32>(at + 5), Some(0x1234_5678));
+        assert!(write(at + 0xffe, 0xaabb_ccddu32), "over two pages");
+        unsafe { region::protect((at + 0x1000) as *const u8, 0x1000, region::Protection::READ).unwrap() };
+        assert!(!write(at + 0x1000, 7u8), "read-only");
+        assert!(!write(at + 0xffe, 0u32), "a write that runs onto read-only memory: none of it");
+        assert_eq!(read::<u32>(at + 0xffe), Some(0xaabb_ccdd));
+        assert!(!writable_range(0, 4) && !writable_range(at, 0));
+        let freed = {
+            let page = region::alloc(0x1000, region::Protection::READ_WRITE).unwrap();
+            page.as_ptr::<u8>() as usize
+        };
+        assert!(!write(freed, 1u32), "freed memory");
     }
 
     /// Free memory isn't readable (`region::query_range(..).all(..)` said it was: it yields

@@ -41,11 +41,7 @@ pub fn own_seen(pawn: usize, location: usize, weapon: Option<usize>) {
 }
 
 fn write<T: Copy>(at: usize, v: T) {
-    let writable = region::query(at as *const u8).is_ok_and(|r| r.is_writable() && at + std::mem::size_of::<T>() <= r.as_ptr::<u8>() as usize + r.len());
-    if writable {
-        // SAFETY: a field of the own character's objects, read and found writable just before.
-        unsafe { std::ptr::write_unaligned(at as *mut T, v) };
-    }
+    let _ = crate::dataversion::write(at, v);
 }
 
 fn health_system(pawn: usize) -> Option<usize> {

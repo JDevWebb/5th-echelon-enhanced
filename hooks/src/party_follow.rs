@@ -135,15 +135,9 @@ impl Game {
 }
 
 impl Game {
-    /// Whether `len` bytes at `at` can be read: a pointer into the game's objects that has gone
-    /// stale would otherwise take the game down with it.
-    fn readable(at: u32, len: usize) -> bool {
-        crate::dataversion::readable_range(at as usize, len)
-    }
-
     /// Whether `len` bytes at `at` can be written.
     fn writable(at: u32, len: usize) -> bool {
-        at >= 0x1_0000 && region::query_range(at as usize as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_writable())))
+        crate::dataversion::writable_range(at as usize, len)
     }
 }
 
@@ -153,13 +147,11 @@ impl Memory for Game {
     }
 
     fn byte(&self, at: u32) -> Option<u8> {
-        // SAFETY: checked readable just before.
-        Self::readable(at, 1).then(|| unsafe { std::ptr::read_unaligned(at as usize as *const u8) })
+        crate::dataversion::read::<u8>(at as usize)
     }
 
     fn word(&self, at: u32) -> Option<u32> {
-        // SAFETY: as above.
-        Self::readable(at, 4).then(|| unsafe { std::ptr::read_unaligned(at as usize as *const u32) })
+        crate::dataversion::read::<u32>(at as usize)
     }
 
     fn state_id(&self, session: u32) -> Option<u32> {
@@ -282,15 +274,13 @@ impl Shown {
         if !Game::writable(goal + GOAL_PRIVATE, 1) || !Game::writable(goal + GOAL_KIND, 4) || core.is_some_and(|(at, _)| !Game::writable(at, 1)) {
             return None;
         }
-        // SAFETY: checked writable just above; objects of the game thread we are running on.
-        unsafe {
-            std::ptr::write_unaligned((goal + GOAL_KIND) as usize as *mut u32, GOAL_CUSTOM_MATCH);
-            std::ptr::write_unaligned((goal + GOAL_PRIVATE) as usize as *mut u8, 1);
-            if let Some((at, _)) = core {
-                std::ptr::write_unaligned(at as usize as *mut u8, 1);
-            }
-        }
-        Some(Shown { goal, kind, private, core })
+        // Checked writes (dataversion::write): a place that can't be written is left, and what
+        // was written is put back when this is dropped.
+        let shown = Shown { goal, kind, private, core };
+        let written = crate::dataversion::write((goal + GOAL_KIND) as usize, GOAL_CUSTOM_MATCH)
+            && crate::dataversion::write((goal + GOAL_PRIVATE) as usize, 1u8)
+            && core.is_none_or(|(at, _)| crate::dataversion::write(at as usize, 1u8));
+        written.then_some(shown)
     }
 }
 
@@ -299,23 +289,17 @@ impl Drop for Shown {
     /// call in between may have ended the goal (and freed or reused its object) or set the
     /// values itself, and then they're left as the game has them.
     fn drop(&mut self) {
-        let shown = Game::writable(self.goal + GOAL_KIND, 4)
-            && Game::writable(self.goal + GOAL_PRIVATE, 1)
-            // SAFETY: checked writable (so mapped) just before.
-            && unsafe {
-                std::ptr::read_unaligned((self.goal + GOAL_KIND) as usize as *const u32) == GOAL_CUSTOM_MATCH
-                    && std::ptr::read_unaligned((self.goal + GOAL_PRIVATE) as usize as *const u8) == 1
-            };
-        // SAFETY: as above, the places checked just now.
-        unsafe {
-            if shown {
-                std::ptr::write_unaligned((self.goal + GOAL_KIND) as usize as *mut u32, self.kind);
-                std::ptr::write_unaligned((self.goal + GOAL_PRIVATE) as usize as *mut u8, self.private);
-            }
-            if let Some((at, byte)) = self.core.filter(|(at, _)| Game::writable(*at, 1)) {
-                if std::ptr::read_unaligned(at as usize as *const u8) == 1 {
-                    std::ptr::write_unaligned(at as usize as *mut u8, byte);
-                }
+        // Every read and write checked (dataversion's: they fail on memory that has gone,
+        // where a plain one would take the game down).
+        let read = crate::dataversion::read::<u32>;
+        let shown = read((self.goal + GOAL_KIND) as usize) == Some(GOAL_CUSTOM_MATCH) && crate::dataversion::read::<u8>((self.goal + GOAL_PRIVATE) as usize) == Some(1);
+        if shown {
+            let _ = crate::dataversion::write((self.goal + GOAL_KIND) as usize, self.kind);
+            let _ = crate::dataversion::write((self.goal + GOAL_PRIVATE) as usize, self.private);
+        }
+        if let Some((at, byte)) = self.core {
+            if crate::dataversion::read::<u8>(at as usize) == Some(1) {
+                let _ = crate::dataversion::write(at as usize, byte);
             }
         }
     }
