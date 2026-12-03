@@ -138,7 +138,8 @@
 #   --no-https-api        don't serve the launcher's API over HTTPS
 #   --allow-unsigned      install a release without a valid signature
 #                         (older releases); the checksum is still checked
-#   --no-firewall         don't open ports in ufw or firewalld
+#   --no-firewall         don't open ports in ufw or firewalld, and don't set the
+#                         smaller segment size offered on HTTPS
 #   --yes                 don't ask; go on past warnings (e.g. DNS not
 #                         pointing here yet)
 #   --force               install even though a port is already in use
@@ -175,6 +176,12 @@ BEGIN_MARK="# >>> 5th Echelon (managed by install-server.sh; keep other sites ou
 END_MARK="# <<< 5th Echelon"
 UDP_PORTS="21126-21129"
 SYSCTL_FILE="/etc/sysctl.d/90-5th-echelon.conf"
+# The smaller segment size HTTPS connections are offered (see "Segment size").
+MSS_SERVICE="5th-echelon-mss"
+MSS_UNIT="/etc/systemd/system/${MSS_SERVICE}.service"
+MSS_RULES="/etc/5th-echelon-mss.nft"
+MSS_TABLE="fes_mss"
+MSS=1360
 # The root updater for the releases a coordinator rolls out (see install_updater).
 UPDATER="$PROGRAM_DIR/update.sh"
 UPDATE_PATH_UNIT="/etc/systemd/system/5th-echelon-update.path"
@@ -698,7 +705,8 @@ if [ "$uninstall" -eq 1 ]; then
     rm -f "$BACKUP_SCRIPT" "$ETC_DIR"/litestream-*.yml
     systemctl disable --now "$STANDBY_SERVICE" "$MM_STANDBY_SERVICE" 2>/dev/null || true
     rm -f "$STANDBY_UNIT" "$STANDBY_CONF" "$STANDBY_LIST" "$MM_STANDBY_UNIT" "$MM_STANDBY_CONF" "$MM_STANDBY_LIST" "$MM_RECORD_FILE"
-    rm -f "$UNIT" "$COORD_UNIT" "$UPDATE_PATH_UNIT" "$UPDATE_SERVICE_UNIT" "$CADDY_DROPIN"
+    systemctl disable --now "$MSS_SERVICE" 2>/dev/null || true
+    rm -f "$UNIT" "$COORD_UNIT" "$UPDATE_PATH_UNIT" "$UPDATE_SERVICE_UNIT" "$CADDY_DROPIN" "$MSS_UNIT" "$MSS_RULES"
     systemctl daemon-reload
   fi
   stop_strays
@@ -2273,6 +2281,58 @@ if command -v sysctl >/dev/null && sysctl -q -p "$SYSCTL_FILE" >/dev/null 2>&1; 
   say "Allowed 4 MB UDP buffers for the relay$( [ "$bbr" -eq 1 ] && echo ", and BBR for TCP")"
 else
   warn "couldn't raise the UDP buffer limits now (a container?); $SYSCTL_FILE applies them at the next boot"
+fi
+
+# --- Segment size ---------------------------------------------------------
+# HTTPS connections here are offered segments of $MSS bytes, not the link's
+# 1460. A player's line can carry smaller packets than their PC assumes (PPPoE,
+# a VPN, a carrier's tunnel: 1492 bytes or less, not 1500), and when the notice
+# that would tell the PC is lost on the way, its full-size packets vanish while
+# small ones still arrive: one player's tunnel through a relay stalled like
+# that about every ten minutes (two 1460-byte pieces never arrived, nor their
+# resends; the largest that did was 1452), each time losing their match. A
+# sender never sends more than the other side offers, so with $MSS no packet
+# to this server is over 1400 bytes. One rule in a table of its own (nftables),
+# set again at each boot by $MSS_SERVICE; nothing else of the firewall changes.
+if [ "$no_caddy" -eq 0 ] && [ "$firewall" -eq 1 ] && [ "$use_systemd" -eq 1 ] && command -v nft >/dev/null; then
+  nft_bin="$(command -v nft)"
+  cat > "$MSS_RULES" <<RULES
+# 5th Echelon (install-server.sh): HTTPS connections are offered $MSS-byte segments.
+table inet $MSS_TABLE
+delete table inet $MSS_TABLE
+table inet $MSS_TABLE {
+  chain output {
+    type filter hook output priority mangle; policy accept;
+    tcp sport 443 tcp flags syn tcp option maxseg size set $MSS
+  }
+}
+RULES
+  chmod 644 "$MSS_RULES"
+  cat > "$MSS_UNIT" <<UNIT
+[Unit]
+Description=5th Echelon: smaller TCP segments offered on HTTPS (for lines with small packets)
+After=network-pre.target
+Before=caddy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft_bin -f $MSS_RULES
+ExecStop=$nft_bin delete table inet $MSS_TABLE
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 644 "$MSS_UNIT"
+  systemctl daemon-reload
+  if systemctl enable "$MSS_SERVICE" >/dev/null 2>&1 && systemctl restart "$MSS_SERVICE" 2>/dev/null; then
+    say "HTTPS connections are offered $MSS-byte segments (for players' lines with small packets)"
+  else
+    warn "couldn't set the segment size offered on HTTPS (nftables in a container?); players on lines with small packets may see their tunnel stall"
+    systemctl disable "$MSS_SERVICE" >/dev/null 2>&1 || true
+    rm -f "$MSS_UNIT" "$MSS_RULES"
+    systemctl daemon-reload
+  fi
 fi
 
 if [ "$use_systemd" -eq 1 ]; then
