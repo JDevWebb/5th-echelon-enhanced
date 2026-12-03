@@ -338,30 +338,47 @@ pub fn news(profile: &setup::config::Profile, timeout: std::time::Duration) -> V
 /// Whether `url` (https://host) is a network's coordinator: its `/v1/info`
 /// answers with the coordinator's name and how many servers it has.
 pub async fn is_coordinator(url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
+    check_coordinator(url).await.is_ok()
+}
+
+/// [`is_coordinator`], with what's wrong in plain English when it isn't (a DNS filter or
+/// antivirus answering in its place, a wrong clock, a provider cutting the connection).
+pub async fn check_coordinator(url: &str) -> Result<(), setup::net_diag::Problem> {
+    use setup::net_diag::explain;
+    use setup::net_diag::not_ours;
+    use setup::net_diag::resolve;
+    let host = setup::net_log::host_of(url).to_string();
+    let local = |cause: String| explain(&host, &cause, &resolve(&host));
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-    else {
-        return false;
-    };
+        .map_err(|e| local(setup::net_log::chain(&e)))?;
     let resp = match client.get(format!("{}/v1/info", url.trim_end_matches('/'))).send().await {
         Ok(resp) => resp,
         Err(e) => {
-            setup::net_log::failed("Network check (GET /v1/info)", setup::net_log::host_of(url), &setup::net_log::chain(&e));
-            return false;
+            let problem = crate::connection::problem_of(url, &e);
+            setup::net_log::failed("Network check (GET /v1/info)", &host, &format!("{:?}: {}", problem.kind, problem.cause));
+            return Err(problem);
         }
     };
-    if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > 64 * 1024) {
-        return false;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(not_ours(&host, "a redirect"));
     }
-    let Ok(body) = resp.text().await else {
-        return false;
-    };
-    let Ok(info) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return false;
-    };
-    info["servers"].is_u64() && info["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("coordinator"))
+    if !status.is_success() {
+        return Err(local(format!("the server answered HTTP {}", status.as_u16())));
+    }
+    if resp.content_length().is_some_and(|n| n > 64 * 1024) {
+        return Err(not_ours(&host, "a page that is far too large"));
+    }
+    let body = resp.text().await.map_err(|e| local(setup::net_log::chain(&e)))?;
+    let info = serde_json::from_str::<serde_json::Value>(&body).map_err(|_| not_ours(&host, "a page that isn't a network's"))?;
+    if info["servers"].is_u64() && info["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("coordinator")) {
+        Ok(())
+    } else {
+        Err(not_ours(&host, "something that isn't a network's coordinator"))
+    }
 }
 
 /// A network's address as typed (`https://host`), as its coordinator: the community network as
@@ -389,8 +406,8 @@ pub async fn check_network(typed: &str) -> Result<(String, usize), String> {
         return Err(format!("\"{typed}\" isn't a network's address: type its host, like play.example.org."));
     }
     let host = url.trim_start_matches("https://").to_string();
-    if !is_coordinator(&url).await {
-        return Err(format!("{host} doesn't answer as a network of servers (its /v1/info)."));
+    if let Err(problem) = check_coordinator(&url).await {
+        return Err(format!("{} (It has to answer as a network of servers, its /v1/info.)", problem.say()));
     }
     let Listed { servers, .. } = fetch_directory(&url).await.map_err(|e| format!("{host}'s list of servers didn't work: {e}."))?;
     Ok((url, servers.len()))
@@ -454,7 +471,9 @@ pub async fn server_directory(coordinator: &str) -> Result<Browsed, String> {
                 tracing::info!("Server directory {coordinator}: using the {} servers it listed before ({e})", servers.len());
                 // The network's window as last listed: likely why it doesn't answer.
                 let network = dir.as_deref().and_then(|d| setup::directory::cached(d, coordinator)).and_then(|(_, w)| w);
-                (servers, Some(note), None, network)
+                // Why, in plain English, before the old list: the player's DNS or antivirus
+                // answering in the directory's place is the usual reason.
+                (servers, Some(format!("{e} {note}")), None, network)
             }
             None => return Err(e),
         },
@@ -555,7 +574,7 @@ async fn fetch_directory(coordinator: &str) -> Result<Listed, String> {
         .get(setup::directory::url(coordinator))
         .send()
         .await
-        .map_err(|e| format!("the directory didn't answer: {}", setup::net_log::chain(&e)))?
+        .map_err(|e| crate::connection::problem_of(coordinator, &e).say())?
         .error_for_status()
         .map_err(|e| setup::net_log::chain(&e))?;
     let mut body = Vec::new();

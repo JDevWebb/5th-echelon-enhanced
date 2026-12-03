@@ -111,6 +111,13 @@ pub fn gather(game_dir: &Path, cfg: &Config, bundled: Option<&[u8]>) -> (Facts, 
             facts.require_adapter = cfg.hook_config.networking.require_adapter;
         }
     }
+    // The connection test: once per launch, and soon again while it fails. The server's API is
+    // asked only where the game reaches it directly over HTTPS (through its relay it doesn't).
+    let server_url = cfg
+        .current_profile()
+        .filter(|p| !p.server.is_empty() && !p.unencrypted() && crate::network::relay_for(&p.server).is_none())
+        .map(|p| p.api_server_url().to_string());
+    facts.link = crate::connection::test(crate::prefs::Prefs::directory().as_deref(), server_url.as_deref());
     facts.save = save::save_path(&cfg.hook_config.save, game_dir).map(|p| save::check(&p));
     facts.log = setup::diagnose::read_log(game_dir);
     facts.data = Some(setup::diagnose::read_data(game_dir));
@@ -133,6 +140,7 @@ static LAST_ACCOUNT_CHECK: Mutex<Option<(String, Instant, AccountFact)>> = Mutex
 /// Forgets the last account check, so the next one signs in: after a setup,
 /// which may have made or changed the account.
 pub fn forget_account_check() {
+    crate::connection::forget();
     *LAST_ACCOUNT_CHECK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 

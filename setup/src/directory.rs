@@ -521,6 +521,10 @@ pub fn cached(dir: &Path, coordinator: &str) -> Option<(Vec<Listing>, Option<Win
 /// built-in one, with a note to show the player. None when there's neither.
 pub fn fallback(dir: Option<&Path>, coordinator: &str, now: i64) -> Option<(Vec<Listing>, String)> {
     let cached = dir.and_then(|d| read_cache(d).into_iter().find(|c| same_directory(&c.directory, coordinator)));
+    // The community network's list from before global matchmaking (several game servers, no
+    // matchmaking server) is never offered again: its locations aren't what a player picks now.
+    let community = same_directory(coordinator, COMMUNITY);
+    let cached = cached.filter(|c| !community || c.servers.iter().any(|l| l.host.eq_ignore_ascii_case(COMMUNITY_ADDRESS)));
     if let Some(c) = cached.filter(|c| !c.servers.is_empty()) {
         // Players online then isn't players online now, nor what they played.
         let servers = c
@@ -739,9 +743,14 @@ mod tests {
         assert_eq!((servers[0].host.as_str(), servers[0].players_online), ("kiwi.example.com", 0));
         assert!(note.contains("3 hours ago"), "{note}");
         assert!(known_network(Some(&dir), "https://other.example.com"));
-        // The community's own last list wins over the built-in one.
+        // The community's own last list wins over the built-in one when it has the matchmaking
+        // server; one from before global matchmaking (game servers only) is never offered again.
         save_cache(&dir, COMMUNITY, &[listing("eu9", 1)], None, 1000);
-        assert_eq!(fallback(Some(&dir), COMMUNITY, 1000).unwrap().0[0].host, "eu9.example.com");
+        assert_eq!(fallback(Some(&dir), COMMUNITY, 1000).unwrap().0[0].host, COMMUNITY_ADDRESS, "the old list is skipped");
+        let mut mm = listing("mm", 1);
+        mm.host = COMMUNITY_ADDRESS.into();
+        save_cache(&dir, COMMUNITY, &[mm, listing("eu9", 1)], None, 1000);
+        assert_eq!(fallback(Some(&dir), COMMUNITY, 1000).unwrap().0.len(), 2, "a list with the matchmaking server is kept");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

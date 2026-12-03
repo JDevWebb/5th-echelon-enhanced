@@ -8,6 +8,7 @@ pub mod beta;
 pub mod chat;
 pub mod checks;
 pub mod connect;
+pub mod connection;
 pub mod diagnostics;
 pub mod dll_utils;
 pub mod feedback;

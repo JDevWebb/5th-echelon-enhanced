@@ -20,6 +20,7 @@ pub mod install;
 pub mod key_art;
 pub mod launch;
 pub mod net;
+pub mod net_diag;
 pub mod net_log;
 pub mod overrides;
 pub mod player_identity;

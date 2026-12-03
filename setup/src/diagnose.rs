@@ -98,6 +98,16 @@ pub enum AccountFact {
     Unknown(String),
 }
 
+/// One part of the connection test: a real HTTPS request, certificate checked, to `host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// What `host` is, for the sentence ("the network's directory", "your server").
+    pub what: &'static str,
+    pub host: String,
+    /// Why it failed, in plain English; None when it answered.
+    pub problem: Option<crate::net_diag::Problem>,
+}
+
 /// Everything the checklist looks at. The launcher fills it in (some of it
 /// takes network calls) and calls [`checklist`].
 #[derive(Debug, Clone, Default)]
@@ -130,6 +140,8 @@ pub struct Facts {
     pub data: Option<DataFacts>,
     /// The game's launch options in Steam, when they keep it offline (a Steam copy only).
     pub steam_offline: Option<String>,
+    /// The connection test's results: the network's directory, and the server when it has one.
+    pub link: Vec<Link>,
 }
 
 /// Whether the game's data is the unmodified game's (see [`STOCK_DATA_VERSION`]).
@@ -378,6 +390,10 @@ pub fn checklist(f: &Facts) -> Vec<Check> {
         }
     };
 
+    if let Some(check) = link_check(&f.link) {
+        checks.push(check);
+    }
+
     if server_ip.is_some() {
         checks.push(match &f.account {
             Some(AccountFact::Ok(name)) => Check::new("account", Status::Ok, format!("Signed in as {name}"), "", None),
@@ -535,6 +551,24 @@ pub fn checklist(f: &Facts) -> Vec<Check> {
     checks
 }
 
+/// The connection test as a row: what failed first, in plain English, with what to do. A
+/// warning, not a failure: a game that signs in through its relay (0.5.5's SR) plays when its
+/// route to the matchmaking server is blocked.
+fn link_check(link: &[Link]) -> Option<Check> {
+    let failed: Vec<(&Link, &crate::net_diag::Problem)> = link.iter().filter_map(|l| l.problem.as_ref().map(|p| (l, p))).collect();
+    if let Some((_, first)) = failed.first() {
+        let mut detail = first.detail();
+        for (l, p) in &failed[1..] {
+            if p.host != first.host {
+                detail.push_str(&format!(" Also {}: {}", l.what, p.title));
+            }
+        }
+        return Some(Check::new("connection", Status::Warn, first.title.clone(), detail, None));
+    }
+    let first = link.first()?;
+    Some(Check::new("connection", Status::Ok, format!("Secure connection to {} works", first.host), "", None))
+}
+
 fn save_check(f: &Facts) -> Check {
     match &f.save {
         Some(SaveState::Ok { xp }) if *xp < crate::save::RANK5_XP => {
@@ -600,6 +634,7 @@ thread '<unnamed>' panicked at hooks/src/overlay.rs:10:5"#;
                 mods: vec![],
             }),
             steam_offline: None,
+            link: Vec::new(),
         }
     }
 
@@ -675,6 +710,36 @@ thread '<unnamed>' panicked at hooks/src/overlay.rs:10:5"#;
         std::fs::write(dir.join("PEC.ini"), "[Something.Else]\n").unwrap();
         assert_eq!(read_data(&dir).mods, vec![(KNOWN_MODS[1].name, "PEC.ini")], "any other loose PEC.ini");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_directory_is_said_in_plain_english() {
+        use crate::net_diag::explain;
+        use crate::net_diag::Resolved;
+        let problem = explain(
+            "scbl-coord.jdevwebb.net",
+            "invalid peer certificate: UnknownIssuer",
+            &Resolved::To(vec!["203.0.113.5".parse().unwrap()]),
+        );
+        let link = vec![
+            Link {
+                what: "the network's directory",
+                host: "scbl-coord.jdevwebb.net".into(),
+                problem: Some(problem),
+            },
+            Link {
+                what: "your server",
+                host: "scbl.jdevwebb.net".into(),
+                problem: None,
+            },
+        ];
+        let check = link_check(&link).expect("a row");
+        assert_eq!((check.id, check.status), ("connection", Status::Warn));
+        assert!(check.title.contains("answering in scbl-coord.jdevwebb.net's place"));
+        assert!(check.detail.contains("antivirus") && check.detail.contains("1.1.1.1"));
+        let fine: Vec<Link> = link.into_iter().map(|l| Link { problem: None, ..l }).collect();
+        assert_eq!(link_check(&fine).map(|c| c.status), Some(Status::Ok));
+        assert!(link_check(&[]).is_none(), "no test, no row");
     }
 
     #[test]
