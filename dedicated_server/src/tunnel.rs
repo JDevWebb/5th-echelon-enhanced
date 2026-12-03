@@ -356,6 +356,11 @@ pub fn carried(socket: &std::net::UdpSocket, src: std::net::SocketAddrV4, data: 
     if !carry::is(data) {
         return false;
     }
+    // Never from this machine: a tunnel's own socket is a loopback one, and a tunnel inside a
+    // tunnel would feed itself.
+    if src.ip().is_loopback() {
+        return true;
+    }
     let Some((handle, services, logger)) = CARRIER.get() else { return true };
     carried_by(handle, *services, logger, socket, src, data);
     true
@@ -570,6 +575,10 @@ async fn session(logger: &Logger, name: String, ip: IpAddr, mut link: Link, serv
                     bytes_in += data.len() as u64;
                     let Some((service, datagram)) = tunnel::parse(&data) else { continue };
                     let Some(to) = services.target(service) else { continue };
+                    // A tunnel's datagrams aren't carried inside a tunnel.
+                    if carry::is(datagram) {
+                        continue;
+                    }
                     if rate.take(datagram.len()) {
                         let _ = socket.send_to(datagram, to).await;
                     }

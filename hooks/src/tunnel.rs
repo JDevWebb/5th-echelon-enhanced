@@ -344,6 +344,15 @@ async fn finish_old(down: Down, mut up: Up, forwarders: Arc<Vec<Forwarder>>) {
     drop(down);
 }
 
+/// The local port of the tunnel over UDP's socket (0: none).
+static UDP_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// Whether the socket bound to `port` is the tunnel's own to the relay: what it sends isn't
+/// the game's, and isn't redirected into the tunnel.
+pub fn own_socket(port: u16) -> bool {
+    port != 0 && UDP_PORT.load(std::sync::atomic::Ordering::Relaxed) == port
+}
+
 /// How a tunnel over UDP went.
 enum OverUdp {
     /// The relay didn't answer the open (an older relay, or UDP that doesn't get there).
@@ -366,6 +375,8 @@ const UDP_GIVE_UP: u32 = 3;
 /// opened next takes its place at the relay (the same port there), so the game's sign-in holds.
 async fn over_udp(helper: SocketAddrV4, proof: &[u8], forwarders: &[Forwarder], from_game: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, drain: bool) -> OverUdp {
     let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else { return OverUdp::NotTaken };
+    // Before its first datagram: the add-on's own redirect leaves this socket alone.
+    UDP_PORT.store(socket.local_addr().map_or(0, |a| a.port()), std::sync::atomic::Ordering::Relaxed);
     let nonce = rand::random::<u32>();
     let open = carry::open(nonce, proof);
     let mut buf = vec![0u8; 2048];

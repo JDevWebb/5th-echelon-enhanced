@@ -555,7 +555,13 @@ fn tunnel_target(s: usize, dest: SocketAddrV4) -> Option<SocketAddrV4> {
     let mut len = sa.len() as i32;
     // SAFETY: getsockname writes at most `len` bytes of the socket's address into `sa`.
     let bound = unsafe { windows::Win32::Networking::WinSock::getsockname(windows::Win32::Networking::WinSock::SOCKET(s), sa.as_mut_ptr().cast(), &mut len) } == 0;
-    let ip = bound.then(|| read_addr(sa.as_ptr())).flatten().map(|a| *a.ip()).filter(|ip| !ip.is_unspecified());
+    let bound = bound.then(|| read_addr(sa.as_ptr())).flatten();
+    // The tunnel's own socket to the relay (the tunnel over UDP, 0.5.8): its datagrams are the
+    // tunnel, and go as they are (redirected, its open went down the WebSocket tunnel instead).
+    if bound.is_some_and(|a| crate::tunnel::own_socket(a.port())) {
+        return None;
+    }
+    let ip = bound.map(|a| *a.ip()).filter(|ip| !ip.is_unspecified());
     Some(ip.map_or(local, |ip| SocketAddrV4::new(ip, local.port())))
 }
 
