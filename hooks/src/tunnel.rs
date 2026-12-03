@@ -80,6 +80,20 @@ static RTT: Mutex<Option<(u16, std::time::Instant)>> = Mutex::new(None);
 
 /// How often the tunnel is pinged while open.
 const PING_EVERY: Duration = Duration::from_secs(15);
+/// A tunnel that has heard nothing from the server (not even a pong) for this long is dead on
+/// the path though nothing reset it: opened again (0.5.8; before, only a reset ended one).
+const SILENT_FOR: Duration = Duration::from_secs(40);
+/// A send down the tunnel that takes longer than this ends it.
+const SEND_WITHIN: Duration = Duration::from_secs(6);
+/// A connection that's up gets no further than this in opening the WebSocket (TCP's own wait
+/// for a lost SYN is 21 s on Windows, and the game gives up on a silent player in about 10).
+const CONNECT_WITHIN: Duration = Duration::from_secs(6);
+/// A server that acknowledges tunnels (0.5.8's) has taken this one within this of its proof,
+/// or the connection is a bad path and a new one is tried (TamaPro's carrier held a new
+/// connection's first message for 12-13 s after every cut).
+const TAKEN_WITHIN: Duration = Duration::from_secs(4);
+/// Whether this run's server has acknowledged a tunnel: before it has, none is expected.
+static SERVER_ACKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A tunnel that closes sooner than this after opening is a short one (0.5.6's TL:
 /// CoolPeaceMaker's lived 18-20 s each, 531 times in two hours, closed by something on their
@@ -250,7 +264,12 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
             warn!("Tunnel: no TLS set-up; the game's traffic can't go through it");
             return;
         };
-        match tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, Some(tls)).await {
+        // No Nagle (the third argument): the game's small datagrams go at once, not after the
+        // previous one's ack.
+        let connected = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, true, Some(tls)))
+            .await
+            .unwrap_or_else(|_| Err(tokio_tungstenite::tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())));
+        match connected {
             Ok((ws, _)) => {
                 info!("Tunnel: open");
                 wait = Duration::from_secs(1);
@@ -258,14 +277,34 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                 let (mut bytes_up, mut bytes_down) = (0u64, 0u64);
                 let why: String;
                 let (mut down, mut up) = ws.split();
+                // What the game sent while an open tunnel was down is stale (its own resends are
+                // what count): not flushed down the new one in a burst. (The first tunnel's
+                // queue is the game's sign-in, waiting for it.)
+                if dropped_at.is_some() {
+                    while from_game.try_recv().is_ok() {}
+                }
                 if down.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &proof).into())).await.is_err() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
+                let proof_sent = std::time::Instant::now();
+                let mut taken = false;
+                let mut last_rx = std::time::Instant::now();
                 let mut ping = tokio::time::interval(PING_EVERY);
                 let mut sent: Option<([u8; 8], std::time::Instant)> = None;
                 loop {
+                    // A server that acknowledges tunnels is waited on for it, a little.
+                    let taken_by = tokio::time::sleep_until((proof_sent + TAKEN_WITHIN).into());
                     tokio::select! {
+                        () = taken_by, if !taken && SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed) => {
+                            why = format!("the server didn't take it within {} s", TAKEN_WITHIN.as_secs());
+                            break;
+                        }
                         _ = ping.tick() => {
+                            if last_rx.elapsed() > SILENT_FOR {
+                                why = format!("nothing from the server for {} s", last_rx.elapsed().as_secs());
+                                break;
+                            }
                             let nonce = rand::random::<[u8; 8]>();
                             sent = Some((nonce, std::time::Instant::now()));
                             if let Err(e) = down.send(Ws::Ping(nonce.to_vec().into())).await {
@@ -276,21 +315,46 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                         out = from_game.recv() => {
                             let Some(out) = out else { return };
                             bytes_up += out.len() as u64;
-                            if let Err(e) = down.send(Ws::Binary(out.into())).await {
-                                why = format!("an error sending: {e}");
-                                break;
+                            // A send that never finishes is a dead path with a full buffer: not
+                            // waited on until TCP gives up (minutes), the game gives up in 10 s.
+                            match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Binary(out.into()))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    why = format!("an error sending: {e}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    why = format!("the server took nothing for {} s", SEND_WITHIN.as_secs());
+                                    break;
+                                }
                             }
                         }
                         message = up.next() => match message {
                             Some(Ok(Ws::Binary(data))) => {
+                                last_rx = std::time::Instant::now();
                                 bytes_down += data.len() as u64;
                                 let Some((service, datagram)) = tunnel::parse(&data) else { continue };
+                                // The server's "taken": it knows this tunnel's name now.
+                                if service == tunnel::AUTH {
+                                    if !taken {
+                                        taken = true;
+                                        SERVER_ACKS.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        let after = proof_sent.elapsed();
+                                        if after >= Duration::from_secs(2) {
+                                            warn!("Tunnel: the server took it {} s after the proof (a slow path)", after.as_secs());
+                                        }
+                                    }
+                                    continue;
+                                }
                                 let to = GAME.lock().ok().and_then(|g| g.get(usize::from(service)).copied().flatten());
                                 if let (Some(to), Some((.., socket))) = (to, forwarders.iter().find(|f| f.0 == service)) {
                                     let _ = socket.send_to(datagram, to);
                                 }
                             }
-                            Some(Ok(Ws::Pong(data))) => note_pong(&mut sent, &data),
+                            Some(Ok(Ws::Pong(data))) => {
+                                last_rx = std::time::Instant::now();
+                                note_pong(&mut sent, &data);
+                            }
                             Some(Ok(Ws::Close(frame))) => {
                                 why = match frame {
                                     Some(f) => format!("the server's side closed it ({})", u16::from(f.code)),
@@ -306,17 +370,25 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                                 why = format!("an error: {e}");
                                 break;
                             }
-                            Some(Ok(_)) => {}
+                            Some(Ok(_)) => last_rx = std::time::Instant::now(),
                         }
                     }
                 }
+                // A connection the server never took isn't a short tunnel in TL's sense.
+                let never_taken = !taken && SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed);
                 let lived = opened.elapsed();
                 warn!(
                     "Tunnel: closed after {} s ({bytes_up} bytes up, {bytes_down} down; {why}); opening it again",
                     lived.as_secs()
                 );
                 dropped_at = Some(std::time::Instant::now());
-                short = if lived < SHORT_LIFE { short + 1 } else { 0 };
+                short = if never_taken {
+                    short
+                } else if lived < SHORT_LIFE {
+                    short + 1
+                } else {
+                    0
+                };
                 if short >= SHORT_RUNS && !TOLD_SHORT.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     crate::community::tell(
                         "Your connection keeps being cut",

@@ -6935,6 +6935,59 @@ async fn old_session_events_are_archived_not_deleted() {
     assert!(v.to_string().contains("witness"), "the archived event is shown: {v}");
 }
 
+/// 0.5.8: a server at its live limit of events keeps the new events and sheds the oldest log
+/// lines and room updates (before, the new ones were dropped: the main server lost a day's
+/// events on 2 Dec 2026 with no archive bucket). Events that matter are never what's shed, and
+/// with nothing left to shed the new ones are dropped and said so.
+#[tokio::test]
+async fn a_server_at_its_event_limit_sheds_old_chatter_not_new_events() {
+    let t = start("events-limit").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    for (id, at, kind) in [
+        (1, now - 5000, "client_log"),
+        (2, now - 4000, "witness"),
+        (3, now - 3000, "room_update"),
+        (4, now - 2000, "client_log"),
+        (5, now - 1000, "signin"),
+    ] {
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Oni', ?, '{}')")
+            .bind(id)
+            .bind(at)
+            .bind(at)
+            .bind(kind)
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let ids = |t: &Test| {
+        let pool = t.c.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM session_events WHERE server_id = 'server-a' ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    // A limit of 6: one new event fits without shedding.
+    let one = |id: i64, kind: &str| json!({ "events": [{ "id": id, "at": now, "last_at": now, "player": 7, "name": "Oni", "kind": kind, "detail": {}, "count": 1 }] });
+    assert_eq!(t.c.record_events_up_to("server-a", &one(6, "join"), 6).await.unwrap(), 1);
+    assert_eq!(ids(&t).await, vec![1, 2, 3, 4, 5, 6]);
+    // Past it: the oldest chatter goes (the slack takes all the chatter here), the new one is kept.
+    assert_eq!(t.c.record_events_up_to("server-a", &one(7, "leave"), 6).await.unwrap(), 1);
+    let left = ids(&t).await;
+    assert_eq!(
+        left,
+        vec![2, 5, 6, 7],
+        "the log lines and the room update shed; the witness report, sign-in, join and new leave stay"
+    );
+    // Nothing left to shed (only what matters): the new event is dropped, and it's marked.
+    assert_eq!(t.c.record_events_up_to("server-a", &one(8, "leave"), 4).await.unwrap(), 0);
+    assert_eq!(ids(&t).await, left);
+    assert!(t.c.events_full_at().await.unwrap().1 >= now, "dropping is noted for the alerts");
+    assert!(t.c.conditions().await.unwrap().iter().any(|c| c.0 == "events" && c.2 == "bad"), "and it's an alert");
+}
+
 /// Retention (0.5.7): an admin deletes a match (its rows, recordings, and the server's history
 /// by an action), a player's data with them (their solo recordings, not ones of matches with
 /// others), and reviews what's kept every three months.

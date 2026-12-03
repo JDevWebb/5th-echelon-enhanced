@@ -25,9 +25,17 @@ pub const MAX_EVENTS: usize = 500;
 pub const MAX_BODY: usize = 1024 * 1024;
 /// Events are kept this long.
 pub(crate) const KEEP_FOR: i64 = 30 * 86_400;
-/// Events one server may have here: past this, new ones are dropped (a busy server sends a
-/// few thousand a day).
-const EVENTS_PER_SERVER: i64 = 500_000;
+/// Events one server may have here live. A busy server sends 20-40 thousand a day, so with the
+/// archive taking those past [`crate::archive::LIVE_FOR`] this is well above what's live; past it
+/// anyway (no archive bucket, a flood), the oldest chatter is shed to keep the new events
+/// ([`Coordinator::make_room`]). Before 0.5.8 the new ones were dropped instead: the main
+/// server hit 500,000 on 2 Dec 2026 with no archive set up and lost a day's events unseen.
+pub(crate) const EVENTS_PER_SERVER: i64 = 1_000_000;
+/// Shed this many more than needed, so it isn't done on every request.
+const SHED_SLACK: i64 = 5_000;
+/// What's shed first when a server's events are at the limit: the add-on's log lines and room
+/// updates are the bulk (over half of all events) and the least looked at later.
+const SHED_FIRST: &[&str] = &["client_log", "room_update", "relay_pings"];
 /// The most events the Sessions page reads for one range: past this it says to narrow it.
 const MOST_SHOWN: i64 = 100_000;
 /// The longest an event's detail may be, as stored.
@@ -241,12 +249,59 @@ impl Coordinator {
 
     /// Takes a server's events. Answers how many were kept.
     pub(crate) async fn record_events(&self, server: &str, body: &Value) -> sqlx::Result<usize> {
+        self.record_events_up_to(server, body, EVENTS_PER_SERVER).await
+    }
+
+    /// When events were last shed to make room, and when new ones were last dropped (Unix
+    /// seconds, 0 for never): for the alerts. Kept in `settings`, so they outlive a restart.
+    pub(crate) async fn events_full_at(&self) -> sqlx::Result<(i64, i64)> {
+        let get = |key: &'static str| async move {
+            let v: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?").bind(key).fetch_optional(&self.pool).await?;
+            Ok::<i64, sqlx::Error>(v.and_then(|v| v.parse().ok()).unwrap_or(0))
+        };
+        Ok((get("events_shed_at").await?, get("events_dropped_at").await?))
+    }
+
+    async fn note_events_full(&self, key: &str, now: i64) -> sqlx::Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+            .bind(key)
+            .bind(now.to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sheds `need` of a server's oldest events of the [`SHED_FIRST`] kinds. How many went.
+    pub(crate) async fn make_room(&self, server: &str, need: i64) -> sqlx::Result<i64> {
+        let marks = vec!["?"; SHED_FIRST.len()].join(", ");
+        let sql = format!("DELETE FROM session_events WHERE rowid IN (SELECT rowid FROM session_events WHERE server_id = ? AND kind IN ({marks}) ORDER BY at LIMIT ?)");
+        let mut q = sqlx::query(&sql).bind(server);
+        for kind in SHED_FIRST {
+            q = q.bind(*kind);
+        }
+        Ok(q.bind(need).execute(&self.pool).await?.rows_affected() as i64)
+    }
+
+    /// [`Self::record_events`] with `cap` events at most live for the server (the tests').
+    pub(crate) async fn record_events_up_to(&self, server: &str, body: &Value, cap: i64) -> sqlx::Result<usize> {
         let Some(list) = body["events"].as_array() else { return Ok(0) };
         let now = identity::now();
-        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE server_id = ?")
+        let mut stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE server_id = ?")
             .bind(server)
             .fetch_one(&self.pool)
             .await?;
+        // At the limit: the oldest chatter goes, not the new events.
+        let coming = list.len().min(MAX_EVENTS) as i64;
+        if stored + coming > cap {
+            let shed = self.make_room(server, stored + coming - cap + SHED_SLACK).await?;
+            stored -= shed;
+            self.note_events_full("events_shed_at", now).await?;
+            tracing::warn!("server {server}: {stored} session events live, at the limit of {cap}; shed {shed} of the oldest log lines and room updates");
+            if stored + coming > cap {
+                self.note_events_full("events_dropped_at", now).await?;
+                tracing::error!("server {server}: session events at the limit with nothing left to shed; new ones are being dropped");
+            }
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut kept = 0;
         for e in list.iter().take(MAX_EVENTS) {
@@ -266,7 +321,7 @@ impl Coordinator {
             let player = e["player"].as_i64().filter(|n| (0..=i64::from(u32::MAX)).contains(n));
             let name = clean(e["name"].as_str().unwrap_or_default(), 40);
             let count = e["count"].as_i64().unwrap_or(1).clamp(1, 1_000_000);
-            let sql = if stored >= EVENTS_PER_SERVER {
+            let sql = if stored >= cap {
                 // Full: only events already here change.
                 "UPDATE session_events SET last_at = ?3, count = ?8, detail = ?7 WHERE server_id = ?1 AND id = ?2"
             } else {
@@ -281,7 +336,7 @@ impl Coordinator {
                 .fetch_optional(&mut *tx)
                 .await?;
             let parsed: Value = serde_json::from_str(&detail).unwrap_or_default();
-            sqlx::query(sql)
+            let written = sqlx::query(sql)
                 .bind(server)
                 .bind(id)
                 .bind(last_at)
@@ -292,7 +347,8 @@ impl Coordinator {
                 .bind(count)
                 .bind(at)
                 .execute(&mut *tx)
-                .await?;
+                .await?
+                .rows_affected();
             let more = count - before.unwrap_or(0);
             if more > 0 || before.is_none() {
                 crate::matches::note(&mut tx, server, at, last_at, player, &name, kind, &parsed, more.max(0)).await?;
@@ -301,7 +357,11 @@ impl Coordinator {
             if before.is_none() && matches!(*kind, "beta_bug" | "beta_rating") {
                 crate::beta_tests::note_event(&mut tx, server, at, player, &name, kind, &parsed).await?;
             }
-            kept += 1;
+            // (A full table's update of an event that isn't there wrote nothing: not kept; the
+            // match tables above still had it.)
+            if written > 0 {
+                kept += 1;
+            }
         }
         tx.commit().await?;
         Ok(kept)

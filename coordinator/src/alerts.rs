@@ -58,7 +58,7 @@ fn num(v: &Value) -> f64 {
 
 impl Coordinator {
     /// What's wrong now.
-    async fn conditions(&self) -> sqlx::Result<Vec<Condition>> {
+    pub(crate) async fn conditions(&self) -> sqlx::Result<Vec<Condition>> {
         let now = identity::now();
         let mut found = Vec::new();
         let servers: Vec<(String, Option<String>, Option<i64>, Option<String>)> =
@@ -269,6 +269,32 @@ impl Coordinator {
                 String::new(),
                 "bad",
                 format!("The rollout of {} is halted{note}", rollout.target.as_deref().unwrap_or("?")),
+            ));
+        }
+        // The session events' room (0.5.8): the live limit reached, or the archive not taking
+        // what's past its live time (2 Dec 2026: no archive bucket, the limit reached unseen).
+        let (shed_at, dropped_at) = self.events_full_at().await?;
+        if dropped_at > now - 7200 {
+            found.push((
+                "events".into(),
+                String::new(),
+                "bad",
+                "The coordinator is dropping new session events: a server's are at the limit and none are left to shed".into(),
+            ));
+        } else if shed_at > now - 7200 {
+            found.push((
+                "events".into(),
+                String::new(),
+                "warn",
+                "A server's session events reached the limit: the oldest log lines and room updates are being shed to keep new events".into(),
+            ));
+        }
+        if self.archive_behind(now).await? {
+            found.push((
+                "archive".into(),
+                String::new(),
+                "warn",
+                "Session events past their time live aren't being archived: the archive bucket (FE_ARCHIVE_R2_*) isn't set up or isn't taking them".into(),
             ));
         }
         // Players' crashes (crashes.rs): a new one hitting several players, or a fixed one back.

@@ -15,8 +15,9 @@ use serde_json::Value;
 
 use crate::Coordinator;
 
-/// Session events stay in the live database this long.
-pub const LIVE_FOR: i64 = 30 * 86_400;
+/// Session events stay in the live database this long (0.5.8: 14 days, not 30: a busy server's
+/// 30 days passed the live limit, and the Sessions page shows 7 days at most).
+pub const LIVE_FOR: i64 = 14 * 86_400;
 /// Events moved per archive file.
 const PER_FILE: i64 = 50_000;
 
@@ -90,7 +91,7 @@ fn gunzip(data: &[u8]) -> Option<String> {
 
 impl Coordinator {
     /// Moves session events older than [`LIVE_FOR`] (all but recordings') to the archive bucket,
-    /// a file at a time, each deleted from the database only once its file is in. Daily.
+    /// a file at a time, each deleted from the database only once its file is in. Hourly (with the rollup).
     pub(crate) async fn archive_session_events(&self, now: i64) -> sqlx::Result<()> {
         if !have_store() {
             return Ok(());
@@ -189,6 +190,16 @@ impl Coordinator {
             }
         }
         Ok(out)
+    }
+
+    /// Whether events past their live time (and a couple of days' grace) are still in the
+    /// database: the archive isn't set up, or isn't taking them.
+    pub(crate) async fn archive_behind(&self, now: i64) -> sqlx::Result<bool> {
+        let old: Option<i64> = sqlx::query_scalar("SELECT 1 FROM session_events WHERE last_at < ? AND kind != 'recording' LIMIT 1")
+            .bind(now - LIVE_FOR - 2 * 86_400)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(old.is_some())
     }
 
     /// The oldest event still in the live database (archived ones are older).

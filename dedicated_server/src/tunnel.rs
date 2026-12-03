@@ -41,6 +41,14 @@ pub const MAX_PER_IP: usize = 8;
 pub const BYTES_PER_SEC: f64 = 256.0 * 1024.0;
 /// Keepalive: carriers drop idle TCP too.
 const PING_EVERY: Duration = Duration::from_secs(20);
+/// A tunnel that has sent nothing (its pongs to our pings too) for this long is dead on the
+/// player's side though the server never saw it close (0.5.8: TamaPro's carrier cut a tunnel,
+/// the server held it for 620 s until a newer one replaced it, and the new one got a new port).
+/// Closing it parks its socket for the name's next tunnel, as a clean close does.
+const SILENT_FOR: Duration = Duration::from_secs(50);
+/// A send down a tunnel that doesn't finish in this is to a player whose end isn't taking it
+/// (a dead path with a full buffer): the tunnel ends then, not when TCP gives up (minutes).
+const SEND_WITHIN: Duration = Duration::from_secs(8);
 /// The first message must come within this.
 const AUTH_WITHIN: Duration = Duration::from_secs(10);
 /// A closed tunnel's socket is kept this long for the name's next tunnel: a carrier dropping the
@@ -104,6 +112,12 @@ impl Services {
     }
 }
 
+/// A tunnel that's open: its socket, and what tells it a newer tunnel for the name took over.
+struct Live {
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    replaced: std::sync::Arc<tokio::sync::Notify>,
+}
+
 #[derive(Default)]
 struct Open {
     /// By name: the tunnel's id (a newer one replaces it).
@@ -112,7 +126,16 @@ struct Open {
     by_id: HashMap<u64, IpAddr>,
     /// By loopback port: the player's real address.
     by_port: HashMap<u16, IpAddr>,
+    /// By id: the open tunnel's socket and its replacement signal.
+    live: HashMap<u64, Live>,
     next: u64,
+}
+
+impl Open {
+    /// Whether an open tunnel holds the socket on loopback port `port`.
+    fn port_held(&self, port: u16) -> bool {
+        self.live.values().any(|l| l.socket.local_addr().is_ok_and(|a| a.port() == port))
+    }
 }
 
 static OPEN: std::sync::LazyLock<Mutex<Open>> = std::sync::LazyLock::new(Mutex::default);
@@ -219,6 +242,8 @@ pub async fn serve(logger: Logger, listen: SocketAddr, services: Services) {
 }
 
 async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr, services: Services) -> Result<(), String> {
+    // Small datagrams in a stream: no waiting for more to fill a segment (Nagle) on the way to Caddy.
+    let _ = stream.set_nodelay(true);
     let mut forwarded: Option<String> = None;
     let ws = tokio_tungstenite::accept_hdr_async(stream, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
         forwarded = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -235,32 +260,57 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
         Some((tunnel::AUTH, probe)) => crate::nat_helper::tunnel_auth(probe, ip).ok_or("the proof didn't hold")?,
         _ => return Err("no proof".into()),
     };
-    // The name's socket from a tunnel that closed a moment ago, else a new one.
+    // The name's socket from a tunnel that closed a moment ago, or from one still open that has
+    // gone quiet (the player's carrier cut it and the server never saw): the same port, so the
+    // relay's and the services' knowledge of the player holds. Else a new one.
+    let key = identity::name_key(&name);
     let resumed = {
         let mut p = parked();
         p.retain(|_, (at, _)| at.elapsed() < RESUME_WITHIN);
-        p.remove(&identity::name_key(&name)).map(|(_, s)| s)
+        p.remove(&key).map(|(_, s)| s)
     };
-    let was_resumed = resumed.is_some();
+    let taken_over = if resumed.is_none() {
+        let o = open();
+        o.by_name.get(&key).and_then(|id| o.live.get(id)).map(|l| std::sync::Arc::clone(&l.socket))
+    } else {
+        None
+    };
+    let how_resumed = match (&resumed, &taken_over) {
+        (Some(_), _) => ", resumed",
+        (None, Some(_)) => ", taking over the one that went quiet",
+        (None, None) => "",
+    };
     // On every address at a relay: its sign-in goes to the matchmaking server elsewhere.
     let bind = if services.upstream == Upstream::Local { "127.0.0.1" } else { "0.0.0.0" };
-    let socket = match resumed {
+    let socket = match resumed.or(taken_over) {
         Some(s) => s,
         None => std::sync::Arc::new(tokio::net::UdpSocket::bind((bind, 0)).await.map_err(|e| e.to_string())?),
     };
     let port = socket.local_addr().map_err(|e| e.to_string())?.port();
+    let replaced = std::sync::Arc::new(tokio::sync::Notify::new());
     let id = {
         let mut o = open();
-        // A tunnel for this name already: the new one replaces it (a reconnect).
-        if let Some(old) = o.by_name.get(&identity::name_key(&name)).copied() {
+        // A tunnel for this name already: the new one replaces it (a reconnect), and the old one
+        // is told to go now (it shares the socket when this one took it over).
+        if let Some(old) = o.by_name.get(&key).copied() {
             o.by_id.remove(&old);
+            if let Some(l) = o.live.remove(&old) {
+                l.replaced.notify_one();
+            }
         }
         admits(&o, ip).map_err(str::to_string)?;
         o.next += 1;
         let id = o.next;
-        o.by_name.insert(identity::name_key(&name), id);
+        o.by_name.insert(key.clone(), id);
         o.by_id.insert(id, ip);
         o.by_port.insert(port, ip);
+        o.live.insert(
+            id,
+            Live {
+                socket: std::sync::Arc::clone(&socket),
+                replaced: std::sync::Arc::clone(&replaced),
+            },
+        );
         id
     };
     // At a relay: signing in through it (0.5.5's SR), the sign-in passed on to the matchmaking
@@ -270,8 +320,11 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
         logger,
         "Tunnel: {name} from {ip} ({}); on 127.0.0.1:{port}{}",
         if forwards { "signing in through this relay" } else { "their UDP is blocked" },
-        if was_resumed { ", resumed" } else { "" }
+        how_resumed
     );
+    // The player's side waits for this to know the tunnel is taken (a proof that went astray on
+    // a bad path is then tried again at once, not after the carrier's retries).
+    let _ = down.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &[]).into())).await;
     // At a relay the matchmaking server notes it from the link's Tunnelled (relays.rs).
     if !forwards {
         crate::session_events::note(
@@ -291,14 +344,18 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
     let opened = Instant::now();
     let (mut bytes_in, mut bytes_out) = (0u64, 0u64);
     let mut why = String::from("replaced by a newer tunnel");
+    // When anything last came from the player (a pong to our ping counts).
+    let mut last_rx = Instant::now();
     let result: Result<(), String> = loop {
         // Replaced by a newer tunnel for the name.
         if !open().by_id.contains_key(&id) {
             break Ok(());
         }
         tokio::select! {
+            () = replaced.notified() => break Ok(()),
             message = up.next() => match message {
                 Some(Ok(Ws::Binary(data))) => {
+                    last_rx = Instant::now();
                     bytes_in += data.len() as u64;
                     let Some((service, datagram)) = tunnel::parse(&data) else { continue };
                     let Some(to) = services.target(service) else { continue };
@@ -317,7 +374,7 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
                     why = "the connection ended without a close".into();
                     break Ok(());
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => last_rx = Instant::now(),
                 Some(Err(e)) => {
                     why = "an error".into();
                     break Err(e.to_string());
@@ -329,27 +386,51 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
                 if rate.take(n) {
                     let frame = tunnel::frame(service, &buf[..n]);
                     bytes_out += frame.len() as u64;
-                    if let Err(e) = down.send(Ws::Binary(frame.into())).await {
-                        why = "an error sending".into();
-                        break Err(e.to_string());
+                    match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Binary(frame.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            why = "an error sending".into();
+                            break Err(e.to_string());
+                        }
+                        Err(_) => {
+                            why = format!("the player's side took nothing for {} s", SEND_WITHIN.as_secs());
+                            break Ok(());
+                        }
                     }
                 }
             }
             _ = ping.tick() => {
+                if last_rx.elapsed() > SILENT_FOR {
+                    why = format!("nothing from the player for {} s", last_rx.elapsed().as_secs());
+                    break Ok(());
+                }
                 if forwards {
                     crate::relays::tunnelled(&name, port, ip, true);
                 }
-                if let Err(e) = down.send(Ws::Ping(Vec::new().into())).await {
-                    why = "an error sending a ping".into();
-                    break Err(e.to_string());
+                match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Ping(Vec::new().into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        why = "an error sending a ping".into();
+                        break Err(e.to_string());
+                    }
+                    Err(_) => {
+                        why = format!("the player's side took nothing for {} s", SEND_WITHIN.as_secs());
+                        break Ok(());
+                    }
                 }
             }
         }
     };
+    let handed_over;
     {
         let mut o = open();
         let replaced = !o.by_id.contains_key(&id);
-        o.by_port.remove(&port);
+        o.live.remove(&id);
+        // A newer tunnel that took this one's socket over keeps its port.
+        handed_over = o.port_held(port);
+        if !handed_over {
+            o.by_port.remove(&port);
+        }
         if o.by_id.remove(&id).is_some() && o.by_name.get(&identity::name_key(&name)) == Some(&id) {
             o.by_name.remove(&identity::name_key(&name));
         }
@@ -361,7 +442,7 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
             }
         }
     }
-    if forwards {
+    if forwards && !handed_over {
         crate::relays::tunnelled(&name, port, ip, false);
     }
     let secs = opened.elapsed().as_secs();
@@ -527,6 +608,8 @@ mod tests {
         ws.send(Ws::Binary(tunnel::frame(tunnel::LOGIN, b"hello").into())).await.unwrap();
         let answer = loop {
             match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+                // The first message is the server's "taken": no datagram.
+                Some(Ok(Ws::Binary(data))) if data.first() == Some(&tunnel::AUTH) => {}
                 Some(Ok(Ws::Binary(data))) => break data,
                 Some(Ok(_)) => {}
                 other => panic!("no answer: {other:?}"),
@@ -556,6 +639,8 @@ mod tests {
         ws.send(Ws::Binary(tunnel::frame(tunnel::LOGIN, b"again").into())).await.unwrap();
         let answer = loop {
             match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+                // The first message is the server's "taken": no datagram.
+                Some(Ok(Ws::Binary(data))) if data.first() == Some(&tunnel::AUTH) => {}
                 Some(Ok(Ws::Binary(data))) => break data,
                 Some(Ok(_)) => {}
                 other => panic!("no answer: {other:?}"),
@@ -564,5 +649,109 @@ mod tests {
         assert_eq!(tunnel::parse(&answer), Some((tunnel::LOGIN, &b"re:again"[..])));
         assert_eq!(port_of(), Some(first_port), "resumed on the same port");
         ws.close(None).await.unwrap();
+    }
+
+    /// Sends the sign-in service `text` down `ws` and returns what comes back.
+    async fn answer_on(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, text: &'static [u8]) -> Vec<u8> {
+        ws.send(Ws::Binary(tunnel::frame(tunnel::LOGIN, text).into())).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+                Some(Ok(Ws::Binary(data))) => break data.to_vec(),
+                Some(Ok(_)) => {}
+                other => panic!("no answer: {other:?}"),
+            }
+        }
+    }
+
+    /// 0.5.8: a carrier cut the player's tunnel and the server never saw it close. The player's
+    /// new tunnel takes over the old one's socket (the same port, so the relay's and the
+    /// services' knowledge of the player holds), the old one is told to go at once, and its going
+    /// doesn't take the port's registration away from the new one.
+    #[tokio::test]
+    async fn a_newer_tunnel_takes_over_one_that_went_quiet() {
+        crate::nat_helper::test_keys();
+        let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let login = service.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = service.recv_from(&mut buf).await {
+                let mut answer = b"re:".to_vec();
+                answer.extend_from_slice(&buf[..n]);
+                let _ = service.send_to(&answer, from).await;
+            }
+        });
+        let services = Services {
+            login,
+            secure: 1,
+            helper: 2,
+            upstream: Upstream::Local,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                let logger = slog::Logger::root(slog::Discard, slog::o!());
+                tokio::spawn(async move {
+                    let _ = handle(&logger, stream, peer, services).await;
+                });
+            }
+        });
+        let key = identity::Identity::generate();
+        let name = "QuietOne";
+        let ticket = crate::nat_helper::ticket_for(name, Some(&key.public_key())).unwrap();
+        let (nonce, cookie) = (9u32, [0u8; 16]);
+        let mut probe = nat_proto::Message::Probe {
+            flags: 0,
+            nonce,
+            mapping: None,
+            name: name.into(),
+            ticket,
+            cookie,
+            rtt_ms: None,
+            reach: None,
+            loss: None,
+        }
+        .encode();
+        nat_proto::add_key(&mut probe, &key.public_key(), &key.sign_bytes(&nat_proto::probe_message(nonce, &cookie, name)));
+        let real: IpAddr = "203.0.113.78".parse().unwrap();
+        let connect = || async {
+            let mut request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://{at}/tunnel")).unwrap();
+            request.headers_mut().insert("x-forwarded-for", "203.0.113.78".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::client_async(request, tokio::net::TcpStream::connect(at).await.unwrap()).await.unwrap();
+            ws.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &probe).into())).await.unwrap();
+            // Taken: the server says so first.
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap() {
+                Some(Ok(Ws::Binary(data))) => assert_eq!(tunnel::parse(&data), Some((tunnel::AUTH, &[][..])), "the server's acknowledgement"),
+                other => panic!("not taken: {other:?}"),
+            }
+            ws
+        };
+        let port_of = || open().by_port.iter().find(|(_, ip)| **ip == real).map(|(p, _)| *p);
+        let mut old = connect().await;
+        assert_eq!(tunnel::parse(&answer_on(&mut old, b"one").await), Some((tunnel::LOGIN, &b"re:one"[..])));
+        let first_port = port_of().expect("registered");
+        // The old one is still open (the carrier's cut made no sound); the player's new one comes.
+        let mut new = connect().await;
+        assert_eq!(tunnel::parse(&answer_on(&mut new, b"two").await), Some((tunnel::LOGIN, &b"re:two"[..])));
+        assert_eq!(port_of(), Some(first_port), "the same port: the old tunnel's socket");
+        // The old one is told to go at once.
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match old.next().await {
+                    None | Some(Err(_) | Ok(Ws::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the old tunnel was closed");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(port_of(), Some(first_port), "its going left the new tunnel's registration");
+        assert_eq!(
+            tunnel::parse(&answer_on(&mut new, b"three").await),
+            Some((tunnel::LOGIN, &b"re:three"[..])),
+            "and the new tunnel still carries"
+        );
+        new.close(None).await.unwrap();
     }
 }
