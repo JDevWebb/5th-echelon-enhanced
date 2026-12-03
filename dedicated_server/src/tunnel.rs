@@ -46,8 +46,11 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// player's side though the server never saw it close (0.5.8: TamaPro's carrier cut a tunnel,
 /// the server held it for 620 s until a newer one replaced it, and the new one got a new port).
 /// Closing it parks its socket for the name's next tunnel, as a clean close does. Two missed
-/// pings of 0.5.7's add-on (every 15 s; 0.5.8's pings every 3 s).
+/// pings of 0.5.7's add-on (every 15 s; 0.5.8's pings every second). Looked at every
+/// [`SILENCE_CHECK`], not with our own pings: by those it ended anywhere up to 55 s in (the
+/// test network, 4 Dec 2026).
 const SILENT_FOR: Duration = Duration::from_secs(35);
+const SILENCE_CHECK: Duration = Duration::from_secs(5);
 /// A send down a tunnel that doesn't finish in this is to a player whose end isn't taking it
 /// (a dead path with a full buffer): the tunnel ends then, not when TCP gives up (minutes).
 const SEND_WITHIN: Duration = Duration::from_secs(8);
@@ -239,7 +242,10 @@ enum Link {
         up: futures_util::stream::SplitStream<WsStream>,
     },
     /// Datagrams on the helper's port ([`carry`], 0.5.8), handed over by [`carried`].
-    Udp { rx: tokio::sync::mpsc::Receiver<Vec<u8>>, to: std::sync::Arc<Carried> },
+    Udp {
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        to: std::sync::Arc<Carried>,
+    },
 }
 
 /// What came from the player.
@@ -555,6 +561,7 @@ async fn session(logger: &Logger, name: String, ip: IpAddr, mut link: Link, serv
     }
     let mut rate = Rate::new();
     let mut ping = tokio::time::interval(PING_EVERY);
+    let mut silence = tokio::time::interval(SILENCE_CHECK);
     let mut buf = vec![0u8; 2048];
     // Its life and bytes, logged at the close (0.5.6's TL: a tunnel cut after a little data).
     let opened = Instant::now();
@@ -612,11 +619,13 @@ async fn session(logger: &Logger, name: String, ip: IpAddr, mut link: Link, serv
                     }
                 }
             }
-            _ = ping.tick() => {
+            _ = silence.tick() => {
                 if last_rx.elapsed() > SILENT_FOR {
                     why = format!("nothing from the player for {} s", last_rx.elapsed().as_secs());
                     break Ok(());
                 }
+            }
+            _ = ping.tick() => {
                 if forwards {
                     crate::relays::tunnelled(&name, port, ip, true);
                 }
@@ -853,7 +862,11 @@ mod tests {
         let key_of = identity::name_key(name);
         let port_of = || {
             let o = open();
-            o.by_name.get(&key_of).and_then(|id| o.live.get(id)).and_then(|l| l.socket.local_addr().ok()).map(|a| a.port())
+            o.by_name
+                .get(&key_of)
+                .and_then(|id| o.live.get(id))
+                .and_then(|l| l.socket.local_addr().ok())
+                .map(|a| a.port())
         };
         let port = port_of().expect("the tunnel is open");
         assert_eq!(real_ip(port), Some(real));
