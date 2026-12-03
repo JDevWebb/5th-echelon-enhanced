@@ -52,12 +52,12 @@ const WAIT: Duration = Duration::from_secs(15 * 60);
 const MAX_NAMES: usize = 200_000;
 
 /// Whether `len` bytes at `at` are committed, readable and not guarded, across as many regions
-/// as they take. `Region::is_readable` alone is true of a guard page (the guard modifier isn't
-/// part of its protection flags), and the first read of one raises STATUS_GUARD_PAGE_VIOLATION
-/// (0x80000001), which nothing here catches: a 0.5.8 test run lost its game to it (a read of a
-/// stale game pointer from a probe thread, 3 Dec 2026, Windows).
+/// as they take: the crash handler's check (`VirtualQuery`). Not `region::query_range(..).all(..)`:
+/// that is true of free memory (the iterator is empty), and `Region::is_readable` alone is true of
+/// a guard page, whose first read raises STATUS_GUARD_PAGE_VIOLATION (0x80000001). Both took a
+/// 0.5.8 test game down on Windows (3 Dec 2026): a guard page, then a pointer into free memory.
 pub(crate) fn readable_range(at: usize, len: usize) -> bool {
-    at >= 0x1_0000 && region::query_range(at as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_committed() && !r.is_guarded() && r.is_readable())))
+    at >= 0x1_0000 && len > 0 && unsafe { crate::crash::readable(at, len) }
 }
 
 /// Reads a `T` at `addr`, if the memory there is readable.
@@ -323,5 +323,21 @@ mod guard_tests {
         assert!(!readable_range(at + 0xffe, 8), "a read that runs onto it");
         assert_eq!(read::<u32>(at + 0x1000), None);
         assert!(!readable_range(0, 4), "null");
+    }
+
+    /// Free memory isn't readable (`region::query_range(..).all(..)` said it was: it yields
+    /// nothing for it, and "all of nothing" is true).
+    #[test]
+    fn free_memory_is_not_readable() {
+        let at = {
+            let page = region::alloc(0x1000, region::Protection::READ_WRITE).unwrap();
+            let at = page.as_ptr::<u8>() as usize;
+            assert!(readable_range(at, 4));
+            at
+        };
+        // The allocation is released: nothing is mapped there (nothing can have taken it yet).
+        assert!(!readable_range(at, 4), "freed memory");
+        assert_eq!(read::<u32>(at), None);
+        assert!(!readable_range(0x8000_0cb7, 4), "the address that crashed the test game");
     }
 }
