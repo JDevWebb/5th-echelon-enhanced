@@ -51,12 +51,19 @@ const WAIT: Duration = Duration::from_secs(15 * 60);
 /// The most names written (the table holds tens of thousands).
 const MAX_NAMES: usize = 200_000;
 
+/// Whether `len` bytes at `at` are committed, readable and not guarded, across as many regions
+/// as they take. `Region::is_readable` alone is true of a guard page (the guard modifier isn't
+/// part of its protection flags), and the first read of one raises STATUS_GUARD_PAGE_VIOLATION
+/// (0x80000001), which nothing here catches: a 0.5.8 test run lost its game to it (a read of a
+/// stale game pointer from a probe thread, 3 Dec 2026, Windows).
+pub(crate) fn readable_range(at: usize, len: usize) -> bool {
+    at >= 0x1_0000 && region::query_range(at as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_committed() && !r.is_guarded() && r.is_readable())))
+}
+
 /// Reads a `T` at `addr`, if the memory there is readable.
 pub(crate) fn read<T: Copy>(addr: usize) -> Option<T> {
     let size = std::mem::size_of::<T>();
-    let region = region::query(addr as *const u8).ok()?;
-    let end = region.as_ptr::<u8>() as usize + region.len();
-    if !region.is_readable() || addr + size > end {
+    if !readable_range(addr, size) {
         return None;
     }
     Some(unsafe { std::ptr::read_unaligned(addr as *const T) })
@@ -288,5 +295,33 @@ mod tests {
         assert_eq!(read_u32(0), None);
         let x: u32 = 0x1234_5678;
         assert_eq!(read_u32(std::ptr::addr_of!(x) as usize), Some(0x1234_5678));
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualProtect(address: *mut std::ffi::c_void, size: usize, new: u32, old: *mut u32) -> i32;
+    }
+
+    /// 0.5.8: a guard page reads as readable to `Region::is_readable`, and reading it raised
+    /// 0x80000001 and took a test game down. Not readable here, and the read is left undone.
+    #[test]
+    fn a_guard_page_is_not_readable() {
+        let page = region::alloc(0x2000, region::Protection::READ_WRITE).unwrap();
+        let at = page.as_ptr::<u8>() as usize;
+        assert!(readable_range(at, 0x2000), "plain read-write memory");
+        assert_eq!(read::<u32>(at + 0x1000), Some(0));
+        let mut old = 0u32;
+        // PAGE_READWRITE | PAGE_GUARD on the second page.
+        assert_ne!(unsafe { VirtualProtect((at + 0x1000) as *mut _, 0x1000, 0x04 | 0x100, &mut old) }, 0);
+        assert!(readable_range(at, 0x1000), "the first page is still fine");
+        assert!(!readable_range(at + 0x1000, 4), "the guard page");
+        assert!(!readable_range(at + 0xffe, 8), "a read that runs onto it");
+        assert_eq!(read::<u32>(at + 0x1000), None);
+        assert!(!readable_range(0, 4), "null");
     }
 }

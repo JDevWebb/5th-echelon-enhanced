@@ -50,7 +50,7 @@ const GATE_SLOT: u32 = 0x30;
 
 /// Whether `len` bytes at `at` can be read: a stale pointer costs a `?` in the log, not the game.
 fn readable(at: u32, len: usize) -> bool {
-    at >= 0x1_0000 && region::query_range(at as usize as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_readable())))
+    crate::dataversion::readable_range(at as usize, len)
 }
 
 fn word(at: u32) -> Option<u32> {

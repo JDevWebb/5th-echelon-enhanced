@@ -89,8 +89,9 @@ const SEND_WITHIN: Duration = Duration::from_secs(6);
 /// for a lost SYN is 21 s on Windows, and the game gives up on a silent player in about 10).
 const CONNECT_WITHIN: Duration = Duration::from_secs(6);
 /// A server that acknowledges tunnels (0.5.8's) has taken this one within this of its proof,
-/// or the connection is a bad path and a new one is tried (TamaPro's carrier held a new
-/// connection's first message for 12-13 s after every cut).
+/// or the connection is taken for a bad path and a new one is tried. (Not from TamaPro's logs:
+/// the "12 s before the server registers it" there was their PC's clock, 11.9 s behind the
+/// server's. A precaution for a path that holds a new connection's first message.)
 const TAKEN_WITHIN: Duration = Duration::from_secs(4);
 /// Whether this run's server has acknowledged a tunnel: before it has, none is expected.
 static SERVER_ACKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

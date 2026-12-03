@@ -138,7 +138,7 @@ impl Game {
     /// Whether `len` bytes at `at` can be read: a pointer into the game's objects that has gone
     /// stale would otherwise take the game down with it.
     fn readable(at: u32, len: usize) -> bool {
-        at >= 0x1_0000 && region::query_range(at as usize as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_readable())))
+        crate::dataversion::readable_range(at as usize, len)
     }
 
     /// Whether `len` bytes at `at` can be written.

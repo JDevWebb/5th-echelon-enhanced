@@ -487,7 +487,7 @@ unsafe fn slot_name(at: usize) -> Option<String> {
 }
 
 fn readable(at: usize, len: usize) -> bool {
-    region::query_range(at as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_readable())))
+    crate::dataversion::readable_range(at, len)
 }
 
 /// One read for the log: the file, the bytes, the current slot and its cursor, why it missed.

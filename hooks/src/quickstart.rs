@@ -266,7 +266,7 @@ fn ms() -> u128 {
 }
 
 fn readable(at: usize, len: usize) -> bool {
-    at >= 0x1_0000 && region::query_range(at as *const u8, len).is_ok_and(|mut r| r.all(|r| r.is_ok_and(|r| r.is_readable())))
+    crate::dataversion::readable_range(at, len)
 }
 
 pub(crate) fn read_u32(at: usize) -> Option<u32> {
