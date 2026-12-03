@@ -507,6 +507,91 @@ pub mod tunnel {
     }
 }
 
+/// The tunnel over UDP (0.5.8): the same tunnel as the WebSocket's (a session at the server
+/// with a socket of its own, [`tunnel`]'s messages), carried in datagrams to the helper's port.
+/// For a player who signs in through their relay because their own route to the matchmaking
+/// server fails (0.5.5's SR): their UDP to the relay works, and a carrier that cuts their HTTPS
+/// connection every few minutes has nothing to cut here. The WebSocket stays the fallback.
+///
+/// - `OPEN` (player → server): a nonce and the proof of the name (the tunnel's first message).
+/// - `TAKEN` (server → the address the open came from): the nonce and a token, which every
+///   later datagram carries. Only that address learns it; a datagram with the token from
+///   another address moves the session there (a NAT that changed the player's port).
+/// - `DATA` (both ways): the token and a tunnel message (a service and its datagram). An
+///   empty [`tunnel::AUTH`] one is the player's "still here", which the server sends back.
+///
+/// A server that doesn't know these drops them (they decode as no [`Message`]).
+pub mod carry {
+    use super::HEADER;
+    use super::MAGIC;
+    use super::VERSION;
+
+    const OP_OPEN: u8 = 9;
+    const OP_TAKEN: u8 = 10;
+    const OP_DATA: u8 = 11;
+
+    /// A session's token.
+    pub type Token = [u8; 8];
+    /// What `DATA` adds to a tunnel message.
+    pub const OVERHEAD: usize = HEADER + 8;
+
+    fn start(op: u8, room: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER + room);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(op);
+        out
+    }
+
+    fn body(data: &[u8], op: u8) -> Option<&[u8]> {
+        (super::is_nat_message(data) && data[5] == op).then(|| &data[HEADER..])
+    }
+
+    pub fn open(nonce: u32, proof: &[u8]) -> Vec<u8> {
+        let mut out = start(OP_OPEN, 4 + proof.len());
+        out.extend_from_slice(&nonce.to_be_bytes());
+        out.extend_from_slice(proof);
+        out
+    }
+
+    /// An open's nonce and proof.
+    pub fn parse_open(data: &[u8]) -> Option<(u32, &[u8])> {
+        let body = body(data, OP_OPEN)?;
+        Some((u32::from_be_bytes(body.get(..4)?.try_into().ok()?), &body[4..]))
+    }
+
+    pub fn taken(nonce: u32, token: Token) -> Vec<u8> {
+        let mut out = start(OP_TAKEN, 12);
+        out.extend_from_slice(&nonce.to_be_bytes());
+        out.extend_from_slice(&token);
+        out
+    }
+
+    pub fn parse_taken(data: &[u8]) -> Option<(u32, Token)> {
+        let body = body(data, OP_TAKEN)?;
+        Some((u32::from_be_bytes(body.get(..4)?.try_into().ok()?), body.get(4..12)?.try_into().ok()?))
+    }
+
+    /// `message`: a tunnel message ([`super::tunnel::frame`]).
+    pub fn data(token: Token, message: &[u8]) -> Vec<u8> {
+        let mut out = start(OP_DATA, 8 + message.len());
+        out.extend_from_slice(&token);
+        out.extend_from_slice(message);
+        out
+    }
+
+    /// A data datagram's token and tunnel message.
+    pub fn parse_data(data: &[u8]) -> Option<(Token, &[u8])> {
+        let body = body(data, OP_DATA)?;
+        Some((body.get(..8)?.try_into().ok()?, &body[8..]))
+    }
+
+    /// Whether `data` is one of these (for the helper's receive loop).
+    pub fn is(data: &[u8]) -> bool {
+        super::is_nat_message(data) && matches!(data[5], OP_OPEN | OP_TAKEN | OP_DATA)
+    }
+}
+
 /// The station URL the game advertises for `addr` (the reply the game's own
 /// NAT echo would have carried).
 pub fn station_url(addr: SocketAddrV4) -> String {
@@ -515,6 +600,29 @@ pub fn station_url(addr: SocketAddrV4) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The tunnel's datagrams read back as sent, each only as what it is, and none of them is a
+    /// message an older server acts on.
+    #[test]
+    fn carry_messages_round_trip() {
+        use super::carry;
+        let open = carry::open(7, b"proof");
+        assert_eq!(carry::parse_open(&open), Some((7, &b"proof"[..])));
+        let taken = carry::taken(7, [9; 8]);
+        assert_eq!(carry::parse_taken(&taken), Some((7, [9; 8])));
+        let message = super::tunnel::frame(super::tunnel::LOGIN, b"hello");
+        let data = carry::data([9; 8], &message);
+        assert_eq!(carry::parse_data(&data), Some(([9; 8], &message[..])));
+        assert_eq!(data.len(), message.len() + carry::OVERHEAD);
+        for d in [&open, &taken, &data] {
+            assert!(carry::is(d));
+            assert!(super::Message::decode(d).is_none());
+            assert!(super::data_to(d).is_none() && super::data_from(d).is_none());
+        }
+        assert!(carry::parse_open(&taken).is_none() && carry::parse_data(&open).is_none() && carry::parse_taken(&data).is_none());
+        assert!(carry::parse_taken(&carry::taken(7, [9; 8])[..12]).is_none(), "cut short");
+        assert!(!carry::is(b"game packet"));
+    }
+
     /// A relay pass and the ticket it's answered with read back as sent, and the answer is
     /// never bigger than the question (no amplification).
     #[test]

@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use futures_util::SinkExt;
 use futures_util::StreamExt;
+use nat_proto::carry;
 use nat_proto::tunnel;
 use slog::info;
 use slog::warn;
@@ -228,8 +229,199 @@ impl Rate {
     }
 }
 
+type WsStream = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// What carries a tunnel's messages to and from the player.
+enum Link {
+    /// The WebSocket (behind Caddy).
+    Ws {
+        down: futures_util::stream::SplitSink<WsStream, Ws>,
+        up: futures_util::stream::SplitStream<WsStream>,
+    },
+    /// Datagrams on the helper's port ([`carry`], 0.5.8), handed over by [`carried`].
+    Udp { rx: tokio::sync::mpsc::Receiver<Vec<u8>>, to: std::sync::Arc<Carried> },
+}
+
+/// What came from the player.
+enum In {
+    /// A tunnel message (a service and its datagram).
+    Message(Vec<u8>),
+    /// Anything else that shows the player is there.
+    Alive,
+    Closed(String),
+    Error(String),
+}
+
+impl Link {
+    /// For the log's line.
+    fn how(&self) -> &'static str {
+        match self {
+            Link::Ws { .. } => "",
+            Link::Udp { .. } => ", over UDP",
+        }
+    }
+
+    /// Tells the player's side the tunnel is taken (the WebSocket's; over UDP the token said so).
+    async fn taken(&mut self) {
+        if let Link::Ws { down, .. } = self {
+            let _ = down.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &[]).into())).await;
+        }
+    }
+
+    async fn next(&mut self) -> In {
+        match self {
+            Link::Ws { up, .. } => match up.next().await {
+                Some(Ok(Ws::Binary(data))) => In::Message(data.into()),
+                Some(Ok(Ws::Close(Some(f)))) => In::Closed(format!("the player's side closed it ({})", u16::from(f.code))),
+                Some(Ok(Ws::Close(None))) => In::Closed("the player's side closed it".into()),
+                None => In::Closed("the connection ended without a close".into()),
+                Some(Ok(_)) => In::Alive,
+                Some(Err(e)) => In::Error(e.to_string()),
+            },
+            Link::Udp { rx, to } => match rx.recv().await {
+                // The player's "still here": sent back, so their side knows the way is open.
+                Some(message) if message == [tunnel::AUTH] => {
+                    to.send(&message);
+                    In::Alive
+                }
+                Some(message) => In::Message(message),
+                None => In::Closed("its token was dropped".into()),
+            },
+        }
+    }
+
+    /// Sends a tunnel message down. `Err(None)`: the player's side took nothing in time.
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), Option<String>> {
+        match self {
+            Link::Ws { down, .. } => match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Binary(message.into()))).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(Some(e.to_string())),
+                Err(_) => Err(None),
+            },
+            Link::Udp { to, .. } => {
+                to.send(&message);
+                Ok(())
+            }
+        }
+    }
+
+    /// The server's own check of the WebSocket (over UDP the player's side asks).
+    async fn ping(&mut self) -> Result<(), Option<String>> {
+        match self {
+            Link::Ws { down, .. } => match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Ping(Vec::new().into()))).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(Some(e.to_string())),
+                Err(_) => Err(None),
+            },
+            Link::Udp { .. } => Ok(()),
+        }
+    }
+}
+
+/// A tunnel over UDP's way to its player: the helper's socket, the token, and where the
+/// player's datagrams last came from.
+struct Carried {
+    socket: std::net::UdpSocket,
+    token: carry::Token,
+    at: Mutex<std::net::SocketAddrV4>,
+}
+
+impl Carried {
+    fn send(&self, message: &[u8]) {
+        let at = *self.at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.socket.send_to(&carry::data(self.token, message), at);
+    }
+}
+
+/// An open tunnel over UDP, by token: where its datagrams go, and the open that made it (the
+/// player's side sends it again until it hears; the same open gets the same token).
+struct Carry {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    to: std::sync::Arc<Carried>,
+    opened: (std::net::SocketAddrV4, u32),
+}
+
+fn carries() -> std::sync::MutexGuard<'static, HashMap<carry::Token, Carry>> {
+    static CARRIES: std::sync::LazyLock<Mutex<HashMap<carry::Token, Carry>>> = std::sync::LazyLock::new(Mutex::default);
+    CARRIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What [`carried`] needs of the tunnel's runtime (from [`serve`]).
+static CARRIER: std::sync::OnceLock<(tokio::runtime::Handle, Services, Logger)> = std::sync::OnceLock::new();
+
+/// The helper's receive loop hands every datagram here first: whether it was the tunnel's
+/// ([`carry`]: an open, or a tunnel's data), and so dealt with. `socket`: the helper's, which
+/// the answers go out of (the player's NAT lets in what comes from where they sent).
+pub fn carried(socket: &std::net::UdpSocket, src: std::net::SocketAddrV4, data: &[u8]) -> bool {
+    if !carry::is(data) {
+        return false;
+    }
+    let Some((handle, services, logger)) = CARRIER.get() else { return true };
+    carried_by(handle, *services, logger, socket, src, data);
+    true
+}
+
+fn carried_by(handle: &tokio::runtime::Handle, services: Services, logger: &Logger, socket: &std::net::UdpSocket, src: std::net::SocketAddrV4, data: &[u8]) -> bool {
+    if let Some((token, message)) = carry::parse_data(data) {
+        if let Some(c) = carries().get(&token) {
+            // From another address or port: the player's NAT moved them. The token is theirs.
+            let mut at = c.to.at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *at != src {
+                *at = src;
+            }
+            drop(at);
+            // A full queue drops it, as a full socket buffer would.
+            let _ = c.tx.try_send(message.to_vec());
+        }
+        return true;
+    }
+    let Some((nonce, proof)) = carry::parse_open(data) else { return true };
+    let mut all = carries();
+    if let Some((token, _)) = all.iter().find(|(_, c)| c.opened == (src, nonce)) {
+        let _ = socket.send_to(&carry::taken(nonce, *token), src);
+        return true;
+    }
+    if all.len() >= MAX_TUNNELS * 2 {
+        return true;
+    }
+    let ip = IpAddr::V4(*src.ip());
+    let Some(name) = crate::nat_helper::tunnel_auth(proof, ip) else {
+        info!(logger, "Tunnel over UDP from {src}: the proof didn't hold");
+        return true;
+    };
+    let Ok(own) = socket.try_clone() else { return true };
+    let token: carry::Token = rand::random();
+    let (tx, rx) = tokio::sync::mpsc::channel(512);
+    let to = std::sync::Arc::new(Carried {
+        socket: own,
+        token,
+        at: Mutex::new(src),
+    });
+    all.insert(
+        token,
+        Carry {
+            tx,
+            to: std::sync::Arc::clone(&to),
+            opened: (src, nonce),
+        },
+    );
+    drop(all);
+    let _ = socket.send_to(&carry::taken(nonce, token), src);
+    let logger = logger.clone();
+    handle.spawn(async move {
+        let ended = session(&logger, name, ip, Link::Udp { rx, to }, services, None).await;
+        carries().remove(&token);
+        if let Err(e) = ended {
+            info!(logger, "Tunnel over UDP from {src}: {e}");
+        }
+    });
+    true
+}
+
 /// Takes tunnels on `listen` (127.0.0.1: Caddy proxies `/tunnel` to it).
 pub async fn serve(logger: Logger, listen: SocketAddr, services: Services) {
+    // Tunnels over UDP come by the helper's port ([`carried`]) and run here.
+    let _ = CARRIER.set((tokio::runtime::Handle::current(), services, logger.clone()));
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(l) => l,
         Err(e) => {
@@ -263,7 +455,7 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
     .await
     .map_err(|e| format!("not a WebSocket ({e})"))?;
     let ip = real_address(peer, forwarded.as_deref());
-    let (mut down, mut up) = ws.split();
+    let (down, mut up) = ws.split();
     // The proof of the name, first.
     let first = tokio::time::timeout(AUTH_WITHIN, up.next()).await.map_err(|_| "no proof in time".to_string())?;
     let Some(Ok(Ws::Binary(first))) = first else { return Err("no proof".into()) };
@@ -271,6 +463,12 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
         Some((tunnel::AUTH, probe)) => crate::nat_helper::tunnel_auth(probe, ip).ok_or("the proof didn't hold")?,
         _ => return Err("no proof".into()),
     };
+    session(logger, name, ip, Link::Ws { down, up }, services, connection).await
+}
+
+/// A proven tunnel, over the WebSocket or over UDP ([`Link`]): its socket, the datagrams both
+/// ways, and its end.
+async fn session(logger: &Logger, name: String, ip: IpAddr, mut link: Link, services: Services, connection: Option<String>) -> Result<(), String> {
     // The name's socket from a tunnel that closed a moment ago, or from one still open that has
     // gone quiet (the player's carrier cut it and the server never saw): the same port, so the
     // relay's and the services' knowledge of the player holds. Else a new one.
@@ -329,14 +527,15 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
     let forwards = services.upstream == Upstream::Matchmaking;
     info!(
         logger,
-        "Tunnel: {name} from {ip} ({}); on 127.0.0.1:{port}{}{}",
+        "Tunnel: {name} from {ip} ({}{}); on 127.0.0.1:{port}{}{}",
         if forwards { "signing in through this relay" } else { "their UDP is blocked" },
+        link.how(),
         how_resumed,
         connection.as_deref().map(|c| format!(" (connection {c})")).unwrap_or_default()
     );
     // The player's side waits for this to know the tunnel is taken (a proof that went astray on
     // a bad path is then tried again at once, not after the carrier's retries).
-    let _ = down.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &[]).into())).await;
+    link.taken().await;
     // At a relay the matchmaking server notes it from the link's Tunnelled (relays.rs).
     if !forwards {
         crate::session_events::note(
@@ -365,8 +564,8 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
         }
         tokio::select! {
             () = replaced.notified() => break Ok(()),
-            message = up.next() => match message {
-                Some(Ok(Ws::Binary(data))) => {
+            message = link.next() => match message {
+                In::Message(data) => {
                     last_rx = Instant::now();
                     bytes_in += data.len() as u64;
                     let Some((service, datagram)) = tunnel::parse(&data) else { continue };
@@ -375,21 +574,14 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
                         let _ = socket.send_to(datagram, to).await;
                     }
                 }
-                Some(Ok(Ws::Close(frame))) => {
-                    why = match frame {
-                        Some(f) => format!("the player's side closed it ({})", u16::from(f.code)),
-                        None => "the player's side closed it".into(),
-                    };
+                In::Alive => last_rx = Instant::now(),
+                In::Closed(reason) => {
+                    why = reason;
                     break Ok(());
                 }
-                None => {
-                    why = "the connection ended without a close".into();
-                    break Ok(());
-                }
-                Some(Ok(_)) => last_rx = Instant::now(),
-                Some(Err(e)) => {
+                In::Error(e) => {
                     why = "an error".into();
-                    break Err(e.to_string());
+                    break Err(e);
                 }
             },
             got = socket.recv_from(&mut buf) => {
@@ -398,13 +590,13 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
                 if rate.take(n) {
                     let frame = tunnel::frame(service, &buf[..n]);
                     bytes_out += frame.len() as u64;
-                    match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Binary(frame.into()))).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
+                    match link.send(frame).await {
+                        Ok(()) => {}
+                        Err(Some(e)) => {
                             why = "an error sending".into();
-                            break Err(e.to_string());
+                            break Err(e);
                         }
-                        Err(_) => {
+                        Err(None) => {
                             why = format!("the player's side took nothing for {} s", SEND_WITHIN.as_secs());
                             break Ok(());
                         }
@@ -419,13 +611,13 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
                 if forwards {
                     crate::relays::tunnelled(&name, port, ip, true);
                 }
-                match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Ping(Vec::new().into()))).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
+                match link.ping().await {
+                    Ok(()) => {}
+                    Err(Some(e)) => {
                         why = "an error sending a ping".into();
-                        break Err(e.to_string());
+                        break Err(e);
                     }
-                    Err(_) => {
+                    Err(None) => {
                         why = format!("the player's side took nothing for {} s", SEND_WITHIN.as_secs());
                         break Ok(());
                     }
@@ -568,6 +760,128 @@ mod tests {
         // The server ends it.
         let next = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap();
         assert!(!matches!(next, Some(Ok(Ws::Binary(_)))));
+    }
+
+    /// A tunnel over UDP end to end (0.5.8): opened with the same proof on the helper's port, the
+    /// open's answer names a token (the same for the open sent again), a datagram for the sign-in
+    /// goes out of the tunnel's own socket and its answer comes back from the helper's port, the
+    /// player's "still here" is sent back, datagrams from a new port move the tunnel there, and
+    /// a WebSocket tunnel for the name takes it over on the same loopback port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tunnel_over_udp_carries_datagrams_and_is_taken_over() {
+        crate::nat_helper::test_keys();
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let login = service.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = service.recv_from(&mut buf).await {
+                let mut answer = b"re:".to_vec();
+                answer.extend_from_slice(&buf[..n]);
+                let _ = service.send_to(&answer, from).await;
+            }
+        });
+        let services = Services {
+            login,
+            secure: 1,
+            helper: 2,
+            upstream: Upstream::Local,
+        };
+        // The helper's socket and its loop, handing everything to the tunnel.
+        let helper = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let helper_at = helper.local_addr().unwrap();
+        helper.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (runtime, stopped, l) = (tokio::runtime::Handle::current(), std::sync::Arc::clone(&stop), logger.clone());
+        let helper_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok((n, SocketAddr::V4(src))) = helper.recv_from(&mut buf) {
+                    assert!(carried_by(&runtime, services, &l, &helper, src, &buf[..n]));
+                }
+            }
+        });
+        let key = identity::Identity::generate();
+        let name = "CarryTester";
+        let ticket = crate::nat_helper::ticket_for(name, Some(&key.public_key())).unwrap();
+        let (nonce, cookie) = (9u32, [0u8; 16]);
+        let mut probe = nat_proto::Message::Probe {
+            flags: 0,
+            nonce,
+            mapping: None,
+            name: name.into(),
+            ticket,
+            cookie,
+            rtt_ms: None,
+            reach: None,
+            loss: None,
+        }
+        .encode();
+        nat_proto::add_key(&mut probe, &key.public_key(), &key.sign_bytes(&nat_proto::probe_message(nonce, &cookie, name)));
+        let player = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        async fn answer_at(s: &tokio::net::UdpSocket, helper_at: SocketAddr) -> Vec<u8> {
+            let mut buf = vec![0u8; 2048];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(5), s.recv_from(&mut buf)).await.expect("an answer").unwrap();
+            assert_eq!(from, helper_at, "from the helper's port");
+            buf.truncate(n);
+            buf
+        }
+        let recv = |s| answer_at(s, helper_at);
+        // A bad proof gets no answer; the open does, and the same open again the same token.
+        player.send_to(&carry::open(5, b"not a probe"), helper_at).await.unwrap();
+        player.send_to(&carry::open(77, &probe), helper_at).await.unwrap();
+        let (n, token) = carry::parse_taken(&recv(&player).await).expect("taken");
+        assert_eq!(n, 77);
+        player.send_to(&carry::open(77, &probe), helper_at).await.unwrap();
+        assert_eq!(carry::parse_taken(&recv(&player).await), Some((77, token)));
+        assert_eq!(carries().len(), 1);
+        // A datagram for the sign-in, and its answer.
+        player.send_to(&carry::data(token, &tunnel::frame(tunnel::LOGIN, b"hello")), helper_at).await.unwrap();
+        let answer = recv(&player).await;
+        let (t, message) = carry::parse_data(&answer).unwrap();
+        assert_eq!((t, tunnel::parse(message)), (token, Some((tunnel::LOGIN, &b"re:hello"[..]))));
+        let real: IpAddr = "127.0.0.1".parse().unwrap();
+        let key_of = identity::name_key(name);
+        let port_of = || {
+            let o = open();
+            o.by_name.get(&key_of).and_then(|id| o.live.get(id)).and_then(|l| l.socket.local_addr().ok()).map(|a| a.port())
+        };
+        let port = port_of().expect("the tunnel is open");
+        assert_eq!(real_ip(port), Some(real));
+        // "Still here" comes back; another token's datagrams go nowhere.
+        player.send_to(&carry::data([0; 8], &tunnel::frame(tunnel::LOGIN, b"stray")), helper_at).await.unwrap();
+        player.send_to(&carry::data(token, &[tunnel::AUTH]), helper_at).await.unwrap();
+        assert_eq!(carry::parse_data(&recv(&player).await), Some((token, &[tunnel::AUTH][..])));
+        // The player's NAT gives them another port: the tunnel follows the token.
+        let moved = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        moved.send_to(&carry::data(token, &tunnel::frame(tunnel::LOGIN, b"again")), helper_at).await.unwrap();
+        let answer = recv(&moved).await;
+        assert_eq!(tunnel::parse(carry::parse_data(&answer).unwrap().1), Some((tunnel::LOGIN, &b"re:again"[..])));
+        // A WebSocket tunnel for the name takes it over: the same loopback port, the token gone.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let l = logger.clone();
+        tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let _ = handle(&l, stream, peer, services).await;
+        });
+        let (mut ws, _) = tokio_tungstenite::client_async(format!("ws://{at}/tunnel"), tokio::net::TcpStream::connect(at).await.unwrap())
+            .await
+            .unwrap();
+        ws.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &probe).into())).await.unwrap();
+        let taken = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap();
+        assert!(matches!(taken, Some(Ok(Ws::Binary(d))) if d.first() == Some(&tunnel::AUTH)));
+        assert_eq!(port_of(), Some(port), "the WebSocket tunnel has the UDP one's socket");
+        for _ in 0..100 {
+            if carries().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(carries().is_empty(), "the tunnel over UDP ended when it was taken over");
+        drop(ws);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        helper_thread.join().unwrap();
     }
 
     /// T5: a tunnel end to end. Proven with a signed probe and its ticket, a datagram for the

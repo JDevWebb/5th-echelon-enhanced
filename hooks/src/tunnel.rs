@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use futures_util::StreamExt;
+use nat_proto::carry;
 use nat_proto::tunnel;
 use tokio_tungstenite::tungstenite::Message as Ws;
 use tracing::info;
@@ -205,7 +206,10 @@ pub fn start(target: hooks_config::Tunnel) {
         (tunnel::SECURE, SocketAddrV4::new(server, target.secure)),
         (tunnel::HELPER, SocketAddrV4::new(helper_ip, target.helper)),
     ];
-    if start_with(&end, &services) {
+    // Through a relay the game's UDP to it works (it's the route to the matchmaking server that
+    // fails): the tunnel goes over UDP to the relay's helper where the relay takes that (0.5.8).
+    let udp = target.via.is_some().then(|| SocketAddrV4::new(helper_ip, target.helper));
+    if start_with(&end, &services, udp) {
         match &target.via {
             Some(via) => info!("Tunnel: the game signs in to {} through the relay {via} (https://{via}{})", target.host, tunnel::PATH),
             None => info!("Tunnel: the game's UDP to {server} goes through https://{}{}", target.host, tunnel::PATH),
@@ -218,7 +222,7 @@ pub fn start(target: hooks_config::Tunnel) {
 /// PC over UDP although the game signed in (nat.rs's `TUNNEL_AFTER`). The sign-in and the secure
 /// service, which work, keep their UDP. False when it couldn't start.
 pub fn start_helper(host: &str, helper: SocketAddrV4) -> bool {
-    let started = start_with(host, &[(tunnel::HELPER, helper)]);
+    let started = start_with(host, &[(tunnel::HELPER, helper)], None);
     if started {
         info!(
             "Tunnel: the relay's traffic (the NAT helper {helper}) goes through https://{host}{} from now on",
@@ -230,8 +234,8 @@ pub fn start_helper(host: &str, helper: SocketAddrV4) -> bool {
 
 /// Starts a tunnel to `host` carrying `services` (each with the server's address the game sends
 /// it to): a forwarder for each, the redirects, and the WebSocket. False when no forwarder
-/// could be made.
-fn start_with(host: &str, services: &[(u8, SocketAddrV4)]) -> bool {
+/// could be made. `udp`: the relay's helper, when the tunnel is first tried over UDP to it.
+fn start_with(host: &str, services: &[(u8, SocketAddrV4)], udp: Option<SocketAddrV4>) -> bool {
     let mut forwarders = Vec::new();
     for &(service, server) in services {
         // On every address, so it can answer a game socket bound to the LAN address from that
@@ -253,7 +257,7 @@ fn start_with(host: &str, services: &[(u8, SocketAddrV4)]) -> bool {
             warn!("Tunnel: couldn't start");
             return;
         };
-        rt.block_on(run(url, forwarders));
+        rt.block_on(run(url, forwarders, udp));
     });
     true
 }
@@ -340,7 +344,104 @@ async fn finish_old(down: Down, mut up: Up, forwarders: Arc<Vec<Forwarder>>) {
     drop(down);
 }
 
-async fn run(url: String, forwarders: Vec<Forwarder>) {
+/// How a tunnel over UDP went.
+enum OverUdp {
+    /// The relay didn't answer the open (an older relay, or UDP that doesn't get there).
+    NotTaken,
+    /// It was open for this long and ended.
+    Ended(Duration),
+    /// The game's side is gone.
+    Gone,
+}
+
+/// How long the relay has to answer each open, and how many opens are sent.
+const UDP_OPEN_WAIT: Duration = Duration::from_millis(600);
+const UDP_OPENS: u32 = 3;
+/// A run stops trying UDP after this many opens unanswered or tunnels over it that didn't last.
+const UDP_GIVE_UP: u32 = 3;
+
+/// The tunnel over UDP to the relay's `helper` ([`carry`], 0.5.8): the same tunnel as the
+/// WebSocket's at the relay, in datagrams. Nothing of a carrier's to cut, and no waiting behind
+/// a lost segment. It ends when the relay is silent for [`SILENT_FOR`]; the WebSocket tunnel
+/// opened next takes its place at the relay (the same port there), so the game's sign-in holds.
+async fn over_udp(helper: SocketAddrV4, proof: &[u8], forwarders: &[Forwarder], from_game: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, drain: bool) -> OverUdp {
+    let Ok(socket) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else { return OverUdp::NotTaken };
+    let nonce = rand::random::<u32>();
+    let open = carry::open(nonce, proof);
+    let mut buf = vec![0u8; 2048];
+    let mut token = None;
+    'opens: for _ in 0..UDP_OPENS {
+        let _ = socket.send_to(&open, helper).await;
+        let until = tokio::time::Instant::now() + UDP_OPEN_WAIT;
+        while let Ok(got) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+            // An error is an ICMP answer to the open (Windows reports it on the receive).
+            let Ok((n, from)) = got else { break };
+            if from == std::net::SocketAddr::V4(helper) {
+                if let Some((_, t)) = carry::parse_taken(&buf[..n]).filter(|(n, _)| *n == nonce) {
+                    token = Some(t);
+                    break 'opens;
+                }
+            }
+        }
+    }
+    let Some(token) = token else { return OverUdp::NotTaken };
+    info!("Tunnel: open, over UDP to the relay ({helper})");
+    if drain {
+        while from_game.try_recv().is_ok() {}
+    }
+    let opened = std::time::Instant::now();
+    let mut last_rx = std::time::Instant::now();
+    let mut ping = tokio::time::interval(PING_EVERY);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The "still here" not yet sent back: when it went (the round trip is the first's).
+    let mut asked: Option<std::time::Instant> = None;
+    let (mut bytes_up, mut bytes_down) = (0u64, 0u64);
+    let why = loop {
+        tokio::select! {
+            _ = ping.tick() => {
+                if last_rx.elapsed() > SILENT_FOR {
+                    break format!("nothing from the relay for {} s", last_rx.elapsed().as_secs());
+                }
+                asked.get_or_insert_with(std::time::Instant::now);
+                let _ = socket.send_to(&carry::data(token, &[tunnel::AUTH]), helper).await;
+            }
+            out = from_game.recv() => {
+                let Some(out) = out else { return OverUdp::Gone };
+                bytes_up += out.len() as u64;
+                let _ = socket.send_to(&carry::data(token, &out), helper).await;
+            }
+            got = socket.recv_from(&mut buf) => {
+                let Ok((n, from)) = got else { continue };
+                if from != std::net::SocketAddr::V4(helper) {
+                    continue;
+                }
+                let Some((_, message)) = carry::parse_data(&buf[..n]).filter(|(t, _)| *t == token) else { continue };
+                last_rx = std::time::Instant::now();
+                bytes_down += message.len() as u64;
+                match tunnel::parse(message) {
+                    // The relay's answer to "still here".
+                    Some((tunnel::AUTH, _)) => {
+                        if let Some(at) = asked.take() {
+                            let ms = u16::try_from(at.elapsed().as_millis()).unwrap_or(u16::MAX).max(1);
+                            if let Ok(mut rtt) = RTT.lock() {
+                                *rtt = Some((ms, std::time::Instant::now()));
+                            }
+                        }
+                    }
+                    Some((service, datagram)) => deliver(forwarders, service, datagram),
+                    None => {}
+                }
+            }
+        }
+    };
+    warn!(
+        "Tunnel: over UDP closed after {} s ({bytes_up} bytes up, {bytes_down} down; {why}); opening it over HTTPS",
+        opened.elapsed().as_secs()
+    );
+    OverUdp::Ended(opened.elapsed())
+}
+
+async fn run(url: String, forwarders: Vec<Forwarder>, udp: Option<SocketAddrV4>) {
     let forwarders = Arc::new(forwarders);
     let (to_ws, mut from_game) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     // Each forwarder's datagrams from the game, onto the tunnel.
@@ -372,6 +473,8 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
     let mut short = 0u32;
     // How old this run's cut connections were, those that had lasted ([`rotate_after`]).
     let mut cuts: Vec<Duration> = Vec::new();
+    // Opens over UDP unanswered, and tunnels over it that didn't last ([`UDP_GIVE_UP`]).
+    let mut udp_failed = 0u32;
     loop {
         // The proof needs the NAT ticket, from signing in.
         let proof = loop {
@@ -380,6 +483,23 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
+        // Over UDP first, where the tunnel ends at a relay; the WebSocket when that isn't taken
+        // or has ended (the relay gives the WebSocket tunnel the UDP one's place).
+        if let Some(helper) = udp.filter(|_| udp_failed < UDP_GIVE_UP) {
+            match over_udp(helper, &proof, &forwarders, &mut from_game, dropped_at.is_some()).await {
+                OverUdp::NotTaken => {
+                    udp_failed += 1;
+                    if udp_failed == 1 {
+                        info!("Tunnel: the relay didn't take it over UDP; over HTTPS");
+                    }
+                }
+                OverUdp::Ended(lived) => {
+                    dropped_at = Some(std::time::Instant::now());
+                    udp_failed = if lived < SHORT_LIFE { udp_failed + 1 } else { 0 };
+                }
+                OverUdp::Gone => return,
+            }
+        }
         match connect(&url).await {
             Ok(ws) => {
                 info!("Tunnel: open");
@@ -602,6 +722,76 @@ fn connector() -> Option<tokio_tungstenite::Connector> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tunnel over UDP against a stand-in relay: a relay that says nothing isn't waited on
+    /// long; one that takes the open gets the game's datagrams with its token, its datagrams
+    /// reach the game's socket, its answer to "still here" gives the round trip, and when it
+    /// goes silent the tunnel ends in about [`SILENT_FOR`] (the WebSocket is next).
+    #[test]
+    fn a_tunnel_over_udp_opens_carries_and_ends_when_the_relay_goes_silent() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let v4 = |s: &tokio::net::UdpSocket| match s.local_addr().unwrap() {
+                std::net::SocketAddr::V4(a) => a,
+                std::net::SocketAddr::V6(_) => unreachable!(),
+            };
+            // Nobody answers.
+            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let (_tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let began = std::time::Instant::now();
+            assert!(matches!(over_udp(v4(&silent), b"proof", &[], &mut rx, false).await, OverUdp::NotTaken));
+            assert!(began.elapsed() < UDP_OPEN_WAIT * (UDP_OPENS + 1));
+            // A relay: takes the open, answers "still here" and each datagram, until told to stop.
+            let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let relay_at = v4(&relay);
+            let (seen_tx, mut seen) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let quiet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = Arc::clone(&quiet);
+            tokio::spawn(async move {
+                let token = [7u8; 8];
+                let mut buf = [0u8; 2048];
+                while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Some((nonce, proof)) = carry::parse_open(&buf[..n]) {
+                        assert_eq!(proof, b"proof");
+                        let _ = relay.send_to(&carry::taken(nonce, token), from).await;
+                    } else if let Some((t, message)) = carry::parse_data(&buf[..n]) {
+                        assert_eq!(t, token);
+                        if message == [tunnel::AUTH] {
+                            let _ = relay.send_to(&carry::data(token, message), from).await;
+                        } else {
+                            let _ = seen_tx.send(message.to_vec()).await;
+                            let _ = relay.send_to(&carry::data(token, &tunnel::frame(tunnel::LOGIN, b"answer")), from).await;
+                        }
+                    }
+                }
+            });
+            // The game's side of the sign-in's forwarder.
+            let game = UdpSocket::bind("127.0.0.1:0").unwrap();
+            game.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let forwarder = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            GAME.lock().unwrap()[usize::from(tunnel::LOGIN)] = Some(game.local_addr().unwrap());
+            let forwarders: Vec<Forwarder> = vec![(tunnel::LOGIN, relay_at, relay_at, forwarder)];
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            *RTT.lock().unwrap() = None;
+            let carried = tokio::spawn(async move { over_udp(relay_at, b"proof", &forwarders, &mut rx, false).await });
+            tx.send(tunnel::frame(tunnel::LOGIN, b"sign in")).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await.unwrap().unwrap();
+            assert_eq!(tunnel::parse(&got), Some((tunnel::LOGIN, &b"sign in"[..])));
+            let mut buf = [0u8; 64];
+            let (n, _) = tokio::task::spawn_blocking(move || game.recv_from(&mut buf).map(|(n, a)| (buf[..n].to_vec(), a))).await.unwrap().unwrap();
+            assert_eq!(n, b"answer");
+            tokio::time::sleep(PING_EVERY + Duration::from_millis(500)).await;
+            assert!(RTT.lock().unwrap().is_some(), "the round trip from the relay's answer");
+            quiet.store(true, std::sync::atomic::Ordering::Relaxed);
+            let went_quiet = std::time::Instant::now();
+            let ended = tokio::time::timeout(SILENT_FOR + PING_EVERY * 3, carried).await.expect("ends when the relay is silent").unwrap();
+            assert!(matches!(ended, OverUdp::Ended(lived) if lived >= SILENT_FOR));
+            assert!(went_quiet.elapsed() >= SILENT_FOR - PING_EVERY);
+        });
+    }
 
     /// TL: a tunnel that keeps being cut reopens as usual twice, then after 30 s, then a minute.
     #[test]

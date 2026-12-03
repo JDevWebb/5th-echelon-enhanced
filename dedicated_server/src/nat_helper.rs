@@ -2316,6 +2316,11 @@ fn main_loop(logger: &Logger, socket: &UdpSocket, table: &Mutex<Table>, asks: &s
         // When it came, not when the wait for it began (up to the read timeout before).
         let now = Instant::now();
 
+        // A tunnel over UDP (0.5.8): its open, or a tunnel's datagram.
+        if crate::tunnel::carried(socket, src, data) {
+            continue;
+        }
+
         if let Some((tag, to, offset)) = nat_proto::data_to(data) {
             let (route, new_pairs) = table.lock().map(|mut t| (t.route_tagged(src, tag, to, len - offset, now), t.asks())).unwrap_or_default();
             // Players the relay hasn't seen together: the server is asked beside the relay
