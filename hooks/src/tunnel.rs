@@ -275,14 +275,156 @@ type Wss = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<
 type Down = futures_util::stream::SplitSink<Wss, Ws>;
 type Up = futures_util::stream::SplitStream<Wss>;
 
-/// The game's socket each service last heard from: where its replies go.
-static GAME: Mutex<[Option<std::net::SocketAddr>; 4]> = Mutex::new([None; 4]);
+/// Which of the game's sockets each service's replies go to. The game talks to one service from
+/// more than one socket at a time (two connections to the secure server as it goes online, and
+/// the match socket's address ask), and the tunnel gives them one address at the server: a reply
+/// sent to whichever socket spoke last went to the wrong connection when the other one had just
+/// sent, the game never got its answer and gave up going online after a minute (2 starts in 5
+/// through a relay far from the server, 2026-12-03). A reply goes by its connection instead.
+static GAME: Mutex<[Route; 4]> = Mutex::new([const { Route::new() }; 4]);
+
+/// One service's sockets of the game's ([`GAME`]). The game's two connections have the same
+/// signature of their own (the server tells them apart by the one it gave each); what differs
+/// in the server's packets is the session number it chose for each (the fourth byte), first
+/// seen in its answer to the connect.
+struct Route {
+    /// The socket that sent last.
+    last: Option<std::net::SocketAddr>,
+    /// The socket that last sent something outside a connection it has made: a connection's
+    /// first packet, or what isn't a connection's (the address ask, the helper's messages).
+    open: Option<std::net::SocketAddr>,
+    /// The socket whose connect waits for its answer.
+    connecting: Option<std::net::SocketAddr>,
+    /// The connections made: the server's session number, and the socket.
+    made: Vec<(u8, std::net::SocketAddr)>,
+}
+
+impl Route {
+    /// Connections remembered for a service (the game has two at once).
+    const KEPT: usize = 8;
+    /// The packet types (the low 3 bits of the third byte) that open a connection, and the
+    /// flag (above them) of an answer.
+    const SYN: u8 = 0;
+    const CONNECT: u8 = 1;
+    const ACK: u8 = 1 << 3;
+
+    const fn new() -> Self {
+        Self {
+            last: None,
+            open: None,
+            connecting: None,
+            made: Vec::new(),
+        }
+    }
+
+    /// Notes a datagram `from` the game.
+    fn from_game(&mut self, from: std::net::SocketAddr, datagram: &[u8]) {
+        self.last = Some(from);
+        let kind = datagram.get(2).map(|b| b & 7);
+        if kind == Some(Self::CONNECT) && datagram.len() >= 14 {
+            self.connecting = Some(from);
+        }
+        if kind == Some(Self::SYN) || !self.made.iter().any(|(_, socket)| *socket == from) {
+            self.open = Some(from);
+        }
+    }
+
+    /// The socket a datagram from the server goes to: its connection's, else the one that last
+    /// sent outside a connection, else the last. Two connections with one session number (1 in
+    /// 256): the one that sent last, as before.
+    fn to_game(&mut self, datagram: &[u8]) -> Option<std::net::SocketAddr> {
+        const ANSWER: &[u8] = b"udp:/address=";
+        let other = self.open.or(self.last);
+        let (Some(&kind), Some(&session)) = (datagram.get(2), datagram.get(3)) else {
+            return other;
+        };
+        // The answer to the match socket's address ask isn't a connection's.
+        if datagram.len() < 10 || datagram.windows(ANSWER.len()).any(|w| w == ANSWER) {
+            return other;
+        }
+        match (kind & 7, kind & Self::ACK != 0) {
+            (Self::SYN, _) => other,
+            (Self::CONNECT, true) => {
+                let Some(socket) = self.connecting.take() else {
+                    return self.made.iter().rev().find(|(s, _)| *s == session).map(|(_, socket)| *socket).or(other);
+                };
+                // A socket has one connection: its earlier one is over.
+                self.made.retain(|(_, s)| *s != socket);
+                if self.made.len() == Self::KEPT {
+                    self.made.remove(0);
+                }
+                self.made.push((session, socket));
+                Some(socket)
+            }
+            _ => {
+                let mut theirs = self.made.iter().rev().filter(|(s, _)| *s == session).map(|(_, socket)| *socket);
+                match (theirs.next(), theirs.next()) {
+                    (Some(socket), None) => Some(socket),
+                    (Some(newest), Some(_)) => self
+                        .last
+                        .filter(|last| self.made.iter().any(|(s, socket)| *s == session && socket == last))
+                        .or(Some(newest)),
+                    (None, _) => other,
+                }
+            }
+        }
+    }
+}
 
 /// Hands a datagram from the server's `service` to the game, from that service's forwarder.
 fn deliver(forwarders: &[Forwarder], service: u8, datagram: &[u8]) {
-    let to = GAME.lock().ok().and_then(|g| g.get(usize::from(service)).copied().flatten());
+    let to = GAME.lock().ok().and_then(|mut g| g.get_mut(usize::from(service)).and_then(|route| route.to_game(datagram)));
     if let (Some(to), Some((.., socket))) = (to, forwarders.iter().find(|f| f.0 == service)) {
-        let _ = socket.send_to(datagram, to);
+        let sent = socket.send_to(datagram, to);
+        counted::down(service, sent.is_ok());
+    } else {
+        counted::down(service, false);
+    }
+}
+
+/// Test builds: each service's datagrams through the tunnel, said every few seconds while they
+/// change, and which of the game's sockets each service's replies go to. For telling a game that
+/// stopped sending from a tunnel that stopped carrying.
+mod counted {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static UP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static DOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static UNDELIVERED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub fn up(service: u8) {
+        if let Some(n) = UP.get(usize::from(service)) {
+            n.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn down(service: u8, delivered: bool) {
+        if let Some(n) = if delivered { &DOWN } else { &UNDELIVERED }.get(usize::from(service)) {
+            n.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Says the counts every 3 s while any changed (auth, sign-in, secure, helper).
+    #[cfg(feature = "test-commands")]
+    pub fn say() {
+        std::thread::spawn(|| {
+            let read = |a: &[AtomicU64; 4]| [a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed), a[3].load(Relaxed)];
+            let mut last = ([0u64; 4], [0u64; 4], [0u64; 4]);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let now = (read(&UP), read(&DOWN), read(&UNDELIVERED));
+                if now != last {
+                    tracing::info!(
+                        "Tunnel: test: datagrams from the game {:?}, to the game {:?}, with nowhere to go {:?} (auth, sign-in, secure, helper)",
+                        now.0,
+                        now.1,
+                        now.2
+                    );
+                    last = now;
+                }
+            }
+        });
     }
 }
 
@@ -541,8 +683,16 @@ async fn run(url: String, forwarders: Vec<Forwarder>, udp: Option<SocketAddrV4>)
                     continue;
                 }
                 if let Ok(mut g) = GAME.lock() {
-                    g[usize::from(service)] = Some(from);
+                    let route = &mut g[usize::from(service)];
+                    #[cfg(feature = "test-commands")]
+                    let before = (route.open, route.made.clone());
+                    route.from_game(from, &buf[..n]);
+                    #[cfg(feature = "test-commands")]
+                    if before != (route.open, route.made.clone()) {
+                        info!("Tunnel: test: service {service}: connections made {:?}; other replies go to {:?}", route.made, route.open);
+                    }
                 }
+                counted::up(service);
                 let _ = to_ws.blocking_send(tunnel::frame(service, &buf[..n]));
             }
         });
@@ -551,6 +701,8 @@ async fn run(url: String, forwarders: Vec<Forwarder>, udp: Option<SocketAddrV4>)
         warn!("Tunnel: no TLS set-up; the game's traffic can't go through it");
         return;
     }
+    #[cfg(feature = "test-commands")]
+    counted::say();
     let acks = || SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut wait = Duration::from_secs(1);
     // When an open tunnel last dropped: within the server's 30 s to resume it, every second.
@@ -975,7 +1127,7 @@ mod tests {
             let game = UdpSocket::bind("127.0.0.1:0").unwrap();
             game.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let forwarder = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-            GAME.lock().unwrap()[usize::from(tunnel::LOGIN)] = Some(game.local_addr().unwrap());
+            GAME.lock().unwrap()[usize::from(tunnel::LOGIN)].from_game(game.local_addr().unwrap(), b"");
             let forwarders: Vec<Forwarder> = vec![(tunnel::LOGIN, relay_at, relay_at, forwarder)];
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
             *RTT.lock().unwrap() = None;
@@ -1054,5 +1206,70 @@ mod tests {
         own_address(std::net::Ipv4Addr::UNSPECIFIED);
         assert!(!own(std::net::Ipv4Addr::UNSPECIFIED));
         MAP.write().unwrap().clear();
+    }
+    /// A packet of the game's sign-in protocol: its kind and flags, the session number, and for
+    /// a handshake packet the signature it carries.
+    fn packet(kind: u8, session: u8, handshake: Option<u32>) -> Vec<u8> {
+        let mut p = vec![0x3f, 0x31, kind, session];
+        p.extend_from_slice(&0x6815_6800u32.to_le_bytes());
+        p.extend_from_slice(&[1, 0]);
+        if let Some(signature) = handshake {
+            p.extend_from_slice(&signature.to_le_bytes());
+        }
+        p.extend_from_slice(b"payload");
+        p
+    }
+
+    #[test]
+    fn a_reply_goes_to_its_connections_socket_not_to_the_one_that_sent_last() {
+        const SYN: u8 = 0;
+        const CONNECT: u8 = 1;
+        const DATA: u8 = 2;
+        const ACK: u8 = 1 << 3;
+        let at = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let (first, second, match_socket) = (at(54704), at(54706), at(13000));
+        let mut route = Route::new();
+        assert_eq!(route.to_game(&packet(DATA, 5, None)), None);
+        // The first connection: the server's session number for it is 91.
+        route.from_game(first, &packet(SYN, 10, Some(0)));
+        assert_eq!(route.to_game(&packet(SYN | ACK, 0, Some(0x1111))), Some(first));
+        route.from_game(first, &packet(CONNECT, 10, Some(0x6815_6800)));
+        assert_eq!(route.to_game(&packet(CONNECT | ACK, 91, Some(0))), Some(first));
+        // The second opens while the first is in use: 189.
+        route.from_game(second, &packet(SYN, 11, Some(0)));
+        route.from_game(first, &packet(DATA, 10, None));
+        assert_eq!(
+            route.to_game(&packet(SYN | ACK, 0, Some(0x2222))),
+            Some(second),
+            "a handshake's answer after the other connection sent"
+        );
+        route.from_game(second, &packet(CONNECT, 11, Some(0x6815_6800)));
+        route.from_game(first, &packet(DATA, 10, None));
+        assert_eq!(route.to_game(&packet(CONNECT | ACK, 189, Some(0))), Some(second));
+        // The first asks; the second sends before the answer comes.
+        route.from_game(first, &packet(DATA, 10, None));
+        route.from_game(second, &packet(3, 11, None));
+        assert_eq!(route.to_game(&packet(DATA, 91, None)), Some(first));
+        assert_eq!(route.to_game(&packet(DATA | ACK, 91, None)), Some(first));
+        assert_eq!(route.to_game(&packet(3 | ACK, 189, None)), Some(second));
+        // The match socket's address ask isn't a connection's: its answer goes back to it,
+        // whichever connection sent since, and whatever its fourth byte.
+        route.from_game(match_socket, b"\x00\x00\x05\x5bask");
+        route.from_game(first, &packet(DATA, 10, None));
+        assert_eq!(route.to_game(b"\x00\x00\x05\x5bask udp:/address=1.2.3.4;port=5\0"), Some(match_socket));
+        // The first socket connects again: the new handshake's answers go to it, and its
+        // earlier connection is forgotten.
+        route.from_game(first, &packet(SYN, 12, Some(0)));
+        assert_eq!(route.to_game(&packet(SYN | ACK, 0, Some(0x3333))), Some(first));
+        route.from_game(first, &packet(CONNECT, 12, Some(0x6815_6800)));
+        route.from_game(second, &packet(DATA, 11, None));
+        assert_eq!(route.to_game(&packet(CONNECT | ACK, 189, Some(0))), Some(first));
+        assert!(!route.made.contains(&(91, first)));
+        // Two connections with one session number: the one that sent last.
+        assert_eq!(route.to_game(&packet(DATA, 189, None)), Some(second));
+        route.from_game(first, &packet(DATA, 12, None));
+        assert_eq!(route.to_game(&packet(DATA, 189, None)), Some(first));
+        // A connect answered twice (the game sent it again): still that socket's.
+        assert_eq!(route.to_game(&packet(CONNECT | ACK, 189, Some(0))), Some(first));
     }
 }
