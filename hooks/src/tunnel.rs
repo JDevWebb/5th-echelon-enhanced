@@ -78,23 +78,57 @@ fn own(ip: std::net::Ipv4Addr) -> bool {
 /// unshown (0.5.5's T).
 static RTT: Mutex<Option<(u16, std::time::Instant)>> = Mutex::new(None);
 
-/// How often the tunnel is pinged while open.
-const PING_EVERY: Duration = Duration::from_secs(15);
+/// How often the tunnel is pinged while open: the server's pong is what says the path still
+/// carries, both ways (0.5.8: every 3 s; it was 15).
+const PING_EVERY: Duration = Duration::from_secs(3);
 /// A tunnel that has heard nothing from the server (not even a pong) for this long is dead on
-/// the path though nothing reset it: opened again (0.5.8; before, only a reset ended one).
-const SILENT_FOR: Duration = Duration::from_secs(40);
+/// the path though nothing reset it: opened again. The game gives up on a silent player in
+/// about 10 s, so on a server that takes a new tunnel over at once (0.5.8's, which
+/// acknowledges tunnels) it's three missed pongs; on an older one, where a new tunnel while the
+/// old one looks open costs the player's place at the relay, it stays long.
+const SILENT_FOR: Duration = Duration::from_secs(9);
+const SILENT_FOR_OLD_SERVER: Duration = Duration::from_secs(40);
 /// A send down the tunnel that takes longer than this ends it.
 const SEND_WITHIN: Duration = Duration::from_secs(6);
 /// A connection that's up gets no further than this in opening the WebSocket (TCP's own wait
 /// for a lost SYN is 21 s on Windows, and the game gives up on a silent player in about 10).
 const CONNECT_WITHIN: Duration = Duration::from_secs(6);
 /// A server that acknowledges tunnels (0.5.8's) has taken this one within this of its proof,
-/// or the connection is taken for a bad path and a new one is tried. (Not from TamaPro's logs:
-/// the "12 s before the server registers it" there was their PC's clock, 11.9 s behind the
-/// server's. A precaution for a path that holds a new connection's first message.)
-const TAKEN_WITHIN: Duration = Duration::from_secs(4);
+/// or the connection is taken for a bad path and a new one is tried. A precaution only: no
+/// player's logs show a held first message (the "12 s" in TamaPro's were their PC's clock,
+/// 11.9 s behind the server's), so it's long enough for a slow path's retransmissions.
+const TAKEN_WITHIN: Duration = Duration::from_secs(8);
 /// Whether this run's server has acknowledged a tunnel: before it has, none is expected.
 static SERVER_ACKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Replacing the connection ahead of a cut (0.5.8). Some networks end a connection at an age
+/// (TamaPro's, at about 610-660 s, nine times), with a reset only the player's PC sees. Once
+/// this run has had [`ROTATE_AFTER_CUTS`] cuts of connections that had lasted, a new connection
+/// is opened beside the open one at 0.6 of the shortest such life (no sooner than
+/// [`ROTATE_MIN`], no later than [`ROTATE_MAX`]) and the game's traffic moves to it when the
+/// server has taken it: the server gives it the old one's socket, so nothing is lost. Only with
+/// a server that takes tunnels over (one that acknowledges them).
+const ROTATE_AFTER_CUTS: usize = 2;
+const ROTATE_MIN: Duration = Duration::from_secs(120);
+const ROTATE_MAX: Duration = Duration::from_secs(600);
+/// After a replacement that couldn't be opened, the next try.
+const ROTATE_RETRY: Duration = Duration::from_secs(30);
+/// What was on its way down the old connection is still taken for this long after the move.
+const OLD_FOR: Duration = Duration::from_secs(2);
+
+/// How old a connection gets before it's replaced, from the lives of this run's cut ones.
+fn rotate_after(cuts: &[Duration]) -> Option<Duration> {
+    if cuts.len() < ROTATE_AFTER_CUTS {
+        return None;
+    }
+    let shortest = cuts.iter().min()?;
+    Some(shortest.mul_f32(0.6).clamp(ROTATE_MIN, ROTATE_MAX))
+}
+
+/// This run of the game, and its tunnel connections so far: sent with each one
+/// ([`tunnel::ID_HEADER`]), so the server's log shows which connections are one game's.
+static RUN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(rand::random);
+static CONNECTIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// A tunnel that closes sooner than this after opening is a short one (0.5.6's TL:
 /// CoolPeaceMaker's lived 18-20 s each, 531 times in two hours, closed by something on their
@@ -225,14 +259,92 @@ fn start_with(host: &str, services: &[(u8, SocketAddrV4)]) -> bool {
 }
 
 type Forwarder = (u8, SocketAddrV4, SocketAddrV4, Arc<UdpSocket>);
+type Wss = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Down = futures_util::stream::SplitSink<Wss, Ws>;
+type Up = futures_util::stream::SplitStream<Wss>;
 
 /// The game's socket each service last heard from: where its replies go.
 static GAME: Mutex<[Option<std::net::SocketAddr>; 4]> = Mutex::new([None; 4]);
 
+/// Hands a datagram from the server's `service` to the game, from that service's forwarder.
+fn deliver(forwarders: &[Forwarder], service: u8, datagram: &[u8]) {
+    let to = GAME.lock().ok().and_then(|g| g.get(usize::from(service)).copied().flatten());
+    if let (Some(to), Some((.., socket))) = (to, forwarders.iter().find(|f| f.0 == service)) {
+        let _ = socket.send_to(datagram, to);
+    }
+}
+
+/// Opens the WebSocket (no Nagle: the game's small datagrams go at once, not after the previous
+/// one's ack), within [`CONNECT_WITHIN`].
+async fn connect(url: &str) -> Result<Wss, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let tls = connector().ok_or("no TLS set-up")?;
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    let n = CONNECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if let Ok(id) = format!("{:08x}-{n}", *RUN).parse() {
+        request.headers_mut().insert(tunnel::ID_HEADER, id);
+    }
+    match tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(tls))).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {} s", CONNECT_WITHIN.as_secs())),
+    }
+}
+
+/// Sends `message` down, within [`SEND_WITHIN`]: a send that never finishes is a dead path with
+/// a full buffer, not waited on until TCP gives up (minutes; the game gives up in 10 s).
+async fn send(down: &mut Down, message: Ws) -> Result<(), String> {
+    match tokio::time::timeout(SEND_WITHIN, down.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(format!("an error sending: {e}")),
+        Err(_) => Err(format!("the server took nothing for {} s", SEND_WITHIN.as_secs())),
+    }
+}
+
+/// A connection to replace the open one with: opened, proven, and taken by the server (its
+/// acknowledgement read), which from then sends the game's traffic down this one.
+async fn open_taken(url: String, proof: Vec<u8>) -> Result<(Down, Up), String> {
+    let (mut down, mut up) = connect(&url).await?.split();
+    send(&mut down, Ws::Binary(tunnel::frame(tunnel::AUTH, &proof).into())).await?;
+    let taken = async {
+        loop {
+            match up.next().await {
+                Some(Ok(Ws::Binary(data))) if tunnel::parse(&data).is_some_and(|(service, _)| service == tunnel::AUTH) => return Ok(()),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(e.to_string()),
+                None => return Err("it ended".to_string()),
+            }
+        }
+    };
+    match tokio::time::timeout(TAKEN_WITHIN, taken).await {
+        Ok(Ok(())) => Ok((down, up)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!("the server didn't take it within {} s", TAKEN_WITHIN.as_secs())),
+    }
+}
+
+/// The connection the tunnel moved away from: what the server had already sent down it still
+/// goes to the game, until it ends (the server ends it when it takes the new one) or
+/// [`OLD_FOR`].
+async fn finish_old(down: Down, mut up: Up, forwarders: Arc<Vec<Forwarder>>) {
+    let _ = tokio::time::timeout(OLD_FOR, async {
+        while let Some(Ok(message)) = up.next().await {
+            if let Ws::Binary(data) = message {
+                if let Some((service, datagram)) = tunnel::parse(&data).filter(|(service, _)| *service != tunnel::AUTH) {
+                    deliver(&forwarders, service, datagram);
+                }
+            }
+        }
+    })
+    .await;
+    drop(down);
+}
+
 async fn run(url: String, forwarders: Vec<Forwarder>) {
+    let forwarders = Arc::new(forwarders);
     let (to_ws, mut from_game) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
     // Each forwarder's datagrams from the game, onto the tunnel.
-    for (service, _, _, socket) in &forwarders {
+    for (service, _, _, socket) in forwarders.iter() {
         let (service, socket, to_ws) = (*service, Arc::clone(socket), to_ws.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -248,11 +360,18 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
             }
         });
     }
+    if connector().is_none() {
+        warn!("Tunnel: no TLS set-up; the game's traffic can't go through it");
+        return;
+    }
+    let acks = || SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut wait = Duration::from_secs(1);
     // When an open tunnel last dropped: within the server's 30 s to resume it, every second.
     let mut dropped_at: Option<std::time::Instant> = None;
     // Short tunnels in a row ([`SHORT_LIFE`]).
     let mut short = 0u32;
+    // How old this run's cut connections were, those that had lasted ([`rotate_after`]).
+    let mut cuts: Vec<Duration> = Vec::new();
     loop {
         // The proof needs the NAT ticket, from signing in.
         let proof = loop {
@@ -261,22 +380,12 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        let Some(tls) = connector() else {
-            warn!("Tunnel: no TLS set-up; the game's traffic can't go through it");
-            return;
-        };
-        // No Nagle (the third argument): the game's small datagrams go at once, not after the
-        // previous one's ack.
-        let connected = tokio::time::timeout(CONNECT_WITHIN, tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, true, Some(tls)))
-            .await
-            .unwrap_or_else(|_| Err(tokio_tungstenite::tungstenite::Error::Io(std::io::ErrorKind::TimedOut.into())));
-        match connected {
-            Ok((ws, _)) => {
+        match connect(&url).await {
+            Ok(ws) => {
                 info!("Tunnel: open");
                 wait = Duration::from_secs(1);
                 let opened = std::time::Instant::now();
                 let (mut bytes_up, mut bytes_down) = (0u64, 0u64);
-                let why: String;
                 let (mut down, mut up) = ws.split();
                 // What the game sent while an open tunnel was down is stale (its own resends are
                 // what count): not flushed down the new one in a burst. (The first tunnel's
@@ -284,7 +393,7 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                 if dropped_at.is_some() {
                     while from_game.try_recv().is_ok() {}
                 }
-                if down.send(Ws::Binary(tunnel::frame(tunnel::AUTH, &proof).into())).await.is_err() {
+                if send(&mut down, Ws::Binary(tunnel::frame(tunnel::AUTH, &proof).into())).await.is_err() {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -292,97 +401,148 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                 let mut taken = false;
                 let mut last_rx = std::time::Instant::now();
                 let mut ping = tokio::time::interval(PING_EVERY);
+                ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut sent: Option<([u8; 8], std::time::Instant)> = None;
-                loop {
-                    // A server that acknowledges tunnels is waited on for it, a little.
-                    let taken_by = tokio::time::sleep_until((proof_sent + TAKEN_WITHIN).into());
-                    tokio::select! {
-                        () = taken_by, if !taken && SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed) => {
-                            why = format!("the server didn't take it within {} s", TAKEN_WITHIN.as_secs());
-                            break;
-                        }
-                        _ = ping.tick() => {
-                            if last_rx.elapsed() > SILENT_FOR {
-                                why = format!("nothing from the server for {} s", last_rx.elapsed().as_secs());
-                                break;
+                // This connection's age (the tunnel's own is `opened`: it outlives its
+                // connections when they're replaced ahead of a cut), and its replacement.
+                let mut connection_opened = std::time::Instant::now();
+                let mut rotate_at = rotate_after(&cuts).map(|after| tokio::time::Instant::now() + after);
+                let mut rotation: Option<tokio::task::JoinHandle<Result<(Down, Up), String>>> = None;
+                let mut replaced = 0u32;
+                // The tunnel moves to the connection `$new`, opened beside this one.
+                macro_rules! move_to {
+                    ($new:expr) => {{
+                        let (new_down, new_up) = $new;
+                        let old = (std::mem::replace(&mut down, new_down), std::mem::replace(&mut up, new_up));
+                        info!(
+                            "Tunnel: moved to a new connection ahead of a cut (the old one was {} s old)",
+                            connection_opened.elapsed().as_secs()
+                        );
+                        tokio::spawn(finish_old(old.0, old.1, Arc::clone(&forwarders)));
+                        connection_opened = std::time::Instant::now();
+                        last_rx = std::time::Instant::now();
+                        sent = None;
+                        replaced += 1;
+                        rotate_at = rotate_after(&cuts).map(|after| tokio::time::Instant::now() + after);
+                    }};
+                }
+                let why: String = 'tunnel: loop {
+                    let why: String = loop {
+                        // A server that acknowledges tunnels is waited on for it, a little.
+                        let taken_by = tokio::time::sleep_until((proof_sent + TAKEN_WITHIN).into());
+                        tokio::select! {
+                            () = taken_by, if !taken && acks() => {
+                                break format!("the server didn't take it within {} s", TAKEN_WITHIN.as_secs());
                             }
-                            let nonce = rand::random::<[u8; 8]>();
-                            sent = Some((nonce, std::time::Instant::now()));
-                            if let Err(e) = down.send(Ws::Ping(nonce.to_vec().into())).await {
-                                why = format!("an error sending a ping: {e}");
-                                break;
-                            }
-                        }
-                        out = from_game.recv() => {
-                            let Some(out) = out else { return };
-                            bytes_up += out.len() as u64;
-                            // A send that never finishes is a dead path with a full buffer: not
-                            // waited on until TCP gives up (minutes), the game gives up in 10 s.
-                            match tokio::time::timeout(SEND_WITHIN, down.send(Ws::Binary(out.into()))).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    why = format!("an error sending: {e}");
-                                    break;
+                            // Time to replace this connection: a new one beside it.
+                            () = async { tokio::time::sleep_until(rotate_at.unwrap_or_else(tokio::time::Instant::now)).await },
+                                if rotate_at.is_some() && rotation.is_none() && taken && acks() =>
+                            {
+                                rotate_at = None;
+                                if let Some(proof) = crate::hooks::nat::tunnel_proof() {
+                                    rotation = Some(tokio::spawn(open_taken(url.clone(), proof)));
                                 }
-                                Err(_) => {
-                                    why = format!("the server took nothing for {} s", SEND_WITHIN.as_secs());
-                                    break;
-                                }
                             }
-                        }
-                        message = up.next() => match message {
-                            Some(Ok(Ws::Binary(data))) => {
-                                last_rx = std::time::Instant::now();
-                                bytes_down += data.len() as u64;
-                                let Some((service, datagram)) = tunnel::parse(&data) else { continue };
-                                // The server's "taken": it knows this tunnel's name now.
-                                if service == tunnel::AUTH {
-                                    if !taken {
-                                        taken = true;
-                                        SERVER_ACKS.store(true, std::sync::atomic::Ordering::Relaxed);
-                                        let after = proof_sent.elapsed();
-                                        if after >= Duration::from_secs(2) {
-                                            warn!("Tunnel: the server took it {} s after the proof (a slow path)", after.as_secs());
-                                        }
+                            opened_beside = async { rotation.as_mut().expect("checked").await }, if rotation.is_some() => {
+                                rotation = None;
+                                match opened_beside {
+                                    Ok(Ok(new)) => move_to!(new),
+                                    Ok(Err(e)) => {
+                                        info!("Tunnel: no new connection ahead of a cut ({e}); trying again in {} s", ROTATE_RETRY.as_secs());
+                                        rotate_at = Some(tokio::time::Instant::now() + ROTATE_RETRY);
                                     }
-                                    continue;
-                                }
-                                let to = GAME.lock().ok().and_then(|g| g.get(usize::from(service)).copied().flatten());
-                                if let (Some(to), Some((.., socket))) = (to, forwarders.iter().find(|f| f.0 == service)) {
-                                    let _ = socket.send_to(datagram, to);
+                                    Err(_) => rotate_at = Some(tokio::time::Instant::now() + ROTATE_RETRY),
                                 }
                             }
-                            Some(Ok(Ws::Pong(data))) => {
-                                last_rx = std::time::Instant::now();
-                                note_pong(&mut sent, &data);
+                            _ = ping.tick() => {
+                                let silent_for = if acks() { SILENT_FOR } else { SILENT_FOR_OLD_SERVER };
+                                if last_rx.elapsed() > silent_for {
+                                    break format!("nothing from the server for {} s", last_rx.elapsed().as_secs());
+                                }
+                                let nonce = rand::random::<[u8; 8]>();
+                                // The round trip is the first unanswered ping's.
+                                if sent.is_none() {
+                                    sent = Some((nonce, std::time::Instant::now()));
+                                }
+                                let nonce = sent.map_or(nonce, |(n, _)| n);
+                                if let Err(e) = send(&mut down, Ws::Ping(nonce.to_vec().into())).await {
+                                    break e;
+                                }
                             }
-                            Some(Ok(Ws::Close(frame))) => {
-                                why = match frame {
+                            out = from_game.recv() => {
+                                let Some(out) = out else { return };
+                                bytes_up += out.len() as u64;
+                                if let Err(e) = send(&mut down, Ws::Binary(out.into())).await {
+                                    break e;
+                                }
+                            }
+                            message = up.next() => match message {
+                                Some(Ok(Ws::Binary(data))) => {
+                                    last_rx = std::time::Instant::now();
+                                    bytes_down += data.len() as u64;
+                                    let Some((service, datagram)) = tunnel::parse(&data) else { continue };
+                                    // The server's "taken": it knows this tunnel's name now.
+                                    if service == tunnel::AUTH {
+                                        if !taken {
+                                            taken = true;
+                                            SERVER_ACKS.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            let after = proof_sent.elapsed();
+                                            if after >= Duration::from_secs(2) {
+                                                warn!("Tunnel: the server took it {} s after the proof (a slow path)", after.as_secs());
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    deliver(&forwarders, service, datagram);
+                                }
+                                Some(Ok(Ws::Pong(data))) => {
+                                    last_rx = std::time::Instant::now();
+                                    note_pong(&mut sent, &data);
+                                }
+                                Some(Ok(Ws::Close(frame))) => break match frame {
                                     Some(f) => format!("the server's side closed it ({})", u16::from(f.code)),
                                     None => "the server's side closed it".into(),
-                                };
-                                break;
+                                },
+                                None => break "the connection ended without a close".into(),
+                                Some(Err(e)) => break format!("an error: {e}"),
+                                Some(Ok(_)) => last_rx = std::time::Instant::now(),
                             }
-                            None => {
-                                why = "the connection ended without a close".into();
-                                break;
-                            }
-                            Some(Err(e)) => {
-                                why = format!("an error: {e}");
-                                break;
-                            }
-                            Some(Ok(_)) => last_rx = std::time::Instant::now(),
                         }
+                    };
+                    // Ended while its replacement was opening: the server ends the old one the
+                    // moment it takes the new, which can come before the new one's word here.
+                    if let Some(mut opening) = rotation.take() {
+                        if let Ok(Ok(Ok(new))) = tokio::time::timeout(TAKEN_WITHIN, &mut opening).await {
+                            move_to!(new);
+                            continue 'tunnel;
+                        }
+                        opening.abort();
                     }
-                }
+                    break 'tunnel why;
+                };
                 // A connection the server never took isn't a short tunnel in TL's sense.
-                let never_taken = !taken && SERVER_ACKS.load(std::sync::atomic::Ordering::Relaxed);
+                let never_taken = !taken && acks();
                 let lived = opened.elapsed();
+                let moved = if replaced > 0 { format!(", moved to a new connection {replaced} times") } else { String::new() };
                 warn!(
-                    "Tunnel: closed after {} s ({bytes_up} bytes up, {bytes_down} down; {why}); opening it again",
+                    "Tunnel: closed after {} s ({bytes_up} bytes up, {bytes_down} down{moved}; {why}); opening it again",
                     lived.as_secs()
                 );
                 dropped_at = Some(std::time::Instant::now());
+                // A connection that had lasted and was cut: how old it was (the oldest forgotten).
+                if !never_taken && connection_opened.elapsed() >= SHORT_LIFE {
+                    cuts.push(connection_opened.elapsed());
+                    if cuts.len() > 8 {
+                        cuts.remove(0);
+                    }
+                    if let (ROTATE_AFTER_CUTS, Some(after)) = (cuts.len(), rotate_after(&cuts)) {
+                        info!(
+                            "Tunnel: {} connections cut in this run; from now each is replaced by a new one after {} s, ahead of the cut",
+                            cuts.len(),
+                            after.as_secs()
+                        );
+                    }
+                }
                 short = if never_taken {
                     short
                 } else if lived < SHORT_LIFE {
@@ -403,6 +563,11 @@ async fn run(url: String, forwarders: Vec<Forwarder>) {
                         slow.as_secs()
                     );
                     tokio::time::sleep(slow).await;
+                    continue;
+                }
+                // A tunnel that had lasted is opened again at once (0.5.8: the second it used
+                // to wait was most of the gap the game saw); a failed try waits, below.
+                if lived >= SHORT_LIFE {
                     continue;
                 }
             }
@@ -445,6 +610,18 @@ mod tests {
         assert_eq!(slowed_reopen(SHORT_RUNS - 1), None, "the usual quick reopen, for the server's resume window");
         assert_eq!(slowed_reopen(SHORT_RUNS), Some(Duration::from_secs(30)));
         assert_eq!(slowed_reopen(SHORT_RUNS + 5), Some(Duration::from_secs(60)));
+    }
+
+    /// 0.5.8: connections are replaced ahead of a cut only once two that had lasted were cut,
+    /// at 0.6 of the shortest one's age, between two and ten minutes.
+    #[test]
+    fn a_connection_is_replaced_ahead_of_the_cut_once_two_were_cut() {
+        let s = Duration::from_secs;
+        assert_eq!(rotate_after(&[]), None);
+        assert_eq!(rotate_after(&[s(613)]), None, "one cut is no pattern");
+        assert_eq!(rotate_after(&[s(613), s(620)]), Some(s(613).mul_f32(0.6)), "TamaPro's ten minutes: at about six");
+        assert_eq!(rotate_after(&[s(613), s(140)]), Some(ROTATE_MIN), "never more often than every two minutes");
+        assert_eq!(rotate_after(&[s(5142), s(1905)]), Some(ROTATE_MAX), "nor later than ten");
     }
 
     /// T: a pong for the ping in flight gives the round trip; another is ignored.

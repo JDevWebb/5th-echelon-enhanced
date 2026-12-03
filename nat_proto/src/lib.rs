@@ -487,6 +487,9 @@ pub mod tunnel {
     pub const HELPER: u8 = 3;
     /// The path the server takes tunnels on (Caddy proxies it to the server).
     pub const PATH: &str = "/tunnel";
+    /// The request header naming the game's run and the connection's number in it
+    /// (`<8 hex>-<n>`), for the logs: which connections are one game's (0.5.8).
+    pub const ID_HEADER: &str = "x-fe-tunnel";
 
     /// One datagram for (or from) `service`.
     pub fn frame(service: u8, datagram: &[u8]) -> Vec<u8> {

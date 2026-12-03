@@ -3258,9 +3258,13 @@ SITE
   fi
   cat <<'SITE'
 	# The tunnel for players whose UDP is blocked (0.5.2): a WebSocket, which Caddy proxies as
-	# it is, adding the player's address (X-Forwarded-For) for the server.
+	# it is, adding the player's address (X-Forwarded-For) for the server. A reload of Caddy's
+	# config (every run of this installer) leaves open tunnels as they are for a day, instead
+	# of closing every player's at once (0.5.8).
 	handle /tunnel {
-		reverse_proxy 127.0.0.1:21130
+		reverse_proxy 127.0.0.1:21130 {
+			stream_close_delay 24h
+		}
 	}
 	handle {
 		reverse_proxy 127.0.0.1:8080

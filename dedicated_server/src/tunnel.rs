@@ -44,8 +44,9 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// A tunnel that has sent nothing (its pongs to our pings too) for this long is dead on the
 /// player's side though the server never saw it close (0.5.8: TamaPro's carrier cut a tunnel,
 /// the server held it for 620 s until a newer one replaced it, and the new one got a new port).
-/// Closing it parks its socket for the name's next tunnel, as a clean close does.
-const SILENT_FOR: Duration = Duration::from_secs(50);
+/// Closing it parks its socket for the name's next tunnel, as a clean close does. Two missed
+/// pings of 0.5.7's add-on (every 15 s; 0.5.8's pings every 3 s).
+const SILENT_FOR: Duration = Duration::from_secs(35);
 /// A send down a tunnel that doesn't finish in this is to a player whose end isn't taking it
 /// (a dead path with a full buffer): the tunnel ends then, not when TCP gives up (minutes).
 const SEND_WITHIN: Duration = Duration::from_secs(8);
@@ -192,6 +193,13 @@ fn real_address(peer: SocketAddr, forwarded: Option<&str>) -> IpAddr {
     peer.ip()
 }
 
+/// A connection's id as the add-on sends it ([`tunnel::ID_HEADER`]): `<8 hex>-<n>`, nothing else
+/// (it goes into the log).
+fn connection_id(header: &str) -> Option<String> {
+    let (run, n) = header.split_once('-')?;
+    (run.len() == 8 && run.bytes().all(|b| b.is_ascii_hexdigit()) && !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit())).then(|| header.to_string())
+}
+
 /// A token bucket of bytes.
 struct Rate {
     at: Instant,
@@ -245,8 +253,11 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
     // Small datagrams in a stream: no waiting for more to fill a segment (Nagle) on the way to Caddy.
     let _ = stream.set_nodelay(true);
     let mut forwarded: Option<String> = None;
+    // The game's run and this connection's number in it (0.5.8's add-on), for the log.
+    let mut connection: Option<String> = None;
     let ws = tokio_tungstenite::accept_hdr_async(stream, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
         forwarded = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).map(str::to_string);
+        connection = req.headers().get(tunnel::ID_HEADER).and_then(|v| v.to_str().ok()).and_then(connection_id);
         Ok(resp)
     })
     .await
@@ -318,9 +329,10 @@ async fn handle(logger: &Logger, stream: tokio::net::TcpStream, peer: SocketAddr
     let forwards = services.upstream == Upstream::Matchmaking;
     info!(
         logger,
-        "Tunnel: {name} from {ip} ({}); on 127.0.0.1:{port}{}",
+        "Tunnel: {name} from {ip} ({}); on 127.0.0.1:{port}{}{}",
         if forwards { "signing in through this relay" } else { "their UDP is blocked" },
-        how_resumed
+        how_resumed,
+        connection.as_deref().map(|c| format!(" (connection {c})")).unwrap_or_default()
     );
     // The player's side waits for this to know the tunnel is taken (a proof that went astray on
     // a bad path is then tried again at once, not after the carrier's retries).
@@ -475,6 +487,14 @@ mod tests {
         );
         assert_eq!(real_address(outside, Some("203.0.113.9")), outside.ip(), "never believed from outside");
         assert_eq!(real_address(local, None), local.ip());
+    }
+
+    #[test]
+    fn a_connections_id_is_a_run_and_a_number() {
+        assert_eq!(connection_id("1a2b3c4d-12").as_deref(), Some("1a2b3c4d-12"));
+        for bad in ["", "1a2b3c4d", "1a2b3c4d-", "1a2b3c4-1", "1a2b3c4d-1 x", "1a2b3c4d-1234567", "zzzzzzzz-1", "1a2b3c4d-1\n"] {
+            assert_eq!(connection_id(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
