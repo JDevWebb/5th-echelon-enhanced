@@ -59,8 +59,8 @@ pub const RELEASES: &[Release] = &[
                 community: false,
             },
             Item {
-                title: "A server that can't be reached says why",
-                text: "The sign-in message and the launcher's log now give the cause: a refused connection, a timeout, a certificate that isn't trusted, or a name that resolves to the wrong address.",
+                title: "A network that can't be reached says why",
+                text: "The launcher tests its connection every time it starts, and when it can't get through it says what's in the way and what to do: a DNS that blocks the name, something answering in the server's place, a wrong PC clock, or a provider cutting the connection. The sign-in message and the log give the cause too.",
                 community: false,
             },
         ],
@@ -70,8 +70,24 @@ pub const RELEASES: &[Release] = &[
                 rest: " works with more than 100 friends: the game said \"host has changed\" and never got in, while joining by search worked.",
             },
             Fix {
+                lead: "Going online through a relay",
+                rest: " no longer fails at random: a game that signs in through its relay sometimes sat at the start for a minute, then went on without online play.",
+            },
+            Fix {
+                lead: "Matches hosted through a relay's tunnel",
+                rest: " hold up better: the tunnel goes over UDP where it can, so there's no HTTPS connection for a carrier to cut, and one that goes quiet is replaced within seconds.",
+            },
+            Fix {
+                lead: "The game no longer shows as \"not responding\"",
+                rest: " while it waits for the other players' games, at co-op checkpoints and at the start of a Spies vs Mercs round.",
+            },
+            Fix {
                 lead: "Three more crashes in the game's own code",
                 rest: " are patched: a hit from something the game had lost track of, a noise reaching a computer-controlled character with nothing controlling it, and asking what a player holds when they hold nothing.",
+            },
+            Fix {
+                lead: "Three more crashes in co-op",
+                rest: " are patched: an AI group with an empty member, a player joining a mission already under way, and a character whose zone can't be found.",
             },
             Fix {
                 lead: "Quitting the game",
