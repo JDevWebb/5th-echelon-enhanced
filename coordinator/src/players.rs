@@ -871,7 +871,10 @@ impl Coordinator {
         let events: Vec<Value> = rows
             .into_iter()
             .map(|(at, last_at, kind, detail, count)| {
-                json!({ "at": at, "last_at": last_at, "kind": kind, "count": count, "detail": serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null) })
+                let detail = serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null);
+                // A fair-play report that isn't evidence (0.5.8's weapon and health noise): not a warning.
+                let noise = if kind == "fair_play" { crate::fair_play::noise(&detail) } else { None };
+                json!({ "at": at, "last_at": last_at, "kind": kind, "count": count, "detail": detail, "noise": noise })
             })
             .collect();
         let more = i64::try_from(events.len()).unwrap_or(i64::MAX) >= TIMELINE_MOST;
