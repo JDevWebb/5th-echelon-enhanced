@@ -81,6 +81,13 @@ pub fn health_hit_undone(before: f32, after_hit: f32, current: f32) -> bool {
     after_hit > 0.0 && hit >= HELD_HIT_POINTS.max(HELD_HIT_SHARE * before) && current - after_hit >= HELD_BACK_SHARE * hit
 }
 
+/// Whether a rise from `after_hit` to `current` right after a hit could be a hit undone under
+/// [`health_hit_undone`], whatever the health before it: for 0.5.8's reports, which don't say it.
+pub fn health_rise_could_be_undone(after_hit: f32, current: f32) -> bool {
+    // The smallest hit judged from just above `after_hit`, and the least of it back.
+    after_hit > 0.0 && current - after_hit >= HELD_BACK_SHARE * HELD_HIT_POINTS.max(HELD_HIT_SHARE * after_hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +163,28 @@ mod tests {
         assert!(!health_hit_undone(1000.0, 950.0, 1000.0));
         // Downed (below 0) isn't judged: a revive raises it.
         assert!(!health_hit_undone(100.0, -20.0, 100.0));
+    }
+
+    #[test]
+    fn a_rise_0_5_8_reported_could_be_undone_only_when_large_enough() {
+        // Every one of 0.5.8's first reports: no.
+        for (now, left) in [(35.0, 34.0), (994.0, 992.0), (977.0, 969.0), (356.0, 349.0), (8.0, 6.0), (18.0, 15.0), (-800.0, -822.0)] {
+            assert!(!health_rise_could_be_undone(left, now), "{left} -> {now}");
+        }
+        // A freeze: yes.
+        assert!(health_rise_could_be_undone(60.0, 90.0));
+        assert!(health_rise_could_be_undone(700.0, 1000.0));
+        // Anything the new rule counts, the old wording's check lets through.
+        for before in [20.0f32, 90.0, 400.0, 1000.0, 3000.0] {
+            for share in [0.1f32, 0.3, 0.9] {
+                let left = before * (1.0 - share);
+                for back in [0.9f32, 1.0] {
+                    let now = left + back * (before - left);
+                    if health_hit_undone(before, left, now) {
+                        assert!(health_rise_could_be_undone(left, now), "{before} {left} {now}");
+                    }
+                }
+            }
+        }
     }
 }

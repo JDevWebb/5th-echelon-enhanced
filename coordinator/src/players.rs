@@ -1208,12 +1208,15 @@ fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>, shared: &[(i64, i64)]) -> 
                 lines.push(json!({
                     "check": check, "detail": finding, "value": d["value"], "wine": d["wine"] == true,
                     "times": count.max(1), "first": at, "last": last_at, "with_others": shared_here,
+                    // Not evidence (0.5.8's weapon and health noise): shown, not counted.
+                    "noise": crate::fair_play::noise(&d),
                 }));
             }
         }
     }
-    // Lines with reports from matches with others first, newest first within each.
-    lines.sort_by_key(|l| std::cmp::Reverse((l["with_others"].as_i64().unwrap_or(0) > 0, l["last"].as_i64().unwrap_or(0))));
+    // Lines that count first, then those with reports from matches with others, newest first
+    // within each.
+    lines.sort_by_key(|l| std::cmp::Reverse((l["noise"].is_null(), l["with_others"].as_i64().unwrap_or(0) > 0, l["last"].as_i64().unwrap_or(0))));
     json!(lines)
 }
 
@@ -1233,6 +1236,21 @@ mod tests {
         assert_eq!((lines[0]["times"].as_i64(), lines[0]["with_others"].as_i64()), (Some(2), Some(1)));
         assert_eq!((lines[1]["check"].as_str(), lines[1]["with_others"].as_i64()), (Some("tools"), Some(0)));
         assert_eq!(fold_fair_play(vec![code(1)], &[]).as_array().unwrap()[0]["with_others"], 0);
+    }
+
+    #[test]
+    fn fair_play_noise_is_shown_last_and_marked() {
+        let gun = |at: i64| {
+            let d = "live weapons with a cheat switch on: m_bUnlimitedAmmo on 1 weapon (ADV_Merc_Assault_HoneyBadger)";
+            (at, at, json!({ "check": "weapon", "detail": d }).to_string(), 1)
+        };
+        let tools = |at: i64| (at, at, json!({ "check": "tools", "detail": "Cheat Engine" }).to_string(), 1);
+        // The gun's in a match with others and newer, but it's noise: after the tools line.
+        let v = fold_fair_play(vec![gun(500), tools(100)], &[(450, 550)]);
+        let lines = v.as_array().unwrap();
+        assert_eq!((lines[0]["check"].as_str(), lines[0]["noise"].is_null()), (Some("tools"), true));
+        assert_eq!(lines[1]["check"], "weapon");
+        assert!(lines[1]["noise"].as_str().is_some_and(|w| w.contains("another character's gun")));
     }
 
     #[test]

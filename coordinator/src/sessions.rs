@@ -1273,10 +1273,10 @@ fn describe(e: &Event) -> String {
                 _ => "fair play",
             },
             e.detail["detail"].as_str().unwrap_or("?"),
-            if e.detail["wine"] == true {
-                " (under Wine or Proton, whose clocks and code differ: weigh it so)"
-            } else {
-                ""
+            match crate::fair_play::noise(&e.detail) {
+                Some(why) => format!(" (not counted: {why})"),
+                None if e.detail["wine"] == true => String::from(" (under Wine or Proton, whose clocks and code differ: weigh it so)"),
+                None => String::new(),
             }
         ),
         "crash" => format!(
@@ -1543,6 +1543,8 @@ fn mark_level(e: &Event) -> Option<&'static str> {
         // Mods loaded with the game (0.5.7) are noted, not a warning: overlays, texture and
         // file mods, translations.
         "fair_play" if e.detail["check"] == "mods" => None,
+        // 0.5.8's weapon and health reports that aren't evidence (0.5.9): noted, not a warning.
+        "fair_play" if crate::fair_play::noise(&e.detail).is_some() => None,
         "fair_play" => Some("warn"),
         "witnessed" => Some("warn"),
         "round_settings" if e.detail["during"] == true => Some("warn"),

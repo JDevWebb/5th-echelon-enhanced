@@ -297,6 +297,10 @@ The checks from 0.5.8:
 
 Content unlockers (maps, weapons and DLC unlocked, e.g. SCB Unlocker's `Blacklist_unlock.dll`) are treated as mods and never reported: they have nothing to do with online play. Weapon reports from games older than 0.5.7 are dropped by the server; their weapon check read the wrong objects.
 
+**Weapons** (the cheat switches on a weapon: unlimited ammo, no reload, no spread, full accuracy, infinite penetration): from 0.5.9 only the player's own weapons are read, and the line says whether the switch was on when the weapon was first seen or turned on during the match. 0.5.8 read every character's weapons, and the game marks a gun unlimited in other players' games: every one of its first reports was `m_bUnlimitedAmmo` on someone else's gun (often the same one from most players of a match).
+
+**Not counted:** 0.5.8's weapon reports naming only `m_bUnlimitedAmmo` ("live weapons with a cheat switch on: …"), and its health reports whose rise is too small to be a hit undone (or below 0, co-op's downed state), are listed faint with the reason, and left out of the Fair play pill, the home page's meters and the Sessions page's warnings. They stay in the database: nothing is deleted.
+
 ### Turning it on
 
 The admin UI is served by the coordinator on its own port (127.0.0.2:8701, a loopback address the game server's sandbox can't reach), at a name of its own, and only through Cloudflare.

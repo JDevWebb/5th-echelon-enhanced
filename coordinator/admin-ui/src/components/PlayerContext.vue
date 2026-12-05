@@ -81,7 +81,7 @@ const facts = computed(() => {
     [count('signin_refused'), 'refused sign-in', 'refused sign-ins'],
   ].filter(([n]) => n).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
   out.push(['Last 7 days', trouble.length ? trouble.join(' · ') : 'Nothing went wrong', trouble.length ? 'warn-text' : '']);
-  const fair = (d.fair_play || []).length;
+  const fair = (d.fair_play || []).filter(r => !r.noise).length;
   out.push(['Fair play', fair ? `${fair} kind${fair > 1 ? 's' : ''} of note, 30 days` : 'Nothing noted', fair ? 'warn-text' : '']);
   if (d.network_ban || x.banned_accounts) out.push(['Banned', d.network_ban ? `across the network${d.network_ban.reason ? `: ${d.network_ban.reason}` : ''}` : `${x.banned_accounts} account${x.banned_accounts > 1 ? 's' : ''}`, 'bad-text']);
   if ((d.mutes || []).length) out.push(['Muted', `in ${d.mutes.map(m => m.room).join(', ')}`, 'warn-text']);

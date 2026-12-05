@@ -50,6 +50,7 @@ pub mod chat;
 pub mod clients;
 pub mod content;
 pub mod crashes;
+pub mod fair_play;
 pub mod game_names;
 pub mod hardware;
 mod host_check;
