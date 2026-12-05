@@ -595,18 +595,32 @@ impl Storage {
             // Their game is gone: their time in any match ends (R2).
             self.close_stints(players::Stints::User(user_id), players::StintEnd::Now).await?;
             sqlx::query("DELETE FROM station_urls WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
-            // Their game is gone: it's in nobody's match now, and a match whose host had left
-            // before them, with nobody else in it, ends (see `leave_game_session`).
+            // Their game is gone: it's in nobody's match or party now, as a guest or as a
+            // participant, and a room whose host had left before them, with nobody else in it,
+            // ends (see `leave_game_session`).
+            //
+            // Participants too: a player the server put in a room the game then never got
+            // into (the friend search adds them before answering, `search_sessions_with_participants`)
+            // has no host's game to remove them, and stayed counted after signing out. Cloud's
+            // match 965 (na1, 5 Dec 2026) showed 8/8 with seven in it for over an hour, and
+            // two host migrations carried the signed-out player into the next rooms.
             sqlx::query(
                 "UPDATE game_sessions SET destroyed_at = CURRENT_TIMESTAMP
-                 WHERE destroyed_at IS NULL AND id IN (SELECT game_id FROM guests WHERE user_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.game_id = game_sessions.id)
+                 WHERE destroyed_at IS NULL
+                   AND id IN (SELECT game_id FROM guests WHERE user_id = ?1 UNION SELECT game_id FROM participants WHERE user_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.game_id = game_sessions.id AND p.user_id != ?1)
                    AND NOT EXISTS (SELECT 1 FROM guests gu WHERE gu.game_id = game_sessions.id AND gu.user_id != ?1)",
             )
             .bind(user_id)
             .execute(&self.pool)
             .await?;
             sqlx::query("DELETE FROM guests WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
+            // Only from others' rooms still open: an ended one keeps who was in it, and their own
+            // end just below with them in it, as before.
+            sqlx::query("DELETE FROM participants WHERE user_id = ?1 AND game_id IN (SELECT id FROM game_sessions WHERE destroyed_at IS NULL AND creator_id != ?1)")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
             // Only the sessions still open: one that ended keeps its end (a finished match's length).
             sqlx::query("UPDATE game_sessions SET destroyed_at=CURRENT_TIMESTAMP WHERE creator_id = ? AND destroyed_at IS NULL")
                 .bind(user_id)
@@ -3528,6 +3542,54 @@ pub(crate) mod tests {
         storage.add_guest(game, first, false).unwrap();
         storage.delete_user_session(first).unwrap();
         assert!(storage.session_members(game).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A participant whose game signs out is out of the others' rooms: the friend search adds a
+    /// player to the room before the game joins it, and one whose game never got in (and whom
+    /// the host's game therefore never removes) stayed counted after signing out. Cloud's match
+    /// 965 (na1, 5 Dec 2026): 8/8 with seven in it, nobody let in, the ghost carried along by
+    /// two host migrations.
+    #[test]
+    fn a_signed_out_participant_leaves_the_others_rooms() {
+        let (storage, dir) = temp_storage("ghost-participant");
+        let mut ids = vec![];
+        for name in ["Host", "Ghost", "Guest", "Taker", "Alone"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host, ghost, guest, taker, alone] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let game = storage.create_game_session(host, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, game, vec![], vec![host]).unwrap();
+        storage.add_participants(1, game, vec![], vec![taker]).unwrap();
+        storage.add_guest(game, guest, false).unwrap();
+        // The friend search's add, before a join that never happens.
+        storage.add_participants(1, game, vec![ghost], vec![]).unwrap();
+        assert_eq!(storage.room_seats(game).unwrap(), Some((4, 4)), "full by our count");
+
+        storage.delete_user_session(ghost).unwrap();
+        let (_, participants) = storage.session_members(game).unwrap().expect("still live");
+        assert!(!participants.contains(&ghost), "out of it");
+        assert_eq!(storage.room_seats(game).unwrap(), Some((3, 4)), "a seat free again");
+        assert!(!run(storage.is_in_session(ghost, game)).unwrap().unwrap());
+        // A host migration later takes nobody who's gone along.
+        let (copy, moved) = storage.migrate_game_session(taker, 1, game).unwrap().unwrap();
+        assert!(!moved.contains(&ghost), "not carried into the next room: {moved:?}");
+        assert!(!storage.session_members(copy).unwrap().unwrap().1.contains(&ghost));
+
+        // The last one in a room whose host left before them: it ends with them.
+        let other = storage.create_game_session(host, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, other, vec![], vec![host, alone]).unwrap();
+        assert_eq!(storage.leave_game_session(host, other).unwrap(), Some(false));
+        storage.delete_user_session(alone).unwrap();
+        assert!(storage.session_members(other).unwrap().is_none(), "nobody left: ended");
+
+        // Their own room still ends with them in it, as it always did.
+        let own = storage.create_game_session(alone, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, own, vec![], vec![alone, guest]).unwrap();
+        storage.delete_user_session(alone).unwrap();
+        assert!(storage.session_members(own).unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
