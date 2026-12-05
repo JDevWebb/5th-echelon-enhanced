@@ -21,7 +21,15 @@
 //!   2026, 12 got in and 26 attempts failed, and nothing moved him;
 //! - a **peer** that two different players' games found unreachable over the last [`WITHIN`] is
 //!   moved too (JC4: the game names the peer it couldn't reach, which may be any member of the
-//!   match, not only its host).
+//!   match, not only its host);
+//! - a **direct player** whose game failed to join, or couldn't reach, a player relayed at
+//!   **another relay** is moved at once, the first time ([`cut_off`], 0.5.9). Their game wraps
+//!   packets only for the relays it was told of: its own helper's, and the others' when the
+//!   launcher picked a relay and passed their ranges on. Without them its packets go to the
+//!   other relay unwrapped, and that relay drops them: no join into a player relayed there can
+//!   work (4 Dec 2026: every join into one such host failed, 10 reported over three hours, until
+//!   the rules above moved the joiner: nobody else joined that host, and two reporters move only
+//!   the peer). Only the player themselves is moved, so one report is enough.
 //!
 //! One joiner's failures alone never move a host, and nobody is moved back to direct in their
 //! session (and for a week on the same network, [`crate::relay_moves`]). The caller moves only
@@ -48,6 +56,26 @@ const PAIR_ATTEMPTS: usize = 2;
 const UNREACHABLE_REPORTERS: usize = 2;
 /// The most joins kept (each kind).
 const MAX_KEPT: usize = 20_000;
+/// A player moved for a relay their game can't reach ([`cut_off`]) isn't moved for it again this
+/// soon, even in a new session.
+pub const CUT_OFF_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Where a player's game is registered, as the matchmaking server knows it: with its own NAT
+/// helper (`relay` none) or with a relay elsewhere (its id), and whether it's relayed there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub relay: Option<String>,
+    pub relayed: bool,
+}
+
+/// Whether `player`'s game can't reach `peer` at all: it's direct, the peer is relayed at
+/// another relay than the one it registered with, and it wasn't given the network's relays
+/// (`knows_relays`: its launcher pinged them at its sign-in, which comes with their ranges). A
+/// relay's own players are known to every game registered there (the helper's reply names its
+/// range), so the same relay is fine.
+pub fn cut_off(player: &Place, peer: &Place, knows_relays: bool) -> bool {
+    !player.relayed && peer.relayed && player.relay != peer.relay && !knows_relays
+}
 
 #[derive(Default)]
 pub struct Joins {
@@ -58,6 +86,8 @@ pub struct Joins {
     unreachable: Vec<(Instant, u32, u32)>,
     /// Players moved already (this session of theirs).
     moved: HashSet<u32>,
+    /// When each player was last moved for a relay their game can't reach ([`cut_off`]).
+    cut_off: HashMap<u32, Instant>,
 }
 
 impl Joins {
@@ -66,6 +96,7 @@ impl Joins {
         self.failed.retain(fresh);
         self.worked.retain(fresh);
         self.unreachable.retain(fresh);
+        self.cut_off.retain(|_, at| now.duration_since(*at) < CUT_OFF_EVERY);
         if self.unreachable.len() > MAX_KEPT {
             self.unreachable.drain(..self.unreachable.len() - MAX_KEPT);
         }
@@ -167,6 +198,19 @@ impl Joins {
             return vec![peer];
         }
         vec![]
+    }
+
+    /// `player`'s game failed to join, or couldn't reach, a player relayed at a relay it can't
+    /// reach ([`cut_off`]): the players to move to the relay now (the player, once a session and
+    /// not again within [`CUT_OFF_EVERY`]).
+    pub fn moves_cut_off(&mut self, player: u32, now: Instant) -> Vec<u32> {
+        self.prune(now);
+        if self.moved.contains(&player) || self.cut_off.contains_key(&player) || self.cut_off.len() >= MAX_KEPT {
+            return vec![];
+        }
+        self.moved.insert(player);
+        self.cut_off.insert(player, now);
+        vec![player]
     }
 
     /// `user` signed out: a later session of theirs starts as their connection says.
@@ -320,6 +364,54 @@ mod tests {
         let later = t + WITHIN + Duration::from_secs(60);
         assert!(j.unreachable(7, 6, t).is_empty());
         assert!(j.unreachable(8, 6, later).is_empty(), "the first lapsed");
+    }
+
+    fn here(relayed: bool) -> Place {
+        Place { relay: None, relayed }
+    }
+
+    fn at(relay: &str, relayed: bool) -> Place {
+        Place {
+            relay: Some(relay.into()),
+            relayed,
+        }
+    }
+
+    #[test]
+    fn a_direct_player_is_cut_off_from_a_player_relayed_at_another_relay() {
+        // 3 Dec 2026: direct at the matchmaking server's own helper, the host relayed at another.
+        assert!(cut_off(&here(false), &at("de", true), false));
+        assert!(cut_off(&at("de", false), &here(true), false), "the other way round");
+        assert!(cut_off(&at("de", false), &at("ca", true), false), "two relays elsewhere");
+        assert!(!cut_off(&here(false), &at("de", true), true), "its launcher gave it the relays");
+        assert!(!cut_off(&at("de", false), &at("de", true), false), "the same relay: its range is known");
+        assert!(!cut_off(&here(false), &here(true), false), "the same helper");
+        assert!(!cut_off(&here(true), &at("de", true), false), "relayed already");
+        assert!(!cut_off(&here(false), &at("de", false), false), "a direct peer");
+    }
+
+    #[test]
+    fn a_cut_off_player_is_moved_at_once_and_once() {
+        let mut j = Joins::default();
+        let t = Instant::now();
+        let min = |m: u64| t + Duration::from_secs(m * 60);
+        assert_eq!(j.moves_cut_off(9, t), vec![9], "the first failure");
+        assert!(j.moves_cut_off(9, min(1)).is_empty(), "moved once");
+        j.signed_out(9);
+        assert!(j.moves_cut_off(9, min(5)).is_empty(), "a new session, too soon");
+        assert_eq!(j.moves_cut_off(9, min(11)), vec![9], "a new session, later");
+        assert!(j.moves_cut_off(9, min(30)).is_empty(), "that session's moved");
+    }
+
+    #[test]
+    fn a_player_moved_by_another_rule_isnt_moved_again() {
+        let mut j = Joins::default();
+        let t = Instant::now();
+        j.worked(7, 101, t);
+        j.worked(8, 201, t);
+        assert!(j.failed(9, 101, t, host_of).is_empty());
+        assert_eq!(j.failed(9, 201, t, host_of), vec![9]);
+        assert!(j.moves_cut_off(9, t).is_empty());
     }
 
     #[test]

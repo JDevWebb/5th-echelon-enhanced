@@ -66,6 +66,13 @@ pub fn note_pings<'a>(user_id: u32, pings: impl Iterator<Item = (&'a str, u32)>)
     }
 }
 
+/// Whether `user_id`'s game said at its last sign-in how far it is from the relays: its launcher
+/// gave it the network's relays' ranges then too (launcher/src/start.rs sets the two together).
+pub fn knows_relays(user_id: u32) -> bool {
+    let kept = PINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.as_ref().is_some_and(|map| map.contains_key(&user_id))
+}
+
 /// The day each account's relay pings were last noted as a session event.
 static NOTED_ON: Mutex<Option<HashMap<u32, i64>>> = Mutex::new(None);
 
