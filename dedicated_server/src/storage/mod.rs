@@ -1987,6 +1987,29 @@ impl Storage {
         })?
     }
 
+    /// The other open rooms of the same kind as `session_id` (a match, a party) that `user_id`
+    /// is a participant of without hosting: where the friend search's pre-add of them into
+    /// `session_id` leaves them as well. A player is in one match at a time (a guest's join
+    /// already takes them out of the last, [`Self::add_guest`]); a participant the game never
+    /// removed stayed counted in the room it was added to and never entered (Cloud's match 965,
+    /// 5 Dec 2026: seven players counted as eight).
+    pub fn other_rooms_of_kind(&self, user_id: u32, session_id: u32) -> Result<Vec<u32>> {
+        let kind = attribute_sql(113);
+        let kind_of_this = kind.replace("g.attributes", "t.attributes");
+        run(async {
+            sqlx::query_scalar(&format!(
+                "SELECT g.id FROM game_sessions g JOIN participants p ON p.game_id = g.id
+                 WHERE p.user_id = ?1 AND g.id != ?2 AND g.creator_id != ?1 AND g.destroyed_at IS NULL
+                   AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)"
+            ))
+            .bind(user_id)
+            .bind(session_id)
+            .fetch_all(&self.pool)
+            .await
+        })?
+        .map_err(Into::into)
+    }
+
     /// A player leaves a session (LeaveSession/AbandonSession): they're no longer in it, and
     /// a session nobody is left in ends. Returns whether it ended.
     ///
@@ -3590,6 +3613,32 @@ pub(crate) mod tests {
         storage.add_participants(1, own, vec![], vec![alone, guest]).unwrap();
         storage.delete_user_session(alone).unwrap();
         assert!(storage.session_members(own).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The friend search's pre-add takes the player out of their other matches first (one match
+    /// at a time), not out of a party or a match they host.
+    #[test]
+    fn the_other_rooms_of_a_kind_are_found_for_a_pre_add() {
+        let (storage, dir) = temp_storage("other-rooms");
+        let mut ids = vec![];
+        for name in ["HostA", "HostB", "Mover"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host_a, host_b, mover] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let party_attrs = "113 => 1;3 => 4;4 => 0";
+        let old_match = storage.create_game_session(host_a, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, old_match, vec![mover], vec![host_a]).unwrap();
+        let party = storage.create_game_session(host_a, 1, party_attrs.into()).unwrap();
+        storage.add_participants(1, party, vec![mover], vec![host_a]).unwrap();
+        let own = storage.create_game_session(mover, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, own, vec![], vec![mover]).unwrap();
+        let target = storage.create_game_session(host_b, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, target, vec![], vec![host_b]).unwrap();
+        assert_eq!(storage.other_rooms_of_kind(mover, target).unwrap(), vec![old_match], "not the party, not their own match");
+        assert!(storage.other_rooms_of_kind(host_b, target).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1935,6 +1935,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
                 );
             } else {
                 info!(logger, "Adding {user_id} to invited room {} before answering the search", room.session_id);
+                left_other_rooms(&self.storage, logger, user_id, room.session_id);
                 rmc_err!(
                     self.storage.add_participants(room.session_type, room.session_id, vec![user_id], vec![]),
                     logger,
@@ -2979,6 +2980,29 @@ pub(crate) fn join_never_got_in(storage: &Storage, logger: &Logger, user_id: u32
         note_failed_join(storage, logger, user_id, room, crate::reports::NEVER_GOT_IN, &"add-on", 1);
     }
     Some(room)
+}
+
+/// The player is about to be put into `room` (the friend search's pre-add): out of their other
+/// matches first, as a guest's join does, so a join their game never completes can't leave
+/// them counted in two rooms (Cloud's match 965, 5 Dec 2026). Never a party, nor a room they host.
+fn left_other_rooms(storage: &Storage, logger: &Logger, user_id: u32, room: u32) {
+    for other in storage.other_rooms_of_kind(user_id, room).unwrap_or_default() {
+        let Ok(Some(ended)) = storage.leave_game_session(user_id, other) else { continue };
+        crate::escorts::left(user_id, other);
+        info!(
+            logger,
+            "User {user_id} is going into session {room}: out of session {other}{}",
+            if ended { ", which ends" } else { "" }
+        );
+        crate::session_events::note(
+            crate::session_events::Who::Id(user_id),
+            "leave",
+            serde_json::json!({ "room": other, "how": "moved_on", "ended": ended }),
+        );
+        if ended {
+            crate::session_events::room_ended(other);
+        }
+    }
 }
 
 /// One failed join, as the game reported it (ReportUnsuccessfulJoinSessions) or as its add-on
