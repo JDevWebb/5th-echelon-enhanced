@@ -241,6 +241,10 @@ impl pawns::Watcher for PawnSwitches {
         if let Some(own) = characters.iter().find(|c| self.own(c)) {
             crate::cheat_test::own_seen(own.object, own.object + usize::from(tables.location_at()), own.weapon);
         }
+        // The own character's weapon, for W2 (`weapons::check_switches`), which judges only it.
+        if let Some(weapon) = characters.iter().find(|c| self.own(c)).and_then(|own| own.weapon) {
+            crate::weapons::own_weapon_seen(weapon);
+        }
         // Health, the execute meter and gadgets held (every sample).
         if let Some(own) = characters.iter().find(|c| self.own(c)) {
             for detail in self.held.sample(now.duration_since(self.started).as_secs_f32(), own.object, coop(&state)) {
