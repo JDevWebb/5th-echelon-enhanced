@@ -1154,6 +1154,40 @@ fn tls_config() -> std::io::Result<std::sync::Arc<rustls::ClientConfig>> {
         .map_err(std::io::Error::other)
 }
 
+/// The network's relays as its server offers them (`/api/info`'s `relays`, given by a network's
+/// matchmaking server): each one's address and the range its relayed players' ports come from.
+/// `None` when the server didn't answer; empty when it offers none (a server that isn't a
+/// network's matchmaking server, or one from before 0.5.0). Read apart from the overlay's
+/// refresh: the game needs them with the overlay off too.
+pub(crate) fn offered_relays() -> Option<Vec<(std::net::Ipv4Addr, u16, u16)>> {
+    let api = crate::config::get().and_then(|c| HttpApi::of(&c.api_server))?;
+    let body = http_get(&api, "/api/info").ok()?;
+    Some(relays_in_info(&body))
+}
+
+/// The relays in an `/api/info` answer, as `{"ip": "1.2.3.4", "ports": [40000, 40999], ...}`:
+/// any it can't read are left out (never the whole answer), the rest kept to the first 64.
+fn relays_in_info(body: &[u8]) -> Vec<(std::net::Ipv4Addr, u16, u16)> {
+    let Ok(info) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(relays) = info.get("relays").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    relays
+        .iter()
+        .filter_map(|r| {
+            let ip: std::net::Ipv4Addr = r.get("ip")?.as_str()?.parse().ok()?;
+            let ports = r.get("ports")?.as_array()?;
+            let [first, last] = ports.as_slice() else { return None };
+            let first = u16::try_from(first.as_u64()?).ok()?;
+            let last = u16::try_from(last.as_u64()?).ok()?;
+            (!ip.is_unspecified() && first > 0 && first <= last).then_some((ip, first, last))
+        })
+        .take(64)
+        .collect()
+}
+
 fn http_get(api: &HttpApi, path: &str) -> std::io::Result<Vec<u8>> {
     // Signed in through a relay (0.5.5's SR): the relay's name, its /mm/ passing the request on
     // to the matchmaking server.
@@ -1246,6 +1280,33 @@ mod tests {
         assert_eq!(of("https://play.example.org:8443").tls_port, Some(8443));
         assert_eq!(of("http://192.168.1.20:50051").tls_port, None, "plain HTTP stays on port 80");
         assert_eq!(of("http://[::1]:50051").host, "::1");
+    }
+
+    #[test]
+    fn the_networks_relays_read_from_the_server_info() {
+        use std::net::Ipv4Addr;
+        let read = |json: &str| super::relays_in_info(json.as_bytes());
+        // As a matchmaking server gives them (relays.rs's Relay, serialized).
+        let info = r#"{"name":"x","version":"0.5.9","features":[],"relays":[
+            {"id":"de1","name":"Germany","region":"eu","host":"de1.example","ip":"5.6.7.8","port":21128,"ports":[40000,40999]},
+            {"id":"sg1","name":"","region":"","host":"","ip":"9.8.7.6","port":21128,"ports":[41000,41499]}]}"#;
+        assert_eq!(read(info), [(Ipv4Addr::new(5, 6, 7, 8), 40000, 40999), (Ipv4Addr::new(9, 8, 7, 6), 41000, 41499)]);
+        assert_eq!(read(r#"{"name":"x","version":"0.4.7"}"#), [], "a server offering none, or from before relays");
+        assert_eq!(read("<html>"), [], "not JSON");
+        assert_eq!(read(r#"{"relays":{"ip":"5.6.7.8"}}"#), [], "not a list");
+        // Entries it can't read are left out, the others kept.
+        let mixed = r#"{"relays":[
+            {"ip":"relay.example","ports":[40000,40999]},
+            {"ip":"5.6.7.8","ports":[40999,40000]},
+            {"ip":"5.6.7.8","ports":[0,10]},
+            {"ip":"5.6.7.8","ports":[40000]},
+            {"ip":"5.6.7.8","ports":[40000,70000]},
+            {"ip":"0.0.0.0","ports":[40000,40999]},
+            {"ports":[40000,40999]},
+            {"ip":"1.2.3.4","ports":[40000,40000],"new_field":true}]}"#;
+        assert_eq!(read(mixed), [(Ipv4Addr::new(1, 2, 3, 4), 40000, 40000)]);
+        let many = format!(r#"{{"relays":[{}]}}"#, vec![r#"{"ip":"1.2.3.4","ports":[40000,40999]}"#; 100].join(","));
+        assert_eq!(read(&many).len(), 64, "the first 64");
     }
 
     #[test]
