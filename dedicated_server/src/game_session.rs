@@ -119,6 +119,30 @@ struct Takeover {
     to: u32,
     by: u32,
     at: std::time::Instant,
+    /// Members the new host's game removed from `to` meanwhile ([`removed_while_waiting`]): not
+    /// in it yet, so the removals did nothing, and they don't follow it.
+    removed: Vec<u32>,
+}
+
+/// The most removals one [`Takeover`] remembers (a match's players and then some).
+const MAX_REMOVED_WHILE_WAITING: usize = 32;
+
+/// `by` removed `ids` from `to`, the session its split of a session made while that session's
+/// host was still in it: its game's own migration (Storm) left those members out, and isn't
+/// told that they move along with the takeover later. They're kept out of it then, and their
+/// own split of the old session is theirs (na1 2026-12-04: a member removed this way was moved
+/// in 0.2 s later anyway, then its game, hosting on its own, was refused as the room's host
+/// and fell back to a lobby of its own).
+fn removed_while_waiting(to: u32, by: u32, ids: &[u32]) {
+    let mut waiting = takeovers();
+    let Some(t) = waiting.values_mut().find(|t| t.to == to && t.by == by && t.at.elapsed() < SPLIT_AFTER_LEAVING) else {
+        return;
+    };
+    for &id in ids.iter().filter(|&&id| id != by) {
+        if !t.removed.contains(&id) && t.removed.len() < MAX_REMOVED_WHILE_WAITING {
+            t.removed.push(id);
+        }
+    }
 }
 
 /// The [`Takeover`]s waiting for their host, by the session taken over.
@@ -130,6 +154,12 @@ fn takeovers() -> std::sync::MutexGuard<'static, std::collections::HashMap<u32, 
 /// The session a member's split of `session_id` made while its host was still in it, lately.
 fn taken_over_by(session_id: u32) -> Option<(u32, u32)> {
     takeovers().get(&session_id).filter(|t| t.at.elapsed() < SPLIT_AFTER_LEAVING).map(|t| (t.to, t.by))
+}
+
+/// Whether the new host's game removed `user_id` from the session that took `session_id` over
+/// ([`removed_while_waiting`]).
+fn removed_from_takeover(session_id: u32, user_id: u32) -> bool {
+    takeovers().get(&session_id).is_some_and(|t| t.removed.contains(&user_id))
 }
 
 /// Notes the members of `from` that a host migration moved to `to`: they joined it, and
@@ -307,11 +337,16 @@ fn host_gone(logger: &Logger, storage: &Storage, host: u32, only: Option<u32>) {
         sessions.into_iter().filter_map(|s| waiting.remove(&s).map(|t| (s, t))).collect()
     };
     for (from, t) in due {
-        match storage.move_members(from, t.to, t.by, None) {
+        match storage.move_members(from, t.to, t.by, None, &t.removed) {
             Ok((moved, ended)) => {
+                let left_out = if t.removed.is_empty() {
+                    String::new()
+                } else {
+                    format!("; not those its game removed: {:?}", t.removed)
+                };
                 info!(
                     logger,
-                    "Host {host} is out of session {from}: user {} takes it over as {} (host migration); along: {moved:?}", t.by, t.to
+                    "Host {host} is out of session {from}: user {} takes it over as {} (host migration); along: {moved:?}{left_out}", t.by, t.to
                 );
                 note_host_migrated(from, t.to);
                 carried_over(logger, storage, from, t.to, t.by);
@@ -1741,6 +1776,9 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
             logger,
             "error removing participants"
         )?;
+        // A new host's session waiting for the old host to go: the members it removed don't
+        // follow it then.
+        removed_while_waiting(request.game_session_key.session_id, user_id, &request.participant_ids.0);
         // Only those still in it: the host's game also removes a guest who just left, which
         // isn't the host removing them (their leave is noted already).
         let still_in = |id: u32| members.as_ref().is_none_or(|(_, participants)| participants.contains(&id));
@@ -2072,9 +2110,11 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         // (their game running the migration too): the same new session, not another one.
         // So for one a member took over while its host was still in it: this player's game
         // follows the new host, so it moves along now.
-        if let Some((to, by)) = taken_over_by(key.session_id) {
+        // Not one the new host's game removed from it: that game left them out, so theirs
+        // carries on without it, in a session of its own (the split below).
+        if let Some((to, by)) = taken_over_by(key.session_id).filter(|_| !removed_from_takeover(key.session_id, user_id)) {
             if by != user_id {
-                let (moved, ended) = rmc_err!(self.storage.move_members(key.session_id, to, by, Some(user_id)), logger, "error moving a member along")?;
+                let (moved, ended) = rmc_err!(self.storage.move_members(key.session_id, to, by, Some(user_id), &[]), logger, "error moving a member along")?;
                 let along = !moved.is_empty()
                     || rmc_err!(self.storage.session_members(to), logger, "error reading session members")?.is_some_and(|(_, p)| p.contains(&user_id))
                     || rmc_err!(self.storage.is_guest(to, user_id), logger, "error reading session guests")?;
@@ -2216,6 +2256,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
                         to: session_id,
                         by: user_id,
                         at: now,
+                        removed: Vec::new(),
                     });
                 }
             }
@@ -3338,11 +3379,69 @@ mod tests {
                 to: copy,
                 by: first,
                 at: std::time::Instant::now(),
+                removed: Vec::new(),
             },
         );
         super::host_left_rooms(&logger, &storage, host, &[game]);
         assert_eq!(server.migrated_to(game), Some(copy), "a later split of the old session is answered with the new one");
         assert!(storage.session_members(copy).unwrap().is_some());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A new host's game removes members from its session while the takeover waits for the old
+    /// host (na1 2026-12-04): they stay out when the others follow, and their own split of the old
+    /// session isn't answered by moving them in.
+    #[test]
+    fn members_the_new_host_removed_while_waiting_stay_out() {
+        let (storage, dir) = crate::storage::tests::temp_storage("host-gone-removed");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let mut ids = vec![];
+        for name in ["Host", "Taker", "Dropped", "Along", "Joiner"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host, taker, dropped, along, joiner] = ids[..] else { unreachable!() };
+        // Session ids clear of the other tests' takeovers (a global).
+        for _ in 0..400 {
+            storage.create_game_session(host, 1, "113 => 0".into()).unwrap();
+        }
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 8;4 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![], vec![host, dropped]).unwrap();
+        storage.add_guest(game, along, false).unwrap();
+        storage.add_guest(game, joiner, false).unwrap();
+        let copy = storage.split_game_session(taker, 1, game).unwrap().unwrap();
+        super::takeovers().insert(
+            game,
+            super::Takeover {
+                to: copy,
+                by: taker,
+                at: std::time::Instant::now(),
+                removed: Vec::new(),
+            },
+        );
+        // Its game removes `dropped` (and itself, which is no removal); someone else's removal
+        // from the new session doesn't count.
+        super::removed_while_waiting(copy, taker, &[dropped, taker]);
+        super::removed_while_waiting(copy, along, &[joiner]);
+        assert!(super::removed_from_takeover(game, dropped));
+        assert!(!super::removed_from_takeover(game, taker));
+        assert!(!super::removed_from_takeover(game, joiner));
+
+        super::host_left_rooms(&logger, &storage, host, &[game]);
+        assert_eq!(server.migrated_to(game), Some(copy));
+        let (_, in_copy) = storage.session_members(copy).unwrap().unwrap();
+        assert!(!in_copy.contains(&dropped), "not moved into the session that removed them");
+        assert!(storage.is_guest(copy, along).unwrap() && storage.is_guest(copy, joiner).unwrap(), "the others follow");
+        let (_, in_game) = storage.session_members(game).unwrap().expect("still live: not everyone moved");
+        assert!(in_game.contains(&dropped), "left where they were, for their own split");
+        assert!(super::takeovers().get(&game).is_none(), "the takeover went through");
         std::fs::remove_dir_all(dir).ok();
     }
 

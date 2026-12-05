@@ -743,7 +743,7 @@ impl Storage {
         let Some(new_id) = self.split_game_session(user_id, type_id, session_id)? else {
             return Ok(None);
         };
-        let (moved, _) = self.move_members(session_id, new_id, user_id, None)?;
+        let (moved, _) = self.move_members(session_id, new_id, user_id, None, &[])?;
         info!(self.logger, "host migration of session {session_id}: {user_id} hosts {new_id}, {moved:?} moved along");
         Ok(Some((new_id, moved)))
     }
@@ -783,10 +783,11 @@ impl Storage {
     }
 
     /// Moves the members of `session_id` (participants and guests, as they were) into
-    /// `new_id`, the session `new_host` took it over as: all of them but its old host and
-    /// `new_host`, or only `only` (when it's in it). The old session ends when nobody is left in
-    /// it. Returns who moved, and whether the old session ended.
-    pub fn move_members(&self, session_id: u32, new_id: u32, new_host: u32, only: Option<u32>) -> Result<(Vec<u32>, bool)> {
+    /// `new_id`, the session `new_host` took it over as: all of them but its old host,
+    /// `new_host` and those in `except`, or only `only` (when it's in it and not in `except`).
+    /// The old session ends when nobody is left in it. Returns who moved, and whether the old
+    /// session ended.
+    pub fn move_members(&self, session_id: u32, new_id: u32, new_host: u32, only: Option<u32>, except: &[u32]) -> Result<(Vec<u32>, bool)> {
         run(async {
             let mut tx = self.pool.begin().await?;
             let creator: Option<u32> = sqlx::query_scalar("SELECT creator_id FROM game_sessions WHERE id = ?")
@@ -794,8 +795,10 @@ impl Storage {
                 .fetch_optional(&mut *tx)
                 .await?;
             let creator = creator.unwrap_or(new_host);
-            // Everyone but the two, or (`?4` not NULL) only `only`.
-            let filter = "game_id = ?1 AND user_id NOT IN (?2, ?3) AND (?4 IS NULL OR user_id = ?4)";
+            // Everyone but the two and `except` (numbers, written in as they are), or (`?4` not
+            // NULL) only `only`.
+            let except: String = except.iter().map(|id| format!(", {id}")).collect();
+            let filter = format!("game_id = ?1 AND user_id NOT IN (?2, ?3{except}) AND (?4 IS NULL OR user_id = ?4)");
             let mut moved: Vec<u32> = sqlx::query_scalar(&format!("SELECT user_id FROM participants WHERE {filter} UNION SELECT user_id FROM guests WHERE {filter}"))
                 .bind(session_id)
                 .bind(new_host)
@@ -3613,6 +3616,34 @@ pub(crate) mod tests {
         storage.add_participants(1, own, vec![], vec![alone, guest]).unwrap();
         storage.delete_user_session(alone).unwrap();
         assert!(storage.session_members(own).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A host migration's move leaves out the members it's told to (the new host's game removed
+    /// them), and the old session, with them still in it, doesn't end.
+    #[test]
+    fn a_move_leaves_out_those_excepted() {
+        let (storage, dir) = temp_storage("move-except");
+        let mut ids = vec![];
+        for name in ["Host", "Taker", "Kept", "Moved", "Guest"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host, taker, kept, moved, guest] = ids[..] else { unreachable!() };
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 8;4 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![], vec![host, taker, kept, moved]).unwrap();
+        storage.add_guest(game, guest, false).unwrap();
+        let copy = storage.split_game_session(taker, 1, game).unwrap().unwrap();
+        let (along, ended) = storage.move_members(game, copy, taker, None, &[kept]).unwrap();
+        let mut expected = vec![moved, guest];
+        expected.sort_unstable();
+        assert_eq!(along, expected);
+        assert!(!ended);
+        let (_, in_game) = storage.session_members(game).unwrap().expect("still live");
+        assert!(in_game.contains(&kept) && !in_game.contains(&moved));
+        assert!(!storage.session_members(copy).unwrap().unwrap().1.contains(&kept));
+        // Excepted, even when asked for alone.
+        assert_eq!(storage.move_members(game, copy, taker, Some(kept), &[kept]).unwrap(), (vec![], false));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
