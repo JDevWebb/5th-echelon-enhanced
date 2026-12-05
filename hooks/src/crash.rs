@@ -17,7 +17,9 @@
 //! what each register points to (`Crash registers:`), so a null or freed pointer shows at once;
 //! and the callers found by following the saved frame pointers, with what the game was doing
 //! (`Crash callers:`). A last-chance filter writes `The game is closing on an unhandled
-//! exception` when nothing handled it. When the game starts again, `crash_report` sends the
+//! exception` when nothing handled it. When the game crashes itself on purpose (its memory
+//! allocator found a damaged block: `mov dword [0], 1`), two more lines say what is above the
+//! allocator's own frames: `Crash deeper stack:` and `Crash thread:` (its id and start routine). When the game starts again, `crash_report` sends the
 //! previous run's crashes to the server (`hooks_config::crash_log` reads them).
 
 use std::ffi::c_void;
@@ -31,6 +33,10 @@ use std::sync::OnceLock;
 const MAX_WRITTEN: u32 = 3;
 /// The most code addresses listed from the stack, and how far up it they're looked for.
 const MAX_FRAMES: usize = 10;
+/// When the game crashed itself on purpose ([`deliberate`]), its allocator's own frames fill
+/// the first ten: a line of this many more follows (a line holds 1,024 bytes), so the code
+/// that damaged the heap shows above them.
+const MORE_FRAMES_DELIBERATE: usize = 22;
 const STACK_WORDS: usize = 1024;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -216,7 +222,7 @@ unsafe extern "system" fn handler(pointers: *mut ExceptionPointers) -> i32 {
             line.push(")");
         }
         line.push(". On the stack:");
-        stack(&mut line, esp);
+        stack(&mut line, esp, 0, MAX_FRAMES);
     }
     line.push(". If the game handles it, it carries on.\n");
     append(line.bytes());
@@ -275,6 +281,52 @@ unsafe fn details(context: *const u8) {
     line.push("; the game was: ");
     doing(&mut line);
     append(line.bytes());
+
+    if deliberate(eip) {
+        let mut line = Line::new();
+        timestamp(&mut line);
+        line.push(" ERROR hooks::crash: Crash deeper stack:");
+        stack(&mut line, esp, MAX_FRAMES, MORE_FRAMES_DELIBERATE);
+        append(line.bytes());
+
+        let mut line = Line::new();
+        timestamp(&mut line);
+        let _ = write!(line, " ERROR hooks::crash: Crash thread: thread {} started at ", GetCurrentThreadId());
+        match thread_start() {
+            Some(start) => place(&mut line, start),
+            None => line.push("an unknown place"),
+        }
+        line.push("; the game crashed itself on purpose (its memory allocator found a damaged block)");
+        append(line.bytes());
+    }
+}
+
+/// True when the code at `eip` is the game's own deliberate crash, `mov dword [0], 1`: its
+/// memory allocator's check that a block's header is sound failed, so the damage was done
+/// earlier by other code and the stack's first frames are only the allocator's.
+unsafe fn deliberate(eip: usize) -> bool {
+    const CRASH_ON_PURPOSE: [u8; 10] = [0xc7, 0x05, 0, 0, 0, 0, 1, 0, 0, 0];
+    readable(eip, CRASH_ON_PURPOSE.len()) && std::slice::from_raw_parts(eip as *const u8, CRASH_ON_PURPOSE.len()) == CRASH_ON_PURPOSE
+}
+
+/// Where the crashing thread's own start routine is (what `CreateThread` was given).
+unsafe fn thread_start() -> Option<usize> {
+    const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
+    const CURRENT_THREAD: isize = -2;
+    let mut start = 0usize;
+    let status = NtQueryInformationThread(
+        CURRENT_THREAD,
+        THREAD_QUERY_SET_WIN32_START_ADDRESS,
+        (&mut start as *mut usize).cast(),
+        std::mem::size_of::<usize>() as u32,
+        std::ptr::null_mut(),
+    );
+    (status >= 0 && start != 0).then_some(start)
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationThread(thread: isize, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
 }
 
 /// The callers found by following the saved frame pointers from `ebp`: each frame's return
@@ -369,7 +421,9 @@ unsafe fn place(line: &mut Line, address: usize) {
 }
 
 /// The code addresses found in the stack's words above `esp`: return addresses, mostly.
-unsafe fn stack(line: &mut Line, esp: usize) {
+unsafe fn stack(line: &mut Line, esp: usize, skip: usize, most: usize) {
+    // `skip` code addresses are passed over (the ones a line before has), then up to `most` listed.
+    let mut seen = 0;
     let mut found = 0;
     let mut page_end = 0;
     for i in 0..STACK_WORDS {
@@ -380,10 +434,14 @@ unsafe fn stack(line: &mut Line, esp: usize) {
         }
         let value = std::ptr::read_unaligned(at as *const u32) as usize;
         if is_code(value) {
+            seen += 1;
+            if seen <= skip {
+                continue;
+            }
             line.push(if found == 0 { " " } else { ", " });
             place(line, value);
             found += 1;
-            if found == MAX_FRAMES {
+            if found == most {
                 break;
             }
         }
@@ -828,7 +886,7 @@ unsafe fn where_is(id: u32, which: &str, quiet: std::time::Duration, with_doing:
             let ebp = std::ptr::read_unaligned(context.bytes.as_ptr().add(CONTEXT_EBP).cast::<u32>()) as usize;
             place(&mut line, eip);
             line.push(". On the stack:");
-            stack(&mut line, esp);
+            stack(&mut line, esp, 0, MAX_FRAMES);
             line.push("; callers:");
             if callers(&mut line, ebp, esp) == 0 {
                 line.push(" none by frame pointers");
@@ -851,6 +909,15 @@ unsafe fn where_is(id: u32, which: &str, quiet: std::time::Duration, with_doing:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_own_deliberate_crash_is_known_by_its_code() {
+        let on_purpose: [u8; 10] = [0xc7, 0x05, 0, 0, 0, 0, 1, 0, 0, 0];
+        assert!(unsafe { deliberate(on_purpose.as_ptr() as usize) });
+        let other: [u8; 10] = [0x8b, 0x80, 0x38, 5, 0, 0, 0, 0, 0, 0];
+        assert!(!unsafe { deliberate(other.as_ptr() as usize) });
+        assert!(!unsafe { deliberate(0) });
+    }
 
     #[test]
     fn a_line_keeps_its_end_when_cut() {

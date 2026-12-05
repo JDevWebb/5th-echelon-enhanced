@@ -73,6 +73,10 @@ const ENDED_WITHIN: i64 = 60;
 const EXCEPTION: &str = "hooks::crash: The game hit an exception: ";
 const REGISTERS: &str = "hooks::crash: Crash registers: ";
 const CALLERS: &str = "hooks::crash: Crash callers: ";
+// The game's deliberate crash (its allocator found a damaged block): the frames above the
+// allocator's own, and the thread (0.5.9). Both are added to the crash's `stack`.
+const DEEPER: &str = "hooks::crash: Crash deeper stack: ";
+const THREAD: &str = "hooks::crash: Crash thread: ";
 const UNHANDLED: &str = "hooks::crash: The game is closing on an unhandled exception";
 const FROZE: &str = "hooks::crash: The game froze: no frame for ";
 const CLOSING: &str = "The game is closing";
@@ -140,6 +144,14 @@ fn in_run(lines: &[&str]) -> Vec<Crash> {
                     let (callers, doing) = rest.split_once("; the game was: ").unwrap_or((rest, ""));
                     c.callers = callers.trim().to_string();
                     c.doing = doing.trim().trim_end_matches('.').to_string();
+                }
+            }
+        } else if let Some(rest) = after(line, DEEPER).or_else(|| after(line, THREAD)) {
+            let deeper = line.contains(DEEPER);
+            if let Some(c) = last_exception.and_then(|i| found.get_mut(i)) {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    c.stack = format!("{}; {} {rest}", c.stack, if deeper { "deeper:" } else { "thread:" });
                 }
             }
         } else if line.contains(UNHANDLED) {
@@ -296,6 +308,23 @@ mod tests {
 2026-11-04T21:14:32.094000Z ERROR hooks::crash: The game hit an exception: 0xC0000005 access violation (reading 0x00000538) at Blacklist_DX11_game.exe+0x6f205a. On the stack: Blacklist_DX11_game.exe+0xa94680, Blacklist_DX11_game.exe+0x9881ec. If the game handles it, it carries on.
 2026-11-04T21:14:40.140116Z  WARN      overlay-chat ThreadId(17) hooks::chat: 325: Chat: waiting for messages failed
 ";
+
+    #[test]
+    fn a_deliberate_crash_carries_its_deeper_stack_and_thread() {
+        let log = "\
+2026-12-06T10:00:00.000000Z ERROR hooks::crash: The game hit an exception: 0xC0000005 access violation (writing 0x00000000) at Blacklist_DX11_game.exe+0x21aff6d. On the stack: Blacklist_DX11_game.exe+0x21aff6d. If the game handles it, it carries on.
+2026-12-06T10:00:00.001000Z ERROR hooks::crash: Crash registers: eax=00000000
+2026-12-06T10:00:00.002000Z ERROR hooks::crash: Crash callers: Blacklist_DX11_game.exe+0x1; the game was: in a lobby.
+2026-12-06T10:00:00.003000Z ERROR hooks::crash: Crash deeper stack: Blacklist_DX11_game.exe+0x2, Blacklist_DX11_game.exe+0x3
+2026-12-06T10:00:00.004000Z ERROR hooks::crash: Crash thread: thread 7 started at Blacklist_DX11_game.exe+0x4; the game crashed itself on purpose
+2026-12-06T10:00:00.005000Z ERROR hooks::crash: The game is closing on an unhandled exception
+";
+        let c = crashes(log);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].place, "Blacklist_DX11_game.exe+0x21aff6d");
+        assert!(c[0].stack.contains("; deeper: Blacklist_DX11_game.exe+0x2, Blacklist_DX11_game.exe+0x3"));
+        assert!(c[0].stack.contains("; thread: thread 7 started at Blacklist_DX11_game.exe+0x4;"));
+    }
 
     #[test]
     fn a_crash_from_before_0_5_0_that_ended_the_game() {
