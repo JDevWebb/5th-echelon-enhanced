@@ -6,33 +6,53 @@
 # couldn't reach (JC4), and players' address changes during a sign-in (IP) with the joins and
 # drops around them. Compare a week before and after a release.
 #
+# A failure while the host's own game was going away is no fault of the join: the host timed out
+# (its game dropped or froze), was removed from its room, or handed the match on, within a minute
+# before or after (3-5 Dec 2026: a host's relay traffic stopped and it timed out 40-60 s later).
+# Those are counted on a line of their own and left out of the table's failed %. The host
+# closing its game, or leaving its room, doesn't count: a host whose players can't get in does
+# that itself, to try again.
+#
 #   scripts/join-stats.sh <ssh host> [days, default 7] [database, default /var/lib/5th-echelon/5th-echelon.db]
+#     [seconds around a failure for the host's game going away, default 60]
+#
+# The coordinator's database (/var/lib/5th-echelon-coordinator/coordinator.db) has the same
+# session_events, from every server of the network.
 #
 # Opens the database read-only over SSH (sqlite3 on the server); changes nothing.
 set -euo pipefail
 host=${1:?ssh host of the network matchmaking server}
 days=${2:-7}
 db=${3:-/var/lib/5th-echelon/5th-echelon.db}
+win=${4:-60}
 case $days in *[!0-9]* | '') echo "days must be a number" >&2; exit 2 ;; esac
+case $win in *[!0-9]* | '') echo "seconds must be a number" >&2; exit 2 ;; esac
 
 sql=$(cat <<SQL
 .headers on
 .mode column
-with ev as (
+create temp table ev as
   select e.at, e.name, e.kind, json_extract(e.detail,'\$.host_name') host,
-    case when e.kind='join' then 'ok' else json_extract(e.detail,'\$.code') end res
+    case when e.kind='join' then 'ok' else json_extract(e.detail,'\$.code') end res, 0 going
   from session_events e
   where e.at >= strftime('%s','now','-$days days') and json_extract(e.detail,'\$.room_kind')='match'
     and ((e.kind='join' and coalesce(json_extract(e.detail,'\$.via'),'')<>'migration')
       or (e.kind='join_failed' and json_extract(e.detail,'\$.code') in ('0xb08a1a05','0x00000000')
-          and coalesce(json_extract(e.detail,'\$.own'),0)=0))
-), r as (
+          and coalesce(json_extract(e.detail,'\$.own'),0)=0));
+-- The failures while the host's game was going away: it timed out, was removed from its room, or
+-- handed the match on (joined the next host's room as a member) within \$win s.
+update ev set going=1 where res<>'ok' and exists (
+  select 1 from session_events g where g.name=ev.host and g.at between ev.at-$win and ev.at+$win
+    and ((g.kind='signout' and json_extract(g.detail,'\$.how')='timed_out')
+      or (g.kind='leave' and json_extract(g.detail,'\$.how') in ('removed','timed_out'))
+      or (g.kind='join' and json_extract(g.detail,'\$.via')='migration')));
+with r as (
   select ev.*,
     (select json_extract(n.detail,'\$.relayed')||'@'||coalesce(json_extract(n.detail,'\$.relay'),'-') from session_events n
        where n.name=ev.name and n.kind='nat' and n.at<=ev.at order by n.at desc limit 1) j,
     (select json_extract(n.detail,'\$.relayed')||'@'||coalesce(json_extract(n.detail,'\$.relay'),'-') from session_events n
        where n.name=ev.host and n.kind='nat' and n.at<=ev.at order by n.at desc limit 1) h
-  from ev
+  from ev where going=0
 )
 select case when j is null or h is null then 'unknown'
   when j like '0@%' and h like '0@%' then 'direct -> direct'
@@ -42,6 +62,13 @@ select case when j is null or h is null then 'unknown'
   else 'direct -> relayed' end as "joiner -> host",
   sum(res='ok') as "in", sum(res<>'ok') as failed, round(100.0*sum(res<>'ok')/count(*),1) as "failed %"
 from r group by 1 order by 3 desc;
+.headers off
+.mode list
+select 'Failures while the host''s game was going away (left out above): ' || count(*)
+  || ', into ' || count(distinct host) || ' hosts, of ' || (select count(*) from ev where res<>'ok') || ' failures'
+from ev where going=1;
+.headers on
+.mode column
 .print
 .print Direct hosts most joins failed into:
 with ev as (
@@ -67,15 +94,15 @@ select case when json_extract(detail,'\$.found') then 'found' else 'not found' e
 from session_events where kind='unreachable' and at >= strftime('%s','now','-$days days') group by 1, 2;
 .print
 .print Address changes during a sign-in (0.5.6's IP), by network and outcome:
-select json_extract(detail,'\$.net') as net, json_extract(detail,'\$.outcome') as outcome, sum(count) as changes, count(distinct user_id) as players
+select json_extract(detail,'\$.net') as net, json_extract(detail,'\$.outcome') as outcome, sum(count) as changes, count(distinct name) as players
 from session_events where kind='address_change' and at >= strftime('%s','now','-$days days') group by 1, 2 order by 3 desc;
 .print
 .print Failed joins, relay drops and removals within a minute of an address change:
-select e.kind || coalesce(' ' || json_extract(e.detail,'\$.how'),'') as what, count(*) as events, count(distinct e.user_id) as players
+select e.kind || coalesce(' ' || json_extract(e.detail,'\$.how'),'') as what, count(*) as events, count(distinct e.name) as players
 from session_events e
 where e.at >= strftime('%s','now','-$days days')
   and (e.kind in ('join_failed','relay_drop') or (e.kind='leave' and json_extract(e.detail,'\$.how') in ('removed','timed_out')))
-  and exists (select 1 from session_events a where a.kind='address_change' and a.user_id=e.user_id and e.at between a.at-60 and a.last_at+60)
+  and exists (select 1 from session_events a where a.kind='address_change' and a.name=e.name and e.at between a.at-60 and a.last_at+60)
 group by 1 order by 2 desc;
 SQL
 )
