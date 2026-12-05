@@ -291,7 +291,7 @@ The checks from 0.5.8:
 - **Ammo held:** the player's weapon kept the same ammo across 15 shots with nothing refilling it. This catches trainers that write values instead of code.
 - **Teleporting:** the player's own character jumped more than 1,500 game units between two samples (a tenth of a second; running covers about 65) and stayed there. Respawns, new characters and snap-backs aren't counted. A mission may move you once, so it's reported from the second jump in a match.
 - **Value held:** health, the execute meter or gadgets kept by a tool:
-  - **health** put back up right after a hit, three times in a match: the game keeps the health a hit left, and regen waits seconds;
+  - **health** put back up right after a hit, three times in a match: the game keeps the health a hit left, and regen waits seconds. From 0.5.9 only a hit of at least a tenth of the health (and 5 points) with nine tenths of it back within half a second counts, and never below 0 (co-op's downed state): 0.5.8 counted any rise, and its reports were the game's own rises of a few points (the line has no "from");
   - **the execute meter** still full after two executes that use it up;
   - **gadgets** replaced by a new one of the same kind within half a second of being used, three times; or a gadget group listing the same item twice.
 
