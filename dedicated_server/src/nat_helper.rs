@@ -1551,6 +1551,15 @@ pub fn registration(name: &str) -> Option<Option<bool>> {
     }
 }
 
+/// Where `name`'s game is registered (this helper, or a relay elsewhere) and whether it's relayed
+/// there, if it's registered anywhere.
+pub fn place(name: &str) -> Option<crate::join_fallback::Place> {
+    use crate::join_fallback::Place;
+    local_place(name)
+        .map(|(_, relayed)| Place { relay: None, relayed })
+        .or_else(|| crate::relays::remote_entry(name).map(|(relay, _, relayed, _)| Place { relay: Some(relay), relayed }))
+}
+
 /// Who advertises `address` (their game's public or relay address), here or at another relay of
 /// the network: their account id, if their game is signed in here (JC4).
 pub fn who_advertises(address: SocketAddrV4) -> Option<u32> {

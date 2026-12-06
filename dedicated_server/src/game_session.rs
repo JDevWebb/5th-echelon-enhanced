@@ -3048,6 +3048,13 @@ pub(crate) fn note_failed_join(storage: &Storage, logger: &Logger, user_id: u32,
         for user in moves {
             move_to_relay(storage, logger, user, "failed_joins");
         }
+        // A join into a player relayed at a relay the joiner's game doesn't know can't work:
+        // moved at the first one.
+        if matches!(join.outcome, crate::reports::JoinOutcome::Failed) {
+            if let Ok(Some((host, _, _))) = storage.room_of_failed_join(join.room) {
+                move_if_cut_off(storage, logger, user_id, host);
+            }
+        }
     }
     warn!(
         logger,
@@ -3065,6 +3072,31 @@ pub(crate) fn note_failed_join(storage: &Storage, logger: &Logger, user_id: u32,
         },
         join.reported_room.map(|r| format!(" (the game said session {r})")).unwrap_or_default()
     );
+}
+
+/// Moves `player` to the relay at once if their game can't reach `peer` at all: direct, with
+/// `peer` relayed at a relay their game doesn't know ([`crate::join_fallback::cut_off`]).
+pub(crate) fn move_if_cut_off(storage: &Storage, logger: &Logger, player: u32, peer: u32) {
+    if player == peer {
+        return;
+    }
+    let name = |id| storage.find_username_by_user_id(id).ok().flatten();
+    let (Some(me), Some(them)) = (name(player), name(peer)) else { return };
+    let (Some(mine), Some(theirs)) = (crate::nat_helper::place(&me), crate::nat_helper::place(&them)) else {
+        return;
+    };
+    if !crate::join_fallback::cut_off(&mine, &theirs, crate::far_rooms::knows_relays(player)) {
+        return;
+    }
+    let moves = crate::join_fallback::joins().moves_cut_off(player, std::time::Instant::now());
+    for moved in moves {
+        info!(
+            logger,
+            "{me}'s game can't reach {them}, relayed at {}, as it doesn't know that relay",
+            theirs.relay.as_deref().unwrap_or("this server")
+        );
+        move_to_relay(storage, logger, moved, "failed_joins");
+    }
 }
 
 /// Moves `user` to the relay (J2), if they're a direct player: their relay relays them from

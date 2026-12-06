@@ -597,6 +597,34 @@ fn relay_ping(text: &str) -> Option<(String, u32)> {
     Some((id.to_string(), ms.parse().ok()?)).filter(|(id, _)| !id.is_empty())
 }
 
+/// When the server's list of relays is asked for, from the game's start, until it answers.
+const RELAYS_ASKED_AT: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(90),
+    Duration::from_secs(300),
+];
+
+/// The network's relays from the server (its `/api/info`), when the launcher gave none: set once
+/// it answers (an older server, or one that isn't a network's matchmaking server, offers none:
+/// nothing changes). A few tries, far apart: never a loop at the server.
+fn relays_from_server() {
+    let started = Instant::now();
+    for at in RELAYS_ASKED_AT {
+        std::thread::sleep(at.saturating_sub(started.elapsed()));
+        let Some(relays) = crate::community::offered_relays() else {
+            continue;
+        };
+        if !relays.is_empty() {
+            info!("NAT: {} relays on the network (from the server); players at them are reached through ours", relays.len());
+            let _ = NETWORK_RELAYS.set(relays);
+        }
+        return;
+    }
+    warn!("NAT: the server's list of relays never came; players relayed elsewhere may be out of reach");
+}
+
 /// "IP:first-last" as a relay's range.
 fn relay_range(text: &str) -> Option<(Ipv4Addr, u16, u16)> {
     let (ip, ports) = text.split_once(':')?;
@@ -1755,7 +1783,13 @@ pub unsafe fn init_hooks(config: &Config, addr: &Addresses) {
     let pings: Vec<(String, u32)> = config.networking.relay_pings.iter().filter_map(|p| relay_ping(p)).take(64).collect();
     let _ = RELAY_PINGS.set(pings);
     let relays: Vec<_> = config.networking.relays.iter().filter_map(|r| relay_range(r)).take(64).collect();
-    if !relays.is_empty() {
+    if relays.is_empty() {
+        // None from the launcher (it picked no relay: none answered its pings, it couldn't get
+        // the list, or the game started without it): the server's own list, else a player
+        // relayed at another relay than this game's helper gets this game's packets unwrapped,
+        // and that relay drops them (a direct player failing every join into such hosts, 4 Dec).
+        let _ = std::thread::Builder::new().name("fe-relays".into()).spawn(relays_from_server);
+    } else {
         info!("NAT: {} relays on the network; players at them are reached through ours", relays.len());
         let _ = NETWORK_RELAYS.set(relays);
     }

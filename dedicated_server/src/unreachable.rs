@@ -7,7 +7,8 @@
 //! names the peer: its addresses as the game holds them. The server finds who advertises that
 //! address (at its own helper or another relay), notes it (the `unreachable` session event), and
 //! moves a direct player two others' games couldn't reach to the relay (J2,
-//! [`crate::join_fallback::Joins::unreachable`]).
+//! [`crate::join_fallback::Joins::unreachable`]), and a direct reporter whose game can't know the
+//! relay that peer is at ([`crate::join_fallback::cut_off`]).
 
 use std::net::Ipv4Addr;
 use std::net::SocketAddrV4;
@@ -103,6 +104,8 @@ pub fn reported(storage: &Storage, logger: &Logger, reporter: u32, peers: &[Peer
         for moved in moves {
             crate::game_session::move_to_relay(storage, logger, moved, "unreachable_peer");
         }
+        // The reporter too, at once, when its game can't know the relay the peer is at.
+        crate::game_session::move_if_cut_off(storage, logger, reporter, user);
     }
 }
 
