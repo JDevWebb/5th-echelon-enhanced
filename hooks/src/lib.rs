@@ -62,6 +62,7 @@ mod find_text;
 mod fix_stats;
 mod follow_unblock;
 mod fusion_fix_first;
+mod game_data;
 mod game_state;
 mod gear_list_fix;
 mod gpu;

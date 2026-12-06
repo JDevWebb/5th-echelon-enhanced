@@ -48,6 +48,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -96,6 +97,13 @@ static UNSERVED: AtomicU32 = AtomicU32::new(0);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 /// Files the current UMD doesn't list, found (a size, or a reader) in the UMDs that have them.
 static OPENED: AtomicU32 = AtomicU32::new(0);
+/// Whether the reader's slots are this fix's (then `game_data` is called from [`serialize`]).
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this fix went in (owns the linear reader's `Serialize`).
+pub fn installed() -> bool {
+    INSTALLED.load(Ordering::Relaxed)
+}
 /// The file manager the reads went through (the game has one), for [`slots_now`].
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
 /// Reads logged in full; after these only the counts.
@@ -262,8 +270,16 @@ unsafe fn look(this: *mut u8) -> Option<Read> {
     })
 }
 
-/// `Serialize(dst, n)` in place of the game's (vtable slot 3).
+/// `Serialize(dst, n)` in place of the game's (vtable slot 3): the read, then the game data
+/// options' look at it (`game_data`, which owns no slot of its own while this is in).
 unsafe extern "thiscall" fn serialize(this: *mut u8, dst: *mut u8, n: i32) {
+    let pos = std::ptr::read_unaligned((this as usize + R_POS) as *const i32);
+    read(this, dst, n);
+    crate::game_data::after_read(this, pos, dst, n);
+}
+
+/// The read: the game's, or from the UMD files when its sequence can't serve it.
+unsafe fn read(this: *mut u8, dst: *mut u8, n: i32) {
     let original: SerializeFn = std::mem::transmute(SERIALIZE.load(Ordering::Relaxed));
     let read = if n > 0 && !dst.is_null() { look(this) } else { None };
     let Some(read) = read.filter(|r| r.miss.is_some()) else {
@@ -778,6 +794,7 @@ pub unsafe fn serve_reads_off_the_sequence() {
             return;
         }
     }
+    INSTALLED.store(true, Ordering::Relaxed);
     crate::fix_stats::installed("umd-read-fix", &[&SERVED, &OPENED]);
     info!(
         "umd-read-fix: linear package reads (vtable {:#010x}, sync {:#010x}) now take what their UMD read sequence can't serve from the UMD files",

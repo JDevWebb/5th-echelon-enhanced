@@ -478,6 +478,15 @@ pub struct Config {
     /// edges is only ever manual. Off by default. See `hooks::autoclimb`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_autoclimb: bool,
+    /// Opt-in: the Spies vs Mercs mercs' holographic sight draws the red dot's sight model and
+    /// the red dot the holographic's (the holographic's own is blurry and close to the face).
+    /// Off by default. See `hooks::game_data`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holo_sight_fix: bool,
+    /// Opt-in: a Spies vs Mercs spy drops their EMP (escape bomb) with one press of the whistle
+    /// key, as well as the game's double tap. Off by default. See `hooks::game_data`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quick_drop_emp: bool,
     /// Turns off the fixes for the game's own crashes and hangs (hooks' `scheme_pool_fix`, `particle_fix`, `storm_fix`,
     /// `voice_device_fix`, `tagging_device_fix`, `perception_fix`, `gear_list_fix`, `disruption_fix`, `umd_read_fix`, `load_order_fix`, `migration_fix`), which are on otherwise. Not shown in the launcher: for ruling them out when something goes wrong.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

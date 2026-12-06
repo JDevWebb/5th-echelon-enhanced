@@ -869,6 +869,11 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
         crate::migration_fix::end_stuck_migrations();
     }
 
+    // Game options that edit the game's config text as it's read (game_data.rs): after the crash
+    // fixes, so umd_read_fix, when in, already owns the reader's Serialize and calls them.
+    #[cfg(not(feature = "patch-free"))]
+    crate::game_data::install(config.holo_sight_fix, config.quick_drop_emp, crate::umd_read_fix::installed());
+
     // Beta features (Settings › Beta features), each off unless turned on. Said in the log
     // (and so in the server's diagnostics, as a warning) so a report shows them.
     if !config.beta.is_off() {

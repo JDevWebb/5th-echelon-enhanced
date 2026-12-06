@@ -19,6 +19,7 @@ const FIXES: &[&str] = &[
     "hooks::mouse_turn_fix",
     "hooks::mouse_fix",
     "hooks::autoclimb",
+    "hooks::game_data",
 ];
 /// The overlay: whether it started, and on DirectX 11 which test device it needed (hudhook's
 /// own line when the first was refused).
