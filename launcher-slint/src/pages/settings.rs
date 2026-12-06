@@ -631,6 +631,17 @@ impl SettingsPage {
                 .sub("The game climbs and vaults over edges by itself when you sprint into them. This turns that off, so climbing is only ever manual. Takes effect the next time the game starts."),
         );
         r.add_if(running, || note("Close the game to change automatic climbing."));
+        r.add(
+            switch("holo_sight_fix", "Holographic sight fix (Spies vs Mercs mercs)", bo(g, "holo_sight_fix"))
+                .enabled(!running)
+                .sub("The mercs' holographic sight is blurry and sits close to your face. This gives it the red dot's sight model, and the red dot the holographic's. Only the look changes. Takes effect the next time the game starts."),
+        );
+        r.add(
+            switch("quick_drop_emp", "Quick-drop EMP on the whistle key (Spies vs Mercs spies)", bo(g, "quick_drop_emp"))
+                .enabled(!running)
+                .sub("A spy drops their EMP with one press of the whistle key, as well as the game's double tap. Your key bindings stay as they are. Takes effect the next time the game starts."),
+        );
+        r.add_if(running, || note("Close the game to change the sight and EMP options."));
         let chat: Vec<(String, String)> = [("all", "Everyone"), ("team", "Team only"), ("off", "Off")]
             .iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))

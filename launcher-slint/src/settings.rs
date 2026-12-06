@@ -84,6 +84,8 @@ pub struct GameView {
     brightness: u8,
     brightness_range: (u8, u8),
     disable_autoclimb: bool,
+    holo_sight_fix: bool,
+    quick_drop_emp: bool,
     in_match_chat: &'static str,
     log_level: &'static str,
     log_levels: Vec<&'static str>,
@@ -234,6 +236,8 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             brightness: g.cfg.brightness,
             brightness_range: (setup::gamma::MIN_BRIGHTNESS, setup::gamma::MAX_BRIGHTNESS),
             disable_autoclimb: h.disable_autoclimb,
+            holo_sight_fix: h.holo_sight_fix,
+            quick_drop_emp: h.quick_drop_emp,
             in_match_chat: match h.in_match_chat {
                 hooks_config::InMatchChat::All => "all",
                 hooks_config::InMatchChat::Team => "team",
@@ -440,6 +444,14 @@ pub fn set(app: tauri::AppHandle, state: tauri::State<Launcher>, key: String, va
         "disable_autoclimb" => {
             let on = b()?;
             game.update(notices, |c| c.hook_config.disable_autoclimb = on);
+        }
+        "holo_sight_fix" => {
+            let on = b()?;
+            game.update(notices, |c| c.hook_config.holo_sight_fix = on);
+        }
+        "quick_drop_emp" => {
+            let on = b()?;
+            game.update(notices, |c| c.hook_config.quick_drop_emp = on);
         }
         "in_match_chat" => {
             let chosen = match value.as_str() {

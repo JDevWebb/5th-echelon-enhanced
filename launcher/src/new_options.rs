@@ -124,6 +124,22 @@ pub const OPTIONS: &[NewOption] = &[
         }),
         blocked: |_| None,
     },
+    NewOption {
+        id: "holo-sight-fix",
+        title: "Holographic sight fix (Spies vs Mercs mercs)",
+        text: "The mercs' holographic sight is blurry and sits close to your face. This gives it the red dot's sight model, and the red dot the holographic's, so pick the red dot for the old holographic look. Only the look changes.",
+        recommended: false,
+        setting: Setting::Hook(|c, on| c.holo_sight_fix = on),
+        blocked: |_| None,
+    },
+    NewOption {
+        id: "quick-drop-emp",
+        title: "Quick-drop EMP on the whistle key (Spies vs Mercs spies)",
+        text: "A spy drops their EMP with one press of the whistle key (Z unless you changed it), as well as the game's double tap. Your key bindings stay as they are.",
+        recommended: false,
+        setting: Setting::Hook(|c, on| c.quick_drop_emp = on),
+        blocked: |_| None,
+    },
 ];
 
 /// Shown for the mouse option while Fusion Fix removes the acceleration itself (here and in
