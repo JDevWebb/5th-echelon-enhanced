@@ -87,6 +87,35 @@ fn is_at(img: &Image, va: usize, sig: &str) -> bool {
     code.iter().zip(&sig).enumerate().all(|(i, (b, s))| (hooked && i < HOOK_JMP) || s.is_none_or(|s| s == *b))
 }
 
+/// The linear reader's vtable and its `Serialize` only (`(vtable, serialize)`), by the three
+/// slots' signatures and the vtable holding them: for a hook on `Serialize` alone (the hooks'
+/// `game_data`) when `umd_read_fix` isn't in, so the sync may already be patched (load_order_fix
+/// patches two reads in it, which [`locate`] would then refuse).
+pub fn locate_reader(img: &Image) -> Result<(usize, usize), String> {
+    let serialize = find(img, "the linear reader's Serialize", SERIALIZE)?;
+    let sync_only = find(img, "the linear reader's sync", SYNC_ONLY)?;
+    let precache = find(img, "the linear reader's Precache", PRECACHE)?;
+    let vtable = reader_vtable(img, serialize, sync_only, precache)?;
+    Ok((vtable, serialize))
+}
+
+/// The one vtable with Serialize and the sync slot next to each other and Precache 19 slots on.
+fn reader_vtable(img: &Image, serialize: usize, sync_only: usize, precache: usize) -> Result<usize, String> {
+    let mut found = Vec::new();
+    let rdata = img.rdata_range();
+    let mut at = rdata.start;
+    while at + 4 * (SLOT_PRECACHE + 1) <= rdata.end {
+        if img.u32(at) == Some(serialize) && img.u32(at + 4) == Some(sync_only) && img.u32(at + 4 * (SLOT_PRECACHE - SLOT_SERIALIZE)) == Some(precache) {
+            found.push(at - 4 * SLOT_SERIALIZE);
+        }
+        at += 4;
+    }
+    let [vtable] = found[..] else {
+        return Err(format!("the linear reader's vtable found {} times, not once", found.len()));
+    };
+    Ok(vtable)
+}
+
 pub fn locate(img: &Image) -> Result<Site, String> {
     let serialize = find(img, "the linear reader's Serialize", SERIALIZE)?;
     let sync_only = find(img, "the linear reader's sync", SYNC_ONLY)?;
@@ -112,19 +141,7 @@ pub fn locate(img: &Image) -> Result<Site, String> {
             return Err(format!("the switch {at:#010x} isn't the game's data"));
         }
     }
-    // The vtable: Serialize and the sync slot next to each other, Precache 19 slots on.
-    let mut found = Vec::new();
-    let rdata = img.rdata_range();
-    let mut at = rdata.start;
-    while at + 4 * (SLOT_PRECACHE + 1) <= rdata.end {
-        if img.u32(at) == Some(serialize) && img.u32(at + 4) == Some(sync_only) && img.u32(at + 4 * (SLOT_PRECACHE - SLOT_SERIALIZE)) == Some(precache) {
-            found.push(at - 4 * SLOT_SERIALIZE);
-        }
-        at += 4;
-    }
-    let [vtable] = found[..] else {
-        return Err(format!("the linear reader's vtable found {} times, not once", found.len()));
-    };
+    let vtable = reader_vtable(img, serialize, sync_only, precache)?;
     Ok(Site {
         vtable,
         serialize,

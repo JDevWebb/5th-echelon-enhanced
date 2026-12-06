@@ -35,6 +35,16 @@ pub struct Release {
 /// Newest first. A release with nothing a player would notice has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.5.9",
+        thanks: &[],
+        new: &[Item {
+            title: "Two new game options",
+            text: "A holographic sight fix for Spies vs Mercs mercs (the red dot's sharper sight model on the holographic sight), and a quick-drop of the spy's EMP on the whistle key. Both are off until you choose: you're asked when this update starts, and Settings › Game changes them any time.",
+            community: false,
+        }],
+        fixed: &[],
+    },
+    Release {
         version: "0.5.8",
         thanks: &["Iceman", "Major"],
         new: &[
