@@ -199,25 +199,23 @@ pub unsafe fn install(holo_sight_fix: bool, quick_drop_emp: bool, umd_read_fix_i
             warn!("game-data: the game's sections weren't found -> off");
             return;
         };
-        let site = match umd_read::locate(&image) {
-            Ok(site) => site,
+        // The reader alone: load_order_fix may have patched the sync already.
+        let (vtable, game_serialize) = match umd_read::locate_reader(&image) {
+            Ok(found) => found,
             Err(what) => {
                 warn!("game-data: {what} -> off (unknown build?)");
                 return;
             }
         };
-        ORIGINAL.store(site.serialize, Ordering::Relaxed);
+        ORIGINAL.store(game_serialize, Ordering::Relaxed);
         ON.store(true, Ordering::Relaxed);
-        if !crate::writemem(site.slot(umd_read::SLOT_SERIALIZE) as *mut u8, &(serialize as SerializeFn as usize as u32).to_le_bytes()) {
+        let slot = vtable + 4 * umd_read::SLOT_SERIALIZE;
+        if !crate::writemem(slot as *mut u8, &(serialize as SerializeFn as usize as u32).to_le_bytes()) {
             ON.store(false, Ordering::Relaxed);
             warn!("game-data: the reader's vtable couldn't be written -> off");
             return;
         }
-        info!(
-            "game-data: {} edited as the linear reader (vtable {:#010x}) hands the text over",
-            on.join(", "),
-            site.vtable
-        );
+        info!("game-data: {} edited as the linear reader (vtable {:#010x}) hands the text over", on.join(", "), vtable);
     }
 
     // What happened, once the game has read its startup files.
