@@ -197,24 +197,25 @@
           </section>
           <section class="panel">
             <header><h2>What their game reported</h2><span class="small muted">the add-on's own checks, the last 30 days; report only</span></header>
-            <div v-if="!reports.length" class="empty">Nothing reported.</div>
+            <div v-if="!allReports.length" class="empty">Nothing reported.</div>
             <div v-else class="table-wrap">
               <table>
                 <thead><tr><th>Last</th><th>Check</th><th>Found</th><th>Times</th></tr></thead>
                 <tbody>
-                  <tr v-for="(r, i) in reports" :key="i">
+                  <tr v-for="(r, i) in allReports" :key="i" :class="{ faint: r.noise }">
                     <td class="nowrap">{{ fmt.when(r.last) }}<div v-if="r.times > 1" class="small faint">first {{ fmt.when(r.first) }}</div></td>
                     <td class="nowrap">{{ checkName(r.check) }}<div v-if="r.with_others" class="small"><span class="pill warn">{{ r.with_others === r.times ? 'in a match with others' : `${r.with_others} of ${r.times} in a match with others` }}</span></div><div v-if="r.wine" class="small faint">under Wine or Proton</div></td>
                     <td class="found">
                       <span v-if="expanded.has(i) || (r.detail || '').length <= CLIP">{{ r.detail }}</span>
                       <span v-else>{{ r.detail.slice(0, CLIP) }}… <button type="button" class="link" @click="expanded.add(i)">show all</button></span>
+                      <div v-if="r.noise" class="small faint">Not counted: {{ r.noise }}</div>
                     </td>
                     <td class="num">{{ r.times }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <p v-if="reports.some(r => r.wine)" class="small muted">Wine and Proton change some of the game's code and clocks themselves: weigh their reports so.</p>
+            <p v-if="allReports.some(r => r.wine)" class="small muted">Wine and Proton change some of the game's code and clocks themselves: weigh their reports so.</p>
             <p v-if="reports.length" class="small muted">Reports from a match with other players come first: cheating alone (single-player co-op) hurts no one; in a match with others it does.</p>
           </section>
         </template>
@@ -356,8 +357,10 @@ const flagsOf = outcome => (d.value?.hardware?.matches || []).filter(m => outcom
 const evasions = computed(() => flagsOf(['evasion']));
 const hwMatches = computed(() => flagsOf(['ban', 'flag']));
 const flags = computed(() => [...evasions.value, ...hwMatches.value, ...(d.value?.hardware?.vm ? ['vm'] : [])]);
-// The add-on's own reports (fair_play session events), folded by the coordinator.
-const reports = computed(() => d.value?.fair_play || []);
+// The add-on's own reports (fair_play session events), folded by the coordinator. Those it marks
+// as noise (0.5.8's weapon and health checks) are listed, not counted.
+const allReports = computed(() => d.value?.fair_play || []);
+const reports = computed(() => allReports.value.filter(r => !r.noise));
 const reportTimes = computed(() => reports.value.reduce((n, r) => n + (r.times || 1), 0));
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const sharedReports = computed(() => reports.value.reduce((n, r) => n + (r.with_others || 0), 0));

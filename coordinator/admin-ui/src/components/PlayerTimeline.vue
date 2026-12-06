@@ -97,7 +97,8 @@ function say(e, me) {
     case 'invite_delivered': return { title: `${d.requested ? 'Asked to join' : 'Got an invite from'} ${d.from || 'someone'}`, detail: '', tone: '' };
     case 'join-request': return { title: `Asked to join ${d.host || 'a host'}`, detail: d.via || '', tone: '' };
     case 'queue': return { title: 'Waiting for a full match', detail: [d.place != null ? `place ${d.place}` : '', d.told, d.refused, d.left ? 'left the line' : ''].filter(Boolean).join(' · '), tone: '' };
-    case 'fair_play': return { title: `Fair play: ${d.check || 'a check'}`, detail: d.detail || '', tone: 'warn' };
+    // e.noise: not evidence (0.5.8's weapon and health checks), so not a warning.
+    case 'fair_play': return { title: `Fair play: ${d.check || 'a check'}${e.noise ? ' (not counted)' : ''}`, detail: d.detail || '', tone: e.noise ? '' : 'warn' };
     case 'player_report': return { title: 'Reported a player', detail: d.reported ? `${d.reported}${d.reason ? `: ${d.reason}` : ''}` : '', tone: 'warn' };
     case 'log_sent': return { title: 'Sent their game\'s log', detail: '', tone: '', link: d.report ? { to: `/reports/${d.report}`, text: 'Open the report →' } : null };
     case 'recording': return {

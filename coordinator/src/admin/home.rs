@@ -95,6 +95,30 @@ fn like(text: &str) -> String {
     format!("%{}%", text.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))
 }
 
+/// The fair-play meters from the day's events (detail, count, player's name): reports and players
+/// per check, most first, leaving out what isn't evidence ([`crate::fair_play::noise`]).
+fn fair_play_meters(rows: Vec<(String, i64, Option<String>)>) -> Vec<(String, i64, i64)> {
+    let mut by_check: std::collections::BTreeMap<String, (i64, std::collections::HashSet<Option<String>>)> = std::collections::BTreeMap::new();
+    for (detail, count, name) in rows {
+        let d: Value = serde_json::from_str(&detail).unwrap_or_default();
+        if crate::fair_play::noise(&d).is_some() {
+            continue;
+        }
+        let check = d["check"].as_str().unwrap_or("?").to_string();
+        let entry = by_check.entry(check).or_default();
+        entry.0 += count;
+        if name.is_some() {
+            entry.1.insert(name);
+        }
+    }
+    let mut out: Vec<(String, i64, i64)> = by_check
+        .into_iter()
+        .map(|(check, (n, players))| (check, n, i64::try_from(players.len()).unwrap_or(i64::MAX)))
+        .collect();
+    out.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
+    out
+}
+
 impl Coordinator {
     /// Home's numbers for the last `days` days to `now` (see the module's notes).
     pub(crate) async fn home(&self, days: i64, now: i64) -> sqlx::Result<Value> {
@@ -152,16 +176,17 @@ impl Coordinator {
             })
             .collect();
 
-        // The last 24 hours (mods loaded with the game left out: not evidence).
+        // The last 24 hours (mods loaded with the game left out, and 0.5.8's weapon and health
+        // noise: not evidence).
         let day_ago = now - 86_400;
-        let fair_play: Vec<(String, i64, i64)> = sqlx::query_as(
-            "SELECT COALESCE(json_extract(detail, '$.check'), '?') AS c, COALESCE(SUM(count), 0), COUNT(DISTINCT name)
-               FROM session_events WHERE kind = 'fair_play' AND at >= ?
-                 AND COALESCE(json_extract(detail, '$.check'), '') != 'mods' GROUP BY c ORDER BY 2 DESC",
+        let fair_play_rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+            "SELECT detail, count, name FROM session_events WHERE kind = 'fair_play' AND at >= ?
+                 AND COALESCE(json_extract(detail, '$.check'), '') != 'mods'",
         )
         .bind(day_ago)
         .fetch_all(&self.pool)
         .await?;
+        let fair_play = fair_play_meters(fair_play_rows);
         let crash_places: Vec<(String, i64, i64, String)> = sqlx::query_as(&format!(
             "SELECT COALESCE(json_extract(detail, '$.place'), '?') AS p, COALESCE(SUM(count), 0), COUNT(DISTINCT name),
                     COALESCE(group_concat(DISTINCT name), '')
@@ -267,5 +292,25 @@ impl Coordinator {
                 .map(|(place, n, players, last)| json!({ "place": place, "count": n, "players": players, "last": last }))
                 .collect::<Vec<_>>(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fair_play_meters_leave_noise_out() {
+        let row = |check: &str, detail: &str, name: &str| (json!({ "check": check, "detail": detail }).to_string(), 1, Some(name.to_string()));
+        let gun = "live weapons with a cheat switch on: m_bUnlimitedAmmo on 1 weapon (ADV_Merc_LMG_U100)";
+        let meters = fair_play_meters(vec![
+            row("weapon", gun, "A"),
+            row("weapon", gun, "B"),
+            row("held", "health put back up right after a hit, 3 times this match (now 35, the hit left 34)", "A"),
+            row("tools", "known cheat tools running with the game: Cheat Engine", "C"),
+            row("tools", "known cheat tools running with the game: Cheat Engine", "C"),
+            row("teleport", "own character jumped 2 times", "D"),
+        ]);
+        assert_eq!(meters, vec![("tools".to_string(), 2, 1), ("teleport".to_string(), 1, 1)]);
     }
 }

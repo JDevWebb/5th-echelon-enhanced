@@ -30,8 +30,6 @@ use crate::round_state as rs;
 
 /// How long after a hit its health must still be the hit's (seconds): regen waits longer.
 pub const HIT_FRESH: f32 = 0.5;
-/// How much higher counts (health points).
-const RAISED: f32 = 1.0;
 /// Hits with health put back up, in a match, before it's said.
 pub const HEALTH_TOLD_AT: u32 = 3;
 /// How soon a consuming execute empties the meter (seconds).
@@ -69,7 +67,10 @@ pub const STUCK_FOR: f32 = 2.0;
 pub struct HealthWatch {
     last_timer: f32,
     last_after: Option<f32>,
-    /// Since when health has been above the last hit's with the timer not run.
+    /// Health at the last sample, and before this hit (the sample before it was seen).
+    last_current: Option<f32>,
+    before: Option<f32>,
+    /// Since when health has been back above the last hit's with the timer not run.
     stuck_since: Option<f32>,
     /// This hit was already judged.
     judged: bool,
@@ -91,13 +92,18 @@ impl HealthWatch {
     /// only rises seconds after the timer starts, so that never lasts; not in co-op (`coop`),
     /// where a revive raises it.
     pub fn sample_at(&mut self, now: f32, current: f32, after_hit: f32, since_hit: f32, coop: bool) -> Option<u32> {
-        // A new hit: the timer went back, or the hit left another value.
+        // A new hit: the timer went back, or the hit left another value. The health before it is
+        // the last sample's.
         if since_hit < self.last_timer || self.last_after.is_some_and(|a| (a - after_hit).abs() > 0.5) {
             self.judged = false;
+            self.before = self.last_current;
         }
         self.last_timer = since_hit;
         self.last_after = Some(after_hit);
-        let raised = current > after_hit + RAISED;
+        self.last_current = Some(current);
+        // The whole hit put back (hooks_config::fair_play::health_hit_undone): 0.5.8 counted any
+        // rise of over a point, and the game's own small rises after hits were reported.
+        let raised = self.before.is_some_and(|before| hooks_config::fair_play::health_hit_undone(before, after_hit, current));
         let fresh = (0.0..=HIT_FRESH).contains(&since_hit);
         if !coop && raised && fresh {
             let since = *self.stuck_since.get_or_insert(now);
@@ -285,8 +291,10 @@ impl HeldValues {
         let mut out = Vec::new();
         if let Some((current, after_hit, since_hit)) = health(pawn) {
             if let Some(n) = self.health.sample_at(now, current, after_hit, since_hit, coop) {
+                // "from": the server tells these from 0.5.8's, which counted any rise.
+                let before = self.health.before.unwrap_or(current);
                 out.push(format!(
-                    "health put back up right after a hit, {n} times this match (now {current:.0}, the hit left {after_hit:.0})"
+                    "health put back up right after a hit, {n} times this match (now {current:.0}, the hit left {after_hit:.0} from {before:.0})"
                 ));
             }
         }
@@ -382,12 +390,36 @@ mod tests {
     #[test]
     fn one_hit_is_judged_once() {
         let mut w = HealthWatch::default();
-        w.sample(50.0, 50.0, 2.0);
-        // Raised right after one hit (a revive, say): counted once however often it's sampled.
+        w.sample(100.0, 100.0, 2.0);
+        // Put back right after one hit: counted once however often it's sampled.
         for t in [0.05, 0.1, 0.2, 0.3, 0.4] {
             w.sample(100.0, 50.0, t);
         }
         assert_eq!(w.held, 1);
+    }
+
+    #[test]
+    fn small_rises_right_after_hits_are_not_held() {
+        // 0.5.8's reports (co-op, 4-5 Dec): a hit, then a point or a few back within half a
+        // second, again and again ("now 35, the hit left 34"; "now 994, the hit left 992").
+        for (before, left, now) in [(40.0, 34.0, 35.0), (1000.0, 992.0, 994.0), (400.0, 349.0, 356.0), (20.0, 6.0, 8.0)] {
+            let mut w = HealthWatch::default();
+            for k in 0..10 {
+                let t = k as f32 * 10.0;
+                assert_eq!(w.sample_at(t, before, before, 5.0, true), None);
+                assert_eq!(w.sample_at(t + 0.1, now, left, 0.05, true), None, "{before} -> {left}, now {now}");
+                assert_eq!(w.sample_at(t + 0.2, now, left, 0.15, true), None);
+            }
+            assert_eq!(w.held, 0);
+        }
+        // Downed in co-op (below 0), then a revive: not held.
+        let mut w = HealthWatch::default();
+        for k in 0..10 {
+            let t = k as f32 * 10.0;
+            w.sample_at(t, 100.0, 100.0, 5.0, true);
+            w.sample_at(t + 0.1, -800.0, -822.0, 0.1, true);
+        }
+        assert_eq!(w.held, 0);
     }
 
     #[test]

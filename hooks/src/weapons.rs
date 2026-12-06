@@ -399,75 +399,83 @@ fn read_all(f: &Found) -> BTreeMap<String, u32> {
     out
 }
 
-/// The weapon a firing component belongs to (its outer), when it's one a character holds in
-/// this match ([`crate::pawns::live_weapons`]). 0.5.6's notes named the rest: `Package`,
-/// `ByteProperty`, `None`, `LocID_…`, meshes. Those were components whose outer isn't a weapon
-/// in play (the archetypes' templates in their packages, and whatever else is of the class),
-/// and `kind_name` read a weapon's fields on them (FN, 26 Nov: a note for half of all players).
-///
-/// The component points to its weapon at +0x28 (its outer, +0x18, is something else: the
-/// gamebox, 2 Dec), so before 0.5.8 this never matched a held weapon and W2 said nothing.
-fn held_weapon(component: usize, held: &[usize]) -> Option<usize> {
-    let weapon = read_u32(component + 0x28).filter(|o| *o != 0)? as usize;
-    held.contains(&weapon).then_some(weapon)
+/// The own character's weapons seen this match (newest last), from `pawn_switches`, which knows
+/// which character is the player's.
+static OWN_WEAPONS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The own character was seen holding `weapon`.
+pub fn own_weapon_seen(weapon: usize) {
+    let mut own = OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !own.contains(&weapon) {
+        if own.len() >= 16 {
+            own.remove(0);
+        }
+        own.push(weapon);
+    }
 }
 
-/// W2: the switches on the firing components of weapons characters hold, alive, by switch:
-/// the weapons' archetype names.
-fn switches_on(f: &Found) -> BTreeMap<&'static str, Vec<String>> {
-    let mut on: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
-    let Some((class, switches)) = &f.firing else { return on };
-    let held = crate::pawns::live_weapons();
-    if held.is_empty() {
-        return on;
-    }
-    crate::round_state::each_object(|o| {
-        if !crate::round_state::of_class(o, *class) || !crate::round_state::alive(o) {
-            return;
-        }
-        let Some(weapon) = held_weapon(o, &held) else { return };
-        let mut name: Option<String> = None;
-        for (switch, offset, mask) in switches {
-            if read_u32(o + usize::from(*offset)).is_some_and(|w| w & mask != 0) {
-                let n = name
-                    .get_or_insert_with(|| crate::round_state::kind_name(weapon).unwrap_or_else(|| String::from("?")))
-                    .clone();
-                on.entry(*switch).or_default().push(n);
+/// The own character's weapons seen this match, still alive.
+fn own_weapons() -> Vec<usize> {
+    let mut own = OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    own.retain(|w| crate::round_state::alive(*w));
+    own.clone()
+}
+
+/// W2: the switches on the firing components of the own character's weapons: (weapon, its
+/// archetype's name, the switches on).
+///
+/// Only the own character's (0.5.9): 0.5.8 read every character's, and every report it sent was
+/// `m_bUnlimitedAmmo` on someone else's gun, the same one from most players of a match
+/// ([`hooks_config::fair_play::OwnWeaponSwitches`]). Before 0.5.8 the components' weapon was
+/// looked for at their outer (+0x18), which is something else; it's at +0x28 (the gamebox, 2
+/// Dec), and 0.5.6's notes named templates in packages (`Package`, `None`, `ByteProperty`).
+fn switches_on(f: &Found) -> Vec<(usize, String, Vec<&'static str>)> {
+    let mut out = Vec::new();
+    let Some((_, switches)) = &f.firing else { return out };
+    for weapon in own_weapons() {
+        let mut on: Vec<&'static str> = Vec::new();
+        for component in firing_components(weapon) {
+            for (switch, offset, mask) in switches {
+                if read_u32(component + usize::from(*offset)).is_some_and(|w| w & mask != 0) && !on.contains(switch) {
+                    on.push(*switch);
+                }
             }
         }
-    });
-    on
+        let name = crate::round_state::kind_name(weapon).unwrap_or_else(|| String::from("?"));
+        out.push((weapon, name, on));
+    }
+    out
 }
 
-/// How a switch's weapons read in a note: "m_bUnlimitedAmmo on 1 weapon (EWeaponX)".
-fn said(switch: &str, weapons: &[String]) -> String {
-    let n = weapons.len();
-    let mut names: Vec<&str> = weapons.iter().map(String::as_str).collect();
-    names.sort_unstable();
-    names.dedup();
-    let names: Vec<&str> = names.into_iter().take(4).collect();
-    format!("{switch} on {n} weapon{} ({})", if n == 1 { "" } else { "s" }, names.join(", "))
-}
+/// W2's own weapons' switches as first seen, and whether this match's report was sent.
+static SWITCHES_SEEN: Mutex<(hooks_config::fair_play::OwnWeaponSwitches, bool)> = Mutex::new((hooks_config::fair_play::OwnWeaponSwitches::new(), false));
 
-/// W2, each minute in a match: a weapon a character holds with a cheat switch on is told the
-/// server once a match (`fair_play`, check `weapon`). Report only: a stock weapon or gadget that
-/// turns one on would show here first, by its archetype's name.
+/// W2, each minute in a match: the own character's weapon with a cheat switch on is told the
+/// server once a match (`fair_play`, check `weapon`), saying whether the switch was on when the
+/// weapon was first seen or turned on later. Report only.
 pub fn check_switches(under_way: bool) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = SWITCHES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if !under_way {
-        SAID.store(false, std::sync::atomic::Ordering::Relaxed);
+        seen.0.reset();
+        seen.1 = false;
+        OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         return;
     }
     let Some(f) = found() else { return };
-    let on = switches_on(f);
-    if on.is_empty() || SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    let mut found: Vec<(&str, String, bool)> = Vec::new();
+    for (weapon, name, on) in switches_on(f) {
+        for (switch, turned) in seen.0.judge(weapon, &on) {
+            found.push((switch, name.clone(), turned));
+        }
+    }
+    if found.is_empty() || seen.1 {
         return;
     }
-    let parts: Vec<String> = on.iter().map(|(k, w)| said(k, w)).collect();
-    let detail = format!("live weapons with a cheat switch on: {}", parts.join(", "));
+    seen.1 = true;
+    let detail = hooks_config::fair_play::own_switches_note(&found);
     tracing::warn!("Weapons: {detail}");
     #[allow(clippy::cast_precision_loss)]
-    crate::api::fair_play_check("weapon", &detail, on.values().map(Vec::len).sum::<usize>() as f64, hooks_config::running_under_wine());
+    crate::api::fair_play_check("weapon", &detail, found.len() as f64, hooks_config::running_under_wine());
 }
 
 static LAST: Mutex<Option<(Instant, BTreeMap<String, u32>, bool)>> = Mutex::new(None);
@@ -573,18 +581,4 @@ pub fn test_firing_words() {
         "Weapons: test: {total} live weapons at {offset}; bits on (bit:weapons) {}; values {values:x?}",
         on.join(" ")
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_switch_note_names_its_weapons() {
-        assert_eq!(said("m_bUnlimitedAmmo", &["EWeaponB".into()]), "m_bUnlimitedAmmo on 1 weapon (EWeaponB)");
-        assert_eq!(
-            said("m_bUnlimitedAmmo", &["EWeaponB".into(), "EWeaponA".into(), "EWeaponB".into()]),
-            "m_bUnlimitedAmmo on 3 weapons (EWeaponA, EWeaponB)"
-        );
-    }
 }
