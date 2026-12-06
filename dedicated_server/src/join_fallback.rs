@@ -243,7 +243,7 @@ pub fn joins() -> std::sync::MutexGuard<'static, Joins> {
 /// What the overlay tells a player moved to the relay.
 pub const MOVED_TITLE: &str = "Your games now go through the server";
 pub const MOVED_TEXT: &str =
-    "Your joins kept failing, so your games now go through the server. If this keeps happening, choose Always through the server in the launcher's Settings › Network.";
+    "A join didn't work, so your games now go through the server. If this keeps happening, choose Always through the server in the launcher's Settings › Network.";
 /// Added when the move lasts (JC2), after the first sentence.
 pub const MOVED_FOR_A_WEEK: &str = ", on this network for a week";
 /// The same for a player other players' games couldn't reach (0.5.5's JC4): they may never
