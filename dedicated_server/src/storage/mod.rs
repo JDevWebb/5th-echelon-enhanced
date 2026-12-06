@@ -595,18 +595,32 @@ impl Storage {
             // Their game is gone: their time in any match ends (R2).
             self.close_stints(players::Stints::User(user_id), players::StintEnd::Now).await?;
             sqlx::query("DELETE FROM station_urls WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
-            // Their game is gone: it's in nobody's match now, and a match whose host had left
-            // before them, with nobody else in it, ends (see `leave_game_session`).
+            // Their game is gone: it's in nobody's match or party now, as a guest or as a
+            // participant, and a room whose host had left before them, with nobody else in it,
+            // ends (see `leave_game_session`).
+            //
+            // Participants too: a player the server put in a room the game then never got
+            // into (the friend search adds them before answering, `search_sessions_with_participants`)
+            // has no host's game to remove them, and stayed counted after signing out. Cloud's
+            // match 965 (na1, 5 Dec 2026) showed 8/8 with seven in it for over an hour, and
+            // two host migrations carried the signed-out player into the next rooms.
             sqlx::query(
                 "UPDATE game_sessions SET destroyed_at = CURRENT_TIMESTAMP
-                 WHERE destroyed_at IS NULL AND id IN (SELECT game_id FROM guests WHERE user_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.game_id = game_sessions.id)
+                 WHERE destroyed_at IS NULL
+                   AND id IN (SELECT game_id FROM guests WHERE user_id = ?1 UNION SELECT game_id FROM participants WHERE user_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM participants p WHERE p.game_id = game_sessions.id AND p.user_id != ?1)
                    AND NOT EXISTS (SELECT 1 FROM guests gu WHERE gu.game_id = game_sessions.id AND gu.user_id != ?1)",
             )
             .bind(user_id)
             .execute(&self.pool)
             .await?;
             sqlx::query("DELETE FROM guests WHERE user_id = ?").bind(user_id).execute(&self.pool).await?;
+            // Only from others' rooms still open: an ended one keeps who was in it, and their own
+            // end just below with them in it, as before.
+            sqlx::query("DELETE FROM participants WHERE user_id = ?1 AND game_id IN (SELECT id FROM game_sessions WHERE destroyed_at IS NULL AND creator_id != ?1)")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await?;
             // Only the sessions still open: one that ended keeps its end (a finished match's length).
             sqlx::query("UPDATE game_sessions SET destroyed_at=CURRENT_TIMESTAMP WHERE creator_id = ? AND destroyed_at IS NULL")
                 .bind(user_id)
@@ -729,7 +743,7 @@ impl Storage {
         let Some(new_id) = self.split_game_session(user_id, type_id, session_id)? else {
             return Ok(None);
         };
-        let (moved, _) = self.move_members(session_id, new_id, user_id, None)?;
+        let (moved, _) = self.move_members(session_id, new_id, user_id, None, &[])?;
         info!(self.logger, "host migration of session {session_id}: {user_id} hosts {new_id}, {moved:?} moved along");
         Ok(Some((new_id, moved)))
     }
@@ -769,10 +783,11 @@ impl Storage {
     }
 
     /// Moves the members of `session_id` (participants and guests, as they were) into
-    /// `new_id`, the session `new_host` took it over as: all of them but its old host and
-    /// `new_host`, or only `only` (when it's in it). The old session ends when nobody is left in
-    /// it. Returns who moved, and whether the old session ended.
-    pub fn move_members(&self, session_id: u32, new_id: u32, new_host: u32, only: Option<u32>) -> Result<(Vec<u32>, bool)> {
+    /// `new_id`, the session `new_host` took it over as: all of them but its old host,
+    /// `new_host` and those in `except`, or only `only` (when it's in it and not in `except`).
+    /// The old session ends when nobody is left in it. Returns who moved, and whether the old
+    /// session ended.
+    pub fn move_members(&self, session_id: u32, new_id: u32, new_host: u32, only: Option<u32>, except: &[u32]) -> Result<(Vec<u32>, bool)> {
         run(async {
             let mut tx = self.pool.begin().await?;
             let creator: Option<u32> = sqlx::query_scalar("SELECT creator_id FROM game_sessions WHERE id = ?")
@@ -780,8 +795,10 @@ impl Storage {
                 .fetch_optional(&mut *tx)
                 .await?;
             let creator = creator.unwrap_or(new_host);
-            // Everyone but the two, or (`?4` not NULL) only `only`.
-            let filter = "game_id = ?1 AND user_id NOT IN (?2, ?3) AND (?4 IS NULL OR user_id = ?4)";
+            // Everyone but the two and `except` (numbers, written in as they are), or (`?4` not
+            // NULL) only `only`.
+            let except: String = except.iter().map(|id| format!(", {id}")).collect();
+            let filter = format!("game_id = ?1 AND user_id NOT IN (?2, ?3{except}) AND (?4 IS NULL OR user_id = ?4)");
             let mut moved: Vec<u32> = sqlx::query_scalar(&format!("SELECT user_id FROM participants WHERE {filter} UNION SELECT user_id FROM guests WHERE {filter}"))
                 .bind(session_id)
                 .bind(new_host)
@@ -1971,6 +1988,29 @@ impl Storage {
                 .await?;
             Ok(Some((creator, participants)))
         })?
+    }
+
+    /// The other open rooms of the same kind as `session_id` (a match, a party) that `user_id`
+    /// is a participant of without hosting: where the friend search's pre-add of them into
+    /// `session_id` leaves them as well. A player is in one match at a time (a guest's join
+    /// already takes them out of the last, [`Self::add_guest`]); a participant the game never
+    /// removed stayed counted in the room it was added to and never entered (Cloud's match 965,
+    /// 5 Dec 2026: seven players counted as eight).
+    pub fn other_rooms_of_kind(&self, user_id: u32, session_id: u32) -> Result<Vec<u32>> {
+        let kind = attribute_sql(113);
+        let kind_of_this = kind.replace("g.attributes", "t.attributes");
+        run(async {
+            sqlx::query_scalar(&format!(
+                "SELECT g.id FROM game_sessions g JOIN participants p ON p.game_id = g.id
+                 WHERE p.user_id = ?1 AND g.id != ?2 AND g.creator_id != ?1 AND g.destroyed_at IS NULL
+                   AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)"
+            ))
+            .bind(user_id)
+            .bind(session_id)
+            .fetch_all(&self.pool)
+            .await
+        })?
+        .map_err(Into::into)
     }
 
     /// A player leaves a session (LeaveSession/AbandonSession): they're no longer in it, and
@@ -3528,6 +3568,108 @@ pub(crate) mod tests {
         storage.add_guest(game, first, false).unwrap();
         storage.delete_user_session(first).unwrap();
         assert!(storage.session_members(game).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A participant whose game signs out is out of the others' rooms: the friend search adds a
+    /// player to the room before the game joins it, and one whose game never got in (and whom
+    /// the host's game therefore never removes) stayed counted after signing out. Cloud's match
+    /// 965 (na1, 5 Dec 2026): 8/8 with seven in it, nobody let in, the ghost carried along by
+    /// two host migrations.
+    #[test]
+    fn a_signed_out_participant_leaves_the_others_rooms() {
+        let (storage, dir) = temp_storage("ghost-participant");
+        let mut ids = vec![];
+        for name in ["Host", "Ghost", "Guest", "Taker", "Alone"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host, ghost, guest, taker, alone] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let game = storage.create_game_session(host, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, game, vec![], vec![host]).unwrap();
+        storage.add_participants(1, game, vec![], vec![taker]).unwrap();
+        storage.add_guest(game, guest, false).unwrap();
+        // The friend search's add, before a join that never happens.
+        storage.add_participants(1, game, vec![ghost], vec![]).unwrap();
+        assert_eq!(storage.room_seats(game).unwrap(), Some((4, 4)), "full by our count");
+
+        storage.delete_user_session(ghost).unwrap();
+        let (_, participants) = storage.session_members(game).unwrap().expect("still live");
+        assert!(!participants.contains(&ghost), "out of it");
+        assert_eq!(storage.room_seats(game).unwrap(), Some((3, 4)), "a seat free again");
+        assert!(!run(storage.is_in_session(ghost, game)).unwrap().unwrap());
+        // A host migration later takes nobody who's gone along.
+        let (copy, moved) = storage.migrate_game_session(taker, 1, game).unwrap().unwrap();
+        assert!(!moved.contains(&ghost), "not carried into the next room: {moved:?}");
+        assert!(!storage.session_members(copy).unwrap().unwrap().1.contains(&ghost));
+
+        // The last one in a room whose host left before them: it ends with them.
+        let other = storage.create_game_session(host, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, other, vec![], vec![host, alone]).unwrap();
+        assert_eq!(storage.leave_game_session(host, other).unwrap(), Some(false));
+        storage.delete_user_session(alone).unwrap();
+        assert!(storage.session_members(other).unwrap().is_none(), "nobody left: ended");
+
+        // Their own room still ends with them in it, as it always did.
+        let own = storage.create_game_session(alone, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, own, vec![], vec![alone, guest]).unwrap();
+        storage.delete_user_session(alone).unwrap();
+        assert!(storage.session_members(own).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A host migration's move leaves out the members it's told to (the new host's game removed
+    /// them), and the old session, with them still in it, doesn't end.
+    #[test]
+    fn a_move_leaves_out_those_excepted() {
+        let (storage, dir) = temp_storage("move-except");
+        let mut ids = vec![];
+        for name in ["Host", "Taker", "Kept", "Moved", "Guest"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host, taker, kept, moved, guest] = ids[..] else { unreachable!() };
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 8;4 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![], vec![host, taker, kept, moved]).unwrap();
+        storage.add_guest(game, guest, false).unwrap();
+        let copy = storage.split_game_session(taker, 1, game).unwrap().unwrap();
+        let (along, ended) = storage.move_members(game, copy, taker, None, &[kept]).unwrap();
+        let mut expected = vec![moved, guest];
+        expected.sort_unstable();
+        assert_eq!(along, expected);
+        assert!(!ended);
+        let (_, in_game) = storage.session_members(game).unwrap().expect("still live");
+        assert!(in_game.contains(&kept) && !in_game.contains(&moved));
+        assert!(!storage.session_members(copy).unwrap().unwrap().1.contains(&kept));
+        // Excepted, even when asked for alone.
+        assert_eq!(storage.move_members(game, copy, taker, Some(kept), &[kept]).unwrap(), (vec![], false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The friend search's pre-add takes the player out of their other matches first (one match
+    /// at a time), not out of a party or a match they host.
+    #[test]
+    fn the_other_rooms_of_a_kind_are_found_for_a_pre_add() {
+        let (storage, dir) = temp_storage("other-rooms");
+        let mut ids = vec![];
+        for name in ["HostA", "HostB", "Mover"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host_a, host_b, mover] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let party_attrs = "113 => 1;3 => 4;4 => 0";
+        let old_match = storage.create_game_session(host_a, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, old_match, vec![mover], vec![host_a]).unwrap();
+        let party = storage.create_game_session(host_a, 1, party_attrs.into()).unwrap();
+        storage.add_participants(1, party, vec![mover], vec![host_a]).unwrap();
+        let own = storage.create_game_session(mover, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, own, vec![], vec![mover]).unwrap();
+        let target = storage.create_game_session(host_b, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, target, vec![], vec![host_b]).unwrap();
+        assert_eq!(storage.other_rooms_of_kind(mover, target).unwrap(), vec![old_match], "not the party, not their own match");
+        assert!(storage.other_rooms_of_kind(host_b, target).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
