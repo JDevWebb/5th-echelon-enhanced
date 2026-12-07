@@ -6,12 +6,12 @@ export const PROMOTE_LANES = [['requested', 'Requested'], ['next', 'Next'], ['la
 export const AREAS = ['Launcher', 'Overlay', 'Server', 'Admin', 'Network'];
 export const SUGGESTION_STATUSES = [['new', 'New'], ['planned', 'Planned'], ['done', 'Done'], ['declined', 'Declined']];
 /** Statuses offered when editing an item (any other text up to 24 characters works too). */
-export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'In 0.5.7', 'In 0.5.8', 'In beta', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
+export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'In 0.5.7', 'In 0.5.8', 'In 0.5.9', 'In beta', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
 /** The lanes the project's roadmap fills; Requested is the players' and admins' own. */
 export const PROJECT_LANES = ['shipping', 'next', 'later'];
 
 /** Lane releases the project's roadmap sets. */
-export const STARTING_RELEASES = { shipping: '0.5.8', next: '0.5.9' };
+export const STARTING_RELEASES = { shipping: '0.5.9', next: '0.5.10' };
 
 /** The project's roadmap as it stands for this release (STARTING_RELEASES.shipping): what an
  * empty roadmap starts from, and what "Update from the project's roadmap" brings one up to.
@@ -42,6 +42,10 @@ export const STARTING_ITEMS = [
   ['shipping', 'Sonar goggles on AMD graphics under Linux', 'The launcher gives the Steam launch option that fixes the spies\' sonar on DirectX 11 under Proton.', ['Launcher'], 'In 0.5.8'],
   ['shipping', 'A server that can\'t be reached says why', 'The launcher\'s sign-in message and log give the cause and where the server\'s name resolved.', ['Launcher'], 'In 0.5.8'],
   ['shipping', 'Fewer crashes', 'Three more crashes in the game\'s own code patched, no crash or hang on quitting, and FusionMod (Fusion Fix\'s older releases) waited for like Fusion Fix.', ['Overlay'], 'In 0.5.8'],
+  ['shipping', 'Lobbies that add up', 'A player whose join never got in is no longer counted in the match (a lobby full with a seat empty), and a host migration leaves out the players the new host had dropped.', ['Server'], 'In 0.5.9'],
+  ['shipping', 'Joins across relays, round two', 'A game reaches players at every relay even when the launcher picked no relay for it, and a direct player who still can\'t is moved to the relay at the first failure.', ['Overlay', 'Network'], 'In 0.5.9'],
+  ['shipping', 'Fair play without 0.5.8\'s noise', 'The weapon check reads only the player\'s own weapons, held health counts only a hit undone, and 0.5.8\'s noisy reports aren\'t counted. Report only.', ['Overlay', 'Server'], 'In 0.5.9'],
+  ['shipping', 'Holographic sight fix and quick-drop EMP', 'Two Spies vs Mercs game options, off until chosen: the holographic sight and the red dot swap sight models, and a spy drops their EMP with one press of the whistle key. No game file changes.', ['Launcher', 'Overlay'], 'In 0.5.9'],
   ['next', 'Dedicated servers', 'Spies vs Mercs matches on servers instead of a player\'s PC: no host advantage, no host migration, and every hit refereed by the server. In beta; the other online modes come to it in turn.', ['Server', 'Network'], 'In beta'],
   ['next', 'Turning speed at high frame rates', 'The view turns slower with the mouse above 60 fps; a fix is in Settings › Beta features, now measuring the frame rate.', ['Launcher'], 'In beta'],
   ['next', 'Screen shake and field of view', 'Camera shake off and a wider field of view are in Settings › Beta features; they become normal game options once testers say they\'re right.', ['Launcher'], 'In beta'],
