@@ -36,13 +36,33 @@ pub struct Release {
 pub const RELEASES: &[Release] = &[
     Release {
         version: "0.5.9",
-        thanks: &[],
-        new: &[Item {
-            title: "Two new game options",
-            text: "A holographic sight fix for Spies vs Mercs mercs (the red dot's sharper sight model on the holographic sight), and a quick-drop of the spy's EMP on the whistle key. Both are off until you choose: you're asked when this update starts, and Settings › Game changes them any time.",
-            community: false,
-        }],
-        fixed: &[],
+        thanks: &["Cloud"],
+        new: &[
+            Item {
+                title: "Two new game options",
+                text: "A holographic sight fix for Spies vs Mercs mercs (the holographic sight and the red dot swap sight models, as the community's fix does), and a quick-drop of the spy's EMP on the whistle key. Both are off until you choose: you're asked when this update starts, and Settings › Game changes them any time.",
+                community: false,
+            },
+            Item {
+                title: "Fair play without 0.5.8's noise",
+                text: "The weapon check reads only your own weapons (0.5.8's reports were all of other players' guns), and health counts as held only when a real hit is put back, not the game's own small rises. 0.5.8's noisy reports aren't counted against anyone. Still report only.",
+                community: false,
+            },
+        ],
+        fixed: &[
+            Fix {
+                lead: "Lobbies that showed full with a seat empty:",
+                rest: " a player whose join never got in stayed counted in the match, even while playing in another one. They're taken out now.",
+            },
+            Fix {
+                lead: "Joining players at another relay",
+                rest: " works when the launcher picked no relay for you: the game now asks the server for the relays itself.",
+            },
+            Fix {
+                lead: "After a host migration,",
+                rest: " players the new host's game had already dropped are no longer put into its match, where every step of theirs was refused.",
+            },
+        ],
     },
     Release {
         version: "0.5.8",
