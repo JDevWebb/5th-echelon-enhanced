@@ -59,7 +59,7 @@ docker build -q -t "$IMAGE" -f build/Dockerfile . >/dev/null
 # is that user, so nothing is passed. FE_DOCKER_USER overrides it ("" for root).
 if [ -z "${FE_DOCKER_USER+x}" ]; then
   if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then FE_DOCKER_USER=
-  else FE_DOCKER_USER="$(stat -c %u .):$(stat -c %g .)"; fi
+  else FE_DOCKER_USER="$(stat -c '%u:%g' . 2>/dev/null || stat -f '%u:%g' .)"; fi
 fi
 USER_ARGS=${FE_DOCKER_USER:+--user $FE_DOCKER_USER}
 

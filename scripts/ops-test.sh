@@ -506,6 +506,11 @@ mm_machine() { # mm_machine NAME LOCAL ADDRESS ID
   echo "$4" > "$state/server-id.txt"
   for f in federation.key api.key nat.key metrics.key; do echo "$4-$f" > "$state/$f"; done
   printf '[public]\nhost = "%s"\n\n[federation]\nname = "%s server"\n' "$1.test" "$1" > "$state/service.toml"
+  # The matchmaking server signs relay passes (relay-pass.key; the relays trust its key).
+  if [ "$1" = mmna1 ]; then
+    echo "$4-relay-pass.key" > "$state/relay-pass.key"
+    printf '\n[matchmaking]\nnetwork_relays = true\n' >> "$state/service.toml"
+  fi
   echo "geo" > "$state/geoip/db"
   python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE who (id TEXT)"); c.execute("INSERT INTO who VALUES (?)", (sys.argv[2],)); c.commit()' "$state/5th-echelon.db" "$4"
   touch "/etc/systemd/system/$SERVICE.service"
@@ -542,14 +547,14 @@ check "the matchmaking server's key files and settings go to R2 with its snapsho
 systemctl start mmna1-mmstandby; systemctl start mmeu1-mmstandby
 sleep 5
 mm_stays() { [ "$(mm_record)" = 192.0.2.4 ] && [ "$(id_in mmeu1)" = relay1 ]; }
-mm_as_itself() { [ "$(id_in mmeu1)" = mmid1 ] && [ "$(db_of mmeu1)" = mmid1 ] && grep -q mmid1-federation.key /var/lib/mmeu1-game/federation.key && grep -qx 'name = "mmna1 server"' /var/lib/mmeu1-game/service.toml && grep -qx 'host = "mmeu1.test"' /var/lib/mmeu1-game/service.toml; }
+mm_as_itself() { [ "$(id_in mmeu1)" = mmid1 ] && [ "$(db_of mmeu1)" = mmid1 ] && grep -q mmid1-federation.key /var/lib/mmeu1-game/federation.key && grep -q mmid1-relay-pass.key /var/lib/mmeu1-game/relay-pass.key && grep -qx 'network_relays = true' /var/lib/mmeu1-game/service.toml && grep -qx 'name = "mmna1 server"' /var/lib/mmeu1-game/service.toml && grep -qx 'host = "mmeu1.test"' /var/lib/mmeu1-game/service.toml; }
 relay_kept() { [ "$(head -c 64 /var/lib/mmeu1-game.own/server-id.txt)" = relay1 ] && [ -f /var/lib/mmeu1-game/geoip/db ]; }
 mm_moved_back() { [ "$(mm_record)" = 192.0.2.4 ] && [ "$(id_in mmna1)" = mmid1 ] && [ ! -e /var/lib/mmna1-game.own ] && ls -d /var/lib/mmna1-game.matchmaking-* >/dev/null 2>&1; }
 check "the relay stands by while the matchmaking server answers" mm_stays
 # mmna1 goes down, machine and all.
 systemctl stop mmna1-mmstandby; systemctl stop mmna1-game
 check "the relay takes over a matchmaking server that stays down, and moves its record" wait_for 120 '[ "$(mm_record)" = 192.0.2.5 ]'
-check "  as the same server: its id, keys, settings and database (this machine's [public] kept)" mm_as_itself
+check "  as the same server: its id, keys (its relay-pass key too), settings and database (this machine's [public] kept)" mm_as_itself
 check "  the relay's own state kept beside it, the geolocation data carried over" relay_kept
 check "  answering at its name" bash -c "curl -fs http://127.0.0.1:8443/mm/api/info | grep -q mmid1"
 # mmna1 comes back with its old matchmaking server running.
@@ -567,6 +572,15 @@ if [ "$rc" -ne 0 ]; then
   echo "--- take-over"; cat /tmp/mm-take-over.log
 fi
 systemctl stop mmna1-mmstandby; systemctl stop mmeu1-mmstandby; systemctl stop mmna1-game; systemctl stop mmeu1-game
+# A matchmaking server's backup without its relay-pass key: a restore says the relays will
+# refuse the new key's passes (keys::load_or_create makes one at start).
+mv /var/lib/mmna1-game/relay-pass.key /tmp/relay-pass.key.aside
+/tmp/mmna1-mmbackup.sh files >/dev/null 2>&1
+check "a matchmaking server restored without its relay-pass key is warned about" bash -c "/tmp/mmeu1-mmbackup.sh restore game --from mmna1 --with-files 2>&1 >/dev/null | grep -q 'no relay-pass.key'"
+mv /tmp/relay-pass.key.aside /var/lib/mmna1-game/relay-pass.key
+/tmp/mmna1-mmbackup.sh files >/dev/null 2>&1
+check "  and with it, nothing is said" bash -c "! /tmp/mmeu1-mmbackup.sh restore game --from mmna1 --with-files 2>&1 >/dev/null | grep -q 'relay-pass'"
+systemctl stop mmeu1-game
 
 # --- The coordinator behind Cloudflare ---------------------------------------------
 

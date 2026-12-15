@@ -1437,6 +1437,13 @@ case "${1:-status}" in
         if [ -f "$work/files/service.toml" ]; then
           settings_for_here "$work/files/service.toml" "$work/files/service.toml.here"
           mv -f "$work/files/service.toml.here" "$work/files/service.toml"
+          # The network's matchmaking server signs relay passes with relay-pass.key, and the
+          # relays take only that key's (their [role] ticket_key). Restored without it, the
+          # server makes a new one at start, and every relay refuses its players' passes.
+          if [ ! -s "$work/files/relay-pass.key" ] \
+            && toml_values "$work/files/service.toml" | awk -F'\t' '$1 == "matchmaking" && $2 == "network_relays" && $3 == "true" { f = 1 } END { exit !f }'; then
+            echo "warning: $from's backup has no relay-pass.key: the restored matchmaking server makes a new one at start, and the network's relays refuse its relay passes until each is installed again with --ticket-key and the key it logs (\"Relay passes are signed with the key …\")" >&2
+          fi
         fi
       fi
     fi

@@ -118,7 +118,12 @@ program with `kind matchmaking`). Its differences from the coordinator's:
   only the matchmaking server's identity carried over (its role, `network_relays`, its name and
   listing in the directory, friends, registration; [backups.md](backups.md#restoring) has the
   list): nothing else in a backup's settings is trusted. Rooms and matches in progress end;
-  players sign in again by themselves.
+  players sign in again by themselves. Among the key files is `relay-pass.key`, which signs
+  the relay passes the other relays take (their `[role] ticket_key` is its public half): a
+  restore whose backup lacks it warns, because the restored server would make a new key at
+  start and every relay would refuse its passes until each is installed again with
+  `--ticket-key` and the new key. After a takeover, check its log says *Relay passes are
+  signed with the key* followed by the same key as before.
 - **Each relay needs** `backup.age` and a read-only entry for the matchmaking server's bucket in
   `backup-peers.env` ([backups.md](backups.md), step 4), and the matchmaking server needs one for
   each relay's (it restores from the relay that ran it when it's moved back with `--take-over`).

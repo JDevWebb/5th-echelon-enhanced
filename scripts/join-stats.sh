@@ -4,7 +4,9 @@
 # whether the joiner and the host were relayed (each one's last `nat` event before the join), the
 # direct hosts most joins failed into, the moves to the relay (J2, JC1, JC4) and the peers games
 # couldn't reach (JC4), and players' address changes during a sign-in (IP) with the joins and
-# drops around them. Compare a week before and after a release.
+# drops around them, and the rooms that let nobody in: two or more players' joins into one room
+# failed and none got in between (with whether the matchmaking server hid it, 0.5.9's
+# `unjoinable`). Compare a week before and after a release.
 #
 # A failure while the host's own game was going away is no fault of the join: the host timed out
 # (its game dropped or froze), was removed from its room, or handed the match on, within a minute
@@ -32,7 +34,7 @@ sql=$(cat <<SQL
 .headers on
 .mode column
 create temp table ev as
-  select e.at, e.name, e.kind, json_extract(e.detail,'\$.host_name') host,
+  select e.at, e.name, e.kind, json_extract(e.detail,'\$.host_name') host, json_extract(e.detail,'\$.room') room,
     case when e.kind='join' then 'ok' else json_extract(e.detail,'\$.code') end res, 0 going
   from session_events e
   where e.at >= strftime('%s','now','-$days days') and json_extract(e.detail,'\$.room_kind')='match'
@@ -70,17 +72,22 @@ from ev where going=1;
 .headers on
 .mode column
 .print
+.print "Rooms that let nobody in (two or more players' joins failed, none got in between; not while the host was going away):"
+with f as (select room, host, name, at from ev where res<>'ok' and going=0 and room is not null),
+-- by room and host: the coordinator's database has every server's rooms, whose ids may meet
+rooms as (select room, host, count(distinct name) as joiners, count(*) as failures, min(at) as first, max(at) as last from f group by room, host)
+select host, room, joiners, failures, round((last-first)/60.0,1) as minutes, datetime(first,'unixepoch') as "first (UTC)",
+  (select count(*) from session_events u where u.kind='unjoinable' and json_extract(u.detail,'\$.room')=rooms.room
+     and json_extract(u.detail,'\$.hidden')=1 and u.at between rooms.first and rooms.last + 600) as hidden
+from rooms
+where joiners >= 2 and not exists (select 1 from ev o where o.res='ok' and o.room=rooms.room and o.host=rooms.host and o.at between rooms.first and rooms.last)
+order by failures desc, joiners desc limit 15;
+.print
 .print Direct hosts most joins failed into:
-with ev as (
-  select e.at, e.name, json_extract(e.detail,'\$.host_name') host, case when e.kind='join' then 1 else 0 end ok
-  from session_events e
-  where e.at >= strftime('%s','now','-$days days') and json_extract(e.detail,'\$.room_kind')='match'
-    and ((e.kind='join' and coalesce(json_extract(e.detail,'\$.via'),'')<>'migration')
-      or (e.kind='join_failed' and json_extract(e.detail,'\$.code') in ('0xb08a1a05','0x00000000')
-          and coalesce(json_extract(e.detail,'\$.own'),0)=0))
-)
-select host, sum(ok) as "in", sum(1-ok) as failed, count(distinct case when ok=0 then name end) as "players failing"
-from ev where (select json_extract(n.detail,'\$.relayed') from session_events n where n.name=ev.host and n.kind='nat' and n.at<=ev.at order by n.at desc limit 1)=0
+select host, sum(res='ok') as "in", sum(res<>'ok') as failed, count(distinct case when res<>'ok' then name end) as "players failing"
+from temp.ev
+where going=0
+  and (select json_extract(n.detail,'\$.relayed') from session_events n where n.name=temp.ev.host and n.kind='nat' and n.at<=temp.ev.at order by n.at desc limit 1)=0
 group by host having failed > 0 order by failed desc limit 10;
 .print
 .print Why players were relayed or direct (their nat events):
@@ -96,6 +103,10 @@ from session_events where kind='unreachable' and at >= strftime('%s','now','-$da
 .print Address changes during a sign-in (0.5.6's IP), by network and outcome:
 select json_extract(detail,'\$.net') as net, json_extract(detail,'\$.outcome') as outcome, sum(count) as changes, count(distinct name) as players
 from session_events where kind='address_change' and at >= strftime('%s','now','-$days days') group by 1, 2 order by 3 desc;
+.print
+.print "A relay saw the player outside the /24 they signed in from (relay_address_mismatch: the relay's address not taken; said once in 10 minutes a player, so the admin UI's Servers page has every check):"
+select json_extract(detail,'\$.relay') as relay, count(*) as events, count(distinct name) as players
+from session_events where kind='relay_address_mismatch' and at >= strftime('%s','now','-$days days') group by 1 order by 2 desc;
 .print
 .print Failed joins, relay drops and removals within a minute of an address change:
 select e.kind || coalesce(' ' || json_extract(e.detail,'\$.how'),'') as what, count(*) as events, count(distinct e.name) as players
