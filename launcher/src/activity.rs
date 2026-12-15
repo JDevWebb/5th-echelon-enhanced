@@ -271,6 +271,7 @@ impl Activities {
     pub fn error(&mut self, text: impl Into<String>) {
         let id = self.new_id();
         let mut a = Activity::new(id, text.into());
+        tracing::warn!("Notice (error): {}", a.title);
         a.finish(
             State::Failed {
                 message: String::new(),

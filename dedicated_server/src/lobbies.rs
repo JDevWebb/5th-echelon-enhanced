@@ -122,6 +122,11 @@ pub struct Live<'a> {
     pub moved_on: &'a dyn Fn(u32) -> bool,
     /// How many wait to join a room (match_queue.rs), and the caller's place among them.
     pub queue: &'a dyn Fn(u32) -> (usize, usize),
+    /// How many of a room's seats are held for players other than the caller who lost their
+    /// connection in it (rejoin.rs), given its members.
+    pub held: &'a dyn Fn(u32, &[u32]) -> usize,
+    /// Whether a room's host's game has been turning joiners away lately (match_started.rs).
+    pub refusing: &'a dyn Fn(u32) -> bool,
 }
 
 /// The public matches in `sessions` (the live rooms) as `me` sees them, with `relations` (from
@@ -207,6 +212,8 @@ pub fn list(me: u32, sessions: &[LiveSession], relations: &HashMap<u32, Relation
                 players,
                 waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
                 queue_place: u32::try_from(place).unwrap_or(u32::MAX),
+                held: u32::try_from((live.held)(s.id, &s.player_ids)).unwrap_or(u32::MAX),
+                refusing: (live.refusing)(s.id),
             },
         ));
     }
@@ -280,6 +287,8 @@ mod tests {
                 ping: &ping,
                 moved_on: &|_| false,
                 queue: &|room| if room == 10 { (2, 1) } else { (0, 0) },
+                held: &|room, _| usize::from(room == 10),
+                refusing: &|room| room == 11,
             },
             1240,
         );
@@ -303,7 +312,9 @@ mod tests {
         );
         assert_eq!((first.seats, first.open_secs, first.ping_ms, first.under_way), (8, 240, 50, false), "the host's, in steps");
         assert_eq!((first.waiting, first.queue_place), (2, 1), "who waits for it, and the caller's place");
+        assert_eq!((first.held, first.refusing), (1, false), "a seat held for someone who lost their connection");
         let second = &r.lobbies[1];
+        assert_eq!((second.held, second.refusing), (0, true), "a host turning joiners away");
         assert_eq!(
             (second.state.as_str(), second.round, second.under_way, second.under_way_secs),
             ("RoundState_Started", 1, true, 360)
@@ -320,6 +331,8 @@ mod tests {
                 ping: &ping,
                 moved_on: &|_| false,
                 queue: &|room| if room == 10 { (2, 1) } else { (0, 0) },
+                held: &|room, _| usize::from(room == 10),
+                refusing: &|room| room == 11,
             },
             1240,
         );
@@ -333,6 +346,8 @@ mod tests {
                 ping: &ping,
                 moved_on: &|room| room == 10,
                 queue: &|_| (0, 0),
+                held: &|room, _| usize::from(room == 10),
+                refusing: &|room| room == 11,
             },
             1240,
         );

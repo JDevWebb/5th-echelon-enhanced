@@ -908,14 +908,15 @@ pub fn squad(core: &Core, fresh: bool) -> Squad {
 /// Joins a friend's game: the server is asked first, and the game started (if it isn't running)
 /// only once it has said yes. The activity bar says how it went.
 pub fn join_friend(core: &Core, id: &str, name: &str) {
-    join_then_start(core, |cfg, dir| launcher::flow::join_friend(cfg, dir, id, name));
+    join_then_start(core, |cfg, dir| launcher::flow::join_friend(cfg, dir, id, name).map(Some));
 }
 
 /// Asks the server for a join (`ask`: a friend's or a listed match's), then starts the game if it
 /// isn't running. Started first, a refused join (a full or private match, a friend gone) left the
 /// game running at its title for nothing (the Surface, 25 Nov); the join's request waits beside
-/// the game for it either way (a direct one 4 minutes, as the server keeps it).
-fn join_then_start(core: &Core, ask: impl FnOnce(&setup::config::Config, &std::path::Path) -> Result<String, String>) {
+/// the game for it either way (a direct one 4 minutes, as the server keeps it). `ask` answering
+/// nothing: not joined, and nothing to tell the player.
+fn join_then_start(core: &Core, ask: impl FnOnce(&setup::config::Config, &std::path::Path) -> Result<Option<String>, String>) {
     let mut inner = core.lock();
     let running = game_running(&mut inner);
     let game = inner.game.as_ref().map(|g| (g.cfg.clone(), g.dir.clone()));
@@ -925,7 +926,11 @@ fn join_then_start(core: &Core, ask: impl FnOnce(&setup::config::Config, &std::p
         play(core, PlayMode::Play);
         return;
     };
-    let result = launcher::task::guarded(|| ask(&cfg, &dir));
+    let result = match launcher::task::guarded(|| ask(&cfg, &dir)) {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => return,
+        Err(line) => Err(line),
+    };
     if result.is_ok() && !running && !play(core, PlayMode::Play) {
         return;
     }
@@ -1013,7 +1018,27 @@ pub fn choose_match_offered(core: &Core) -> bool {
 /// Joins the public match in `room`, picked from the list: the server first, then the game if
 /// it isn't running, as for a friend's Join.
 pub fn join_match(core: &Core, room: u32) {
-    join_then_start(core, |cfg, dir| launcher::matches::join(cfg, dir, room));
+    join_then_start(core, |cfg, dir| {
+        launcher::matches::join(cfg, dir, room).map(Some).map_err(launcher::matches::NotJoined::into_line)
+    });
+}
+
+/// [`join_match`] for the match `label` the player is in the queue for, now that a seat looks
+/// like theirs. False when the server says not yet: they keep waiting (nothing is shown, the
+/// log says why). True when it's over: they're joining, or can't.
+pub fn join_queued(core: &Core, room: u32, label: &str) -> bool {
+    use launcher::matches::NotJoined;
+    let mut over = true;
+    join_then_start(core, |cfg, dir| match launcher::matches::join(cfg, dir, room) {
+        Ok(line) => Ok(Some(format!("{label}: a seat is yours. {line}"))),
+        Err(NotJoined::NotYet(why)) => {
+            tracing::info!("{label} (room {room}): not let in yet, still in the queue: {why}");
+            over = false;
+            Ok(None)
+        }
+        Err(NotJoined::Never(why)) => Err(format!("{label}: {why}")),
+    });
+    over
 }
 
 /// A brand-new public match of `mode`: the player's searches find nothing until they host one,
