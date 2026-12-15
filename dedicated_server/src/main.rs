@@ -94,6 +94,7 @@ mod join_targets;
 mod keys;
 mod ladder;
 mod link;
+mod link_rtt;
 mod lobbies;
 mod locale;
 mod maintenance;
@@ -110,6 +111,7 @@ mod overlord_news;
 mod oversized;
 mod peer_names;
 mod pending_joins;
+mod ping_estimate;
 mod player_reports;
 mod player_stats;
 mod players;
@@ -814,6 +816,12 @@ fn main() -> color_eyre::Result<()> {
         );
     }
     relay_pass::accept(config.role.ticket_key.as_deref());
+    if let Some(why) = relay_pass::takes_none(config.role.is_relay(), config.matchmaking.network_relays, config.role.ticket_key.as_deref()) {
+        crit!(
+            logger,
+            "{why}: this relay takes no relay passes, so the network's players can't use it (set it to the key the matchmaking server logs at start: install-server.sh --ticket-key)"
+        );
+    }
     // Relay addresses use the address players reach this server on.
     let relay_ip = nat
         .public_address
@@ -851,6 +859,10 @@ fn main() -> color_eyre::Result<()> {
     // The network's matchmaking server answers relays' questions about pairs.
     if config.matchmaking.network_relays {
         threads.push(relays::serve(Arc::clone(&storage))?);
+    }
+    // A network's members time the links between them (the admins' table), beside the packets.
+    if (relay_only || config.matchmaking.network_relays) && nat.enabled {
+        threads.push(link_rtt::start(logger.new(o!("service" => "link-rtt")))?);
     }
     // For a moved player's station URLs (J1, J2).
     nat_helper::set_storage(Arc::clone(&storage));

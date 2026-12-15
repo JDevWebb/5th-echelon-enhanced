@@ -26,6 +26,15 @@
 //!   says whose they are and the player's real address, so the matchmaking server's per-address
 //!   limits and checks see the player.
 //!
+//! - [`Body::Ping`] and [`Body::Pong`]: the round trip between two members, measured every 15 s
+//!   or so by each (link_rtt.rs, 0.5.9), for the admins' table of the links between relays. A
+//!   Pong is the Ping's size, so answering one never sends more than came. A member from before
+//!   them drops both, as any message it doesn't know.
+//!
+//! - [`Body::Rtts`]: a relay's medians of those round trips, to each member it times, sent to
+//!   the matchmaking server every 30 s (0.5.9), so it can estimate a player's ping to another
+//!   relayed at another relay (RoomConnections). Server ids and milliseconds only.
+//!
 //! `MAGIC` and the version differ from the games' protocol (nat_proto), so neither side takes
 //! the other's messages.
 
@@ -42,6 +51,8 @@ pub const MAX_TEXT: usize = 32;
 /// The most registrations in one report (each at most 48 bytes, and 2 for its loss after the
 /// list: under 1300 in all).
 pub const MAX_REGS: usize = 24;
+/// The most round trips in one [`Body::Rtts`] (each at most 35 bytes: under 1300 in all).
+pub const MAX_RTTS: usize = 32;
 const MAC: usize = 16;
 
 const OP_REPORT: u8 = 1;
@@ -54,6 +65,9 @@ const OP_RELAY: u8 = 7;
 const OP_REACH: u8 = 8;
 const OP_LOCATE: u8 = 9;
 const OP_TUNNELLED: u8 = 10;
+const OP_PING: u8 = 11;
+const OP_PONG: u8 = 12;
+const OP_RTTS: u8 = 13;
 
 /// A player registered with a relay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +146,17 @@ pub enum Body {
         ip: IpAddr,
         open: bool,
     },
+    /// Another member asks for a [`Body::Pong`] with `nonce`, to time the round trip.
+    Ping {
+        nonce: u32,
+    },
+    /// The answer to a [`Body::Ping`].
+    Pong {
+        nonce: u32,
+    },
+    /// From a relay: its median round trip to each member it times (link_rtt.rs), by the
+    /// member's id, in whole milliseconds; at most [`MAX_RTTS`].
+    Rtts(Vec<(String, u16)>),
 }
 
 /// The longest event detail carried (JSON).
@@ -178,6 +203,9 @@ pub fn seal(key: &[u8; 32], from: &str, time: i64, body: &Body) -> Vec<u8> {
         Body::Reach { .. } => OP_REACH,
         Body::Locate { .. } => OP_LOCATE,
         Body::Tunnelled { .. } => OP_TUNNELLED,
+        Body::Ping { .. } => OP_PING,
+        Body::Pong { .. } => OP_PONG,
+        Body::Rtts(_) => OP_RTTS,
     });
     out.extend_from_slice(&time.to_be_bytes());
     put_text(&mut out, from);
@@ -252,6 +280,15 @@ pub fn seal(key: &[u8; 32], from: &str, time: i64, body: &Body) -> Vec<u8> {
         Body::Reach { to, nonce } => {
             put_addr(&mut out, *to);
             out.extend_from_slice(&nonce.to_be_bytes());
+        }
+        Body::Ping { nonce } | Body::Pong { nonce } => out.extend_from_slice(&nonce.to_be_bytes()),
+        Body::Rtts(rows) => {
+            let rows = &rows[..rows.len().min(MAX_RTTS)];
+            out.push(rows.len() as u8);
+            for (to, ms) in rows {
+                put_text(&mut out, to);
+                out.extend_from_slice(&ms.to_be_bytes());
+            }
         }
     }
     let m = mac(key, &out);
@@ -398,6 +435,17 @@ pub fn open(data: &[u8], key: &[u8; 32], now: i64) -> Option<(String, Body)> {
             at: r.addr()?,
             relay: r.text()?,
         },
+        OP_PING => Body::Ping { nonce: r.u32()? },
+        OP_PONG => Body::Pong { nonce: r.u32()? },
+        OP_RTTS => {
+            let n = usize::from(r.u8()?).min(MAX_RTTS);
+            let mut rows = Vec::with_capacity(n);
+            for _ in 0..n {
+                let to = r.text()?;
+                rows.push((to, u16::from_be_bytes(r.take(2)?.try_into().ok()?)));
+            }
+            Body::Rtts(rows)
+        }
         _ => return None,
     };
     Some((from, body))
@@ -471,6 +519,10 @@ mod tests {
                 ip: "2001:db8::7".parse().unwrap(),
                 open: false,
             },
+            Body::Ping { nonce: 0xdead_beef },
+            Body::Pong { nonce: 0xdead_beef },
+            Body::Rtts(vec![("sg1".into(), 182), ("mm".into(), 41)]),
+            Body::Rtts(Vec::new()),
         ] {
             assert_eq!(open(&seal(&key, "mm", 5, &body), &key, 5), Some(("mm".to_string(), body)));
         }
@@ -490,5 +542,17 @@ mod tests {
             loss: None,
         };
         assert!(seal(&[0; 32], &"y".repeat(MAX_TEXT), 0, &Body::Report(vec![reg; MAX_REGS])).len() <= 1300);
+        let rtts = Body::Rtts(vec![("x".repeat(MAX_TEXT), u16::MAX); MAX_RTTS + 5]);
+        let sealed = seal(&[0; 32], &"y".repeat(MAX_TEXT), 0, &rtts);
+        assert!(sealed.len() <= 1300);
+        let Some((_, Body::Rtts(rows))) = open(&sealed, &[0; 32], 0) else { panic!("opens") };
+        assert_eq!(rows.len(), MAX_RTTS, "the rest left out");
+    }
+
+    /// Answering a ping sends no more than came: a Pong is a Ping's size.
+    #[test]
+    fn a_pong_is_no_bigger_than_its_ping() {
+        let (ping, pong) = (seal(&[1; 32], "sg1", 9, &Body::Ping { nonce: 5 }), seal(&[1; 32], "sg1", 9, &Body::Pong { nonce: 5 }));
+        assert_eq!(ping.len(), pong.len());
     }
 }

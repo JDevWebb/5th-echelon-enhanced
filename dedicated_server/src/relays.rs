@@ -245,6 +245,10 @@ pub fn on_link(data: &[u8], src: std::net::SocketAddrV4, socket: &std::net::UdpS
             // and close (0.5.6's TE): the relay says it again every 20 s to keep the note fresh,
             // and Shmoe's 2 h tunnel left 403 "open" rows.
             if new {
+                // A host whose room let nobody in has a new path to the server (unjoinable.rs).
+                if open {
+                    crate::unjoinable::tunnel_opened(&name);
+                }
                 crate::session_events::note(
                     crate::session_events::Who::Name(name),
                     "tunnel",
@@ -253,6 +257,22 @@ pub fn on_link(data: &[u8], src: std::net::SocketAddrV4, socket: &std::net::UdpS
             }
         }
         crate::link::Body::Tunnelled { .. } => {}
+        // Another member timing its link to this one (link_rtt.rs): the same size back, a couple
+        // a second at most for each member.
+        crate::link::Body::Ping { nonce } => {
+            if let Some(own) = OWN_ID.get().filter(|_| crate::link_rtt::may_answer(&link.id)) {
+                let pong = crate::link::seal(&link.key, own, identity::now(), &crate::link::Body::Pong { nonce });
+                let _ = socket.send_to(&pong, src);
+            }
+        }
+        // Pongs go to link_rtt's own socket ([`pong`]), never here.
+        crate::link::Body::Pong { .. } => {}
+        // A relay's medians to the other members, for the players' ping estimates
+        // (ping_estimate.rs): only on the network's matchmaking server, only from a relay.
+        crate::link::Body::Rtts(rows) if NETWORK_RELAYS.load(Ordering::Relaxed) && !link.matchmaking => {
+            crate::ping_estimate::note(&link.id, rows);
+        }
+        crate::link::Body::Rtts(_) => {}
         crate::link::Body::Reach { to, nonce } => {
             if reach_allowed(to) {
                 crate::nat_helper::send_reach_for_another(socket, to, nonce);
@@ -279,6 +299,49 @@ pub fn on_link(data: &[u8], src: std::net::SocketAddrV4, socket: &std::net::UdpS
         crate::link::Body::Event { .. } => {}
     }
     None
+}
+
+/// A Pong in `data` from `src` (link_rtt.rs's socket): its sender's id and nonce, when it
+/// opens with the key of the link its sender names, from that link's address.
+pub fn pong(data: &[u8], src: std::net::SocketAddrV4) -> Option<(String, u32)> {
+    let sender = crate::link::sender(data)?;
+    let link = links().iter().find(|l| l.id == sender && l.ip == *src.ip()).cloned()?;
+    match crate::link::open(data, &link.key, identity::now())? {
+        (_, crate::link::Body::Pong { nonce }) => Some((link.id, nonce)),
+        _ => None,
+    }
+}
+
+/// The members this server holds a link to, but itself: their id, where their helper listens
+/// and the link's key (link_rtt.rs times each).
+pub fn link_targets() -> Vec<(String, std::net::SocketAddrV4, [u8; 32])> {
+    let own = OWN_ID.get();
+    links()
+        .iter()
+        .filter(|l| Some(&l.id) != own)
+        .map(|l| (l.id.clone(), std::net::SocketAddrV4::new(l.ip, l.port), l.key))
+        .collect()
+}
+
+/// A relay's medians as its link sends them ([`crate::link::Body::Rtts`]): whole milliseconds,
+/// at most [`crate::link::MAX_RTTS`].
+fn rtt_rows(report: Vec<crate::link_rtt::LinkRtt>) -> Vec<(String, u16)> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    report
+        .into_iter()
+        .map(|r| (r.to, r.ms.round().clamp(1.0, f64::from(u16::MAX)) as u16))
+        .take(crate::link::MAX_RTTS)
+        .collect()
+}
+
+/// The ids of the members this server holds a link to.
+pub fn link_ids() -> Vec<String> {
+    links().iter().map(|l| l.id.clone()).collect()
+}
+
+/// This server's id, as its link messages are sent.
+pub fn own_id() -> Option<String> {
+    OWN_ID.get().cloned()
 }
 
 /// When this relay last had a signed message from the network's matchmaking server (Unix
@@ -722,8 +785,9 @@ pub fn remote_advertised_for(name: &str, ip: std::net::IpAddr) -> Option<std::ne
     let std::net::IpAddr::V4(ip) = ip else { return None };
     let remote = REMOTE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let r = remote.get(&identity::name_key(name)).filter(|r| r.at.elapsed() < REMOTE_FRESH)?;
-    let same_24 = r.real.ip().octets()[..3] == ip.octets()[..3];
-    if !same_24 {
+    let how = address_match(*r.real.ip(), ip);
+    count_address_check(&r.relay, how);
+    if how == AddressMatch::Far {
         // Carrier-grade NAT can show a player at two addresses: said once in a while, so the
         // admins see why the relay's address wasn't taken (no addresses in it).
         let relay = r.relay.clone();
@@ -756,6 +820,75 @@ fn mismatch_told(name: &str) -> bool {
             true
         }
     }
+}
+
+/// How the address a relay saw a player at compares with the one this server sees them sign in
+/// from ([`remote_advertised_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddressMatch {
+    /// The same address.
+    Same,
+    /// Another address in the same /24 (carrier-grade NAT, say): the relay's word is taken.
+    Near,
+    /// Further apart (WARP and other VPNs, mobile networks): not taken, and the player's game
+    /// advertises the address it registered.
+    Far,
+}
+
+fn address_match(relay_saw: Ipv4Addr, here: Ipv4Addr) -> AddressMatch {
+    if relay_saw == here {
+        AddressMatch::Same
+    } else if relay_saw.octets()[..3] == here.octets()[..3] {
+        AddressMatch::Near
+    } else {
+        AddressMatch::Far
+    }
+}
+
+/// The address checks against each relay's reports since this server started, for the admin
+/// UI (metrics.rs): how often the address a relay saw a player at was the one they signed in
+/// from here, in the same /24 (taken), or further (not taken). The session event
+/// `relay_address_mismatch` says the last only once in ten minutes a player; these count all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AddressChecks {
+    /// The relay's server id.
+    pub relay: String,
+    pub checks: u64,
+    pub same: u64,
+    pub near: u64,
+    pub far: u64,
+}
+
+/// The most relays counted (more are the coordinator's list changing; they're few).
+const MAX_COUNTED_RELAYS: usize = MAX_RELAYS;
+static ADDRESS_CHECKS: Mutex<Vec<AddressChecks>> = Mutex::new(Vec::new());
+
+fn count_address_check(relay: &str, how: AddressMatch) {
+    let mut all = ADDRESS_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let i = match all.iter().position(|c| c.relay == relay) {
+        Some(i) => i,
+        None if all.len() < MAX_COUNTED_RELAYS => {
+            all.push(AddressChecks {
+                relay: relay.to_string(),
+                ..Default::default()
+            });
+            all.len() - 1
+        }
+        None => return,
+    };
+    let c = &mut all[i];
+    c.checks += 1;
+    match how {
+        AddressMatch::Same => c.same += 1,
+        AddressMatch::Near => c.near += 1,
+        AddressMatch::Far => c.far += 1,
+    }
+}
+
+/// The address checks so far, by relay ([`AddressChecks`]); empty on a server that isn't the
+/// network's matchmaking server (or before any player signed in through a relay elsewhere).
+pub fn address_checks() -> Vec<AddressChecks> {
+    ADDRESS_CHECKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// The relay elsewhere that reported `name` lately: its id, whether it relays them, and their
@@ -866,6 +999,7 @@ pub fn start_link(logger: slog::Logger) -> std::io::Result<std::thread::JoinHand
     std::thread::Builder::new().name("relay-link".into()).spawn(move || {
         let mut buf = [0u8; 1500];
         let mut last_report: Option<std::time::Instant> = None;
+        let mut last_rtts: Option<std::time::Instant> = None;
         let mut told_none = false;
         loop {
             if last_report.is_none_or(|t| t.elapsed() >= REPORT_EVERY) {
@@ -888,6 +1022,18 @@ pub fn start_link(logger: slog::Logger) -> std::io::Result<std::thread::JoinHand
                         let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                         for event in &events {
                             let _ = socket.send_to(&crate::link::seal(&link.key, own, identity::now(), event), to);
+                        }
+                    }
+                    // Its medians to the other members, for the players' ping estimates
+                    // (ping_estimate.rs); a matchmaking server from before them drops them.
+                    if last_rtts.is_none_or(|t| t.elapsed() >= crate::ping_estimate::SEND_EVERY) {
+                        last_rtts = Some(std::time::Instant::now());
+                        let rows: Vec<(String, u16)> = rtt_rows(crate::link_rtt::report());
+                        if !rows.is_empty() {
+                            let body = crate::link::Body::Rtts(rows);
+                            for link in &targets {
+                                let _ = socket.send_to(&crate::link::seal(&link.key, own, identity::now(), &body), std::net::SocketAddrV4::new(link.ip, link.port));
+                            }
                         }
                     }
                 }
@@ -980,6 +1126,39 @@ mod tests {
         assert_eq!(remote_advertised_for("Taken", seen), Some("5.6.7.8:40012".parse().unwrap()), "the first relay's stands");
         remote_report(&syd, vec![reg("Elsewhere", "198.51.100.1:13000", false)]);
         assert_eq!(remote_advertised_for("Elsewhere", seen), None, "an implausible report isn't kept");
+    }
+
+    /// Each check of a relay's word against where a player signs in from is counted for that
+    /// relay: the same address, the same /24 (taken), further (not taken); a player no relay
+    /// reported, or an IPv6 sign-in, isn't a check.
+    #[test]
+    fn address_checks_are_counted_by_relay() {
+        let link = Link {
+            id: "count-checks".into(),
+            ip: [5, 6, 7, 9].into(),
+            port: 21128,
+            ports: (40000, 40999),
+            key: [0; 32],
+            matchmaking: false,
+        };
+        let reg = |name: &str| crate::link::Reg {
+            name: name.into(),
+            real: "203.0.113.9:13000".parse().unwrap(),
+            advertise: "5.6.7.9:40012".parse().unwrap(),
+            relayed: true,
+            rtt_ms: None,
+            loss: None,
+        };
+        remote_report(&link, vec![reg("CountSame"), reg("CountNear"), reg("CountFar")]);
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert!(remote_advertised_for("CountSame", ip("203.0.113.9")).is_some());
+        assert!(remote_advertised_for("CountNear", ip("203.0.113.200")).is_some(), "the same /24 is taken");
+        assert!(remote_advertised_for("CountFar", ip("104.28.40.9")).is_none(), "further isn't");
+        assert!(remote_advertised_for("CountFar", ip("2001:db8::1")).is_none());
+        assert!(remote_advertised_for("CountNobody", ip("203.0.113.9")).is_none());
+        let counted = address_checks().into_iter().find(|c| c.relay == "count-checks").expect("counted");
+        assert_eq!((counted.checks, counted.same, counted.near, counted.far), (3, 1, 1, 1));
+        assert_eq!(address_match([10, 0, 0, 1].into(), [10, 0, 1, 1].into()), AddressMatch::Far, "a /24 apart");
     }
 
     #[test]
@@ -1113,5 +1292,19 @@ mod tests {
         assert_eq!(offered().len(), 1);
         assert!(ranges().contains(&syd));
         init(false);
+    }
+
+    /// A relay's reported median is whole milliseconds, never 0: a link under a millisecond
+    /// still counts as 1 ms for the ping estimates.
+    #[test]
+    fn sub_millisecond_relay_medians_are_sent_as_one() {
+        let report = vec![crate::link_rtt::LinkRtt {
+            to: "de1".into(),
+            ms: 0.3,
+            min_ms: 0.3,
+            answered: 4,
+            lost: 0,
+        }];
+        assert_eq!(rtt_rows(report), vec![("de1".to_string(), 1)]);
     }
 }

@@ -324,6 +324,11 @@ message RoomConnection {
     // traffic takes that route) whose game measures it (from 0.5.7).
     bool loss_known = 8;
     uint32 loss_tenths = 9;
+    // The caller's round trip to this player's game, estimated (0.5.9): the two games' legs to
+    // their helpers and, between two relays, the relays' own round trip. 0: no estimate (the
+    // caller's own row, either game not measured, both direct, a direct player at another
+    // helper than the relayed one's, the relays' round trip not known, or an older server).
+    uint32 estimate_ms = 10;
 }
 
 message SearchStatusRequest {}

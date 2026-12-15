@@ -2519,10 +2519,20 @@ impl Misc for MyMisc {
     /// A crash or freeze of the player's game, from its log at its next start (the add-on's
     /// crash_report.rs): a session event (`crash`) for the admin UI's Crashes page. Ten an hour
     /// at most: a game sends a run's last five.
+    ///
+    /// A silent end (0.5.9's F8: the run's log just stopped, no crash or freeze line) comes the
+    /// same way, from the launcher as the game goes or the add-on at the next start: kind
+    /// `silent_end`, its place the game's executable or nothing (there is no address). The
+    /// Crashes page keeps those apart from the crashes and freezes.
     async fn crash(&self, request: Request<misc::CrashRequest>) -> Result<Response<misc::CrashResponse>, Status> {
         let user_id = caller(&request)?;
         let r = request.into_inner();
-        if !matches!(r.kind.as_str(), "exception" | "freeze") || !crash_place(&r.place) {
+        let place_ok = match r.kind.as_str() {
+            "exception" | "freeze" => crash_place(&r.place),
+            "silent_end" => silent_end_place(&r.place),
+            _ => false,
+        };
+        if !place_ok {
             return Err(Status::invalid_argument("Not a crash"));
         }
         if !within(&CRASHES, user_id, 10, 3600) {
@@ -2545,7 +2555,15 @@ impl Misc for MyMisc {
         let release = from_log.unwrap_or(signed_in);
         let reported_after_s = (identity::now() - r.at).max(0);
         let place = printable(&r.place, 120);
-        warn!(self.logger, "Crash from {user_id}: {} at {place}{}", r.kind, if r.fatal { " (fatal)" } else { "" });
+        if r.kind == "silent_end" {
+            warn!(
+                self.logger,
+                "Silent end from {user_id}: {}",
+                if place.is_empty() { "game not named" } else { place.as_str() }
+            );
+        } else {
+            warn!(self.logger, "Crash from {user_id}: {} at {place}{}", r.kind, if r.fatal { " (fatal)" } else { "" });
+        }
         // The coordinator keeps strings of up to 200 characters and lists of up to 32 (16 frames are enough here): the
         // stack and callers go as their frames, the registers line as its parts.
         let parts = |text: &str, by: &str| {
@@ -2713,11 +2731,17 @@ impl Misc for MyMisc {
         let host = room.creator_id;
         let session = room.session_id;
         let with = self.storage.with_participants_async(vec![room], crate::storage::UrlsFor::Hosts).await.map_err(internal)?;
-        let players = with
+        let participants: Vec<_> = with.into_iter().flat_map(|g| g.participants).collect();
+        // The caller's own connection, for each other player's estimated ping (ping_estimate.rs).
+        let mine = participants.iter().find(|p| p.user_id == user_id).and_then(|p| crate::nat_helper::connection_of(&p.name));
+        let players = participants
             .into_iter()
-            .flat_map(|g| g.participants)
             .map(|p| {
                 let c = crate::nat_helper::connection_of(&p.name);
+                let estimate = match (&mine, &c) {
+                    (Some(me), Some(them)) if p.user_id != user_id => crate::ping_estimate::estimate(me, them, crate::ping_estimate::between),
+                    _ => None,
+                };
                 // Loss only for a relayed player (R11): their game traffic takes the route the
                 // pings measure; a direct player's goes straight to the other games.
                 let loss = c.as_ref().filter(|c| c.relayed).and_then(|c| c.loss);
@@ -2730,6 +2754,7 @@ impl Misc for MyMisc {
                     ping_ms: c.and_then(|c| c.rtt_ms).map_or(0, u32::from),
                     loss_known: loss.is_some(),
                     loss_tenths: loss.map_or(0, u32::from),
+                    estimate_ms: estimate.unwrap_or(0),
                     name: p.name,
                 }
             })
@@ -3827,6 +3852,13 @@ fn crash_place(place: &str) -> bool {
     }
 }
 
+/// A silent end's place as the add-on and launcher write it (`crash_log::silent_end`): the
+/// game's executable (`Blacklist_DX11_game.exe`), or nothing when the log didn't name it.
+fn silent_end_place(place: &str) -> bool {
+    place.is_empty()
+        || ((1..=64).contains(&place.len()) && place.to_ascii_lowercase().ends_with(".exe") && place.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+}
+
 #[cfg(test)]
 mod player_hours_tests {
     use std::sync::Arc;
@@ -3884,6 +3916,66 @@ mod crash_place_tests {
         assert!(!super::crash_place("a b.exe+0x1"));
         assert!(!super::crash_place("x.exe+0x123456789"));
         assert!(!super::crash_place("x.exe+0x12g"));
+    }
+
+    /// A silent end (0.5.9's F8) has no address: the game's executable or nothing.
+    #[test]
+    fn a_silent_ends_place_is_the_exe_or_nothing() {
+        assert!(super::silent_end_place("Blacklist_DX11_game.exe"));
+        assert!(super::silent_end_place("Blacklist_game.EXE"));
+        assert!(super::silent_end_place(""));
+        assert!(!super::silent_end_place("Blacklist_DX11_game.exe+0x6f205a"), "an address is a crash's");
+        assert!(!super::silent_end_place("d3d9.dll"));
+        assert!(!super::silent_end_place("a b.exe"));
+        assert!(!super::silent_end_place("[x](https://x.example).exe"));
+        assert!(!super::silent_end_place(&format!("{}.exe", "a".repeat(61))));
+        // A crash's place is still checked as before, and a silent end's isn't one.
+        assert!(!super::crash_place("Blacklist_DX11_game.exe"));
+    }
+}
+
+/// The game server takes a silent end (0.5.9's F8) as a `crash` request of its own kind, and
+/// refuses kinds it doesn't know.
+#[cfg(test)]
+mod crash_kind_tests {
+    use std::sync::Arc;
+
+    use server_api::misc::misc_server::Misc as _;
+    use server_api::misc::CrashRequest;
+    use tonic::Request;
+
+    #[test]
+    fn a_silent_end_is_taken_and_unknown_kinds_are_not() {
+        let (storage, dir) = crate::storage::tests::temp_storage("crash-kinds");
+        let misc = super::MyMisc {
+            logger: slog::Logger::root(slog::Discard, slog::o!()),
+            storage: Arc::new(storage),
+            debug_config: Arc::new(dedicated_server_config::DebugConfig::default()),
+        };
+        let ask = |kind: &str, place: &str| {
+            let mut r = Request::new(CrashRequest {
+                kind: kind.into(),
+                at: 1_800_000_000,
+                code: "the log just stopped, exit code not known".into(),
+                place: place.into(),
+                doing: "ran 299 s".into(),
+                fatal: true,
+                run_release: "0.5.9".into(),
+                ..Default::default()
+            });
+            // An id no other test's window uses (the rate limit is per player, process-wide).
+            r.metadata_mut().insert("user_id", "4000000001".parse().unwrap());
+            r
+        };
+        let call = |r| crate::storage::run(misc.crash(r)).unwrap();
+        assert!(call(ask("silent_end", "Blacklist_DX11_game.exe")).is_ok());
+        assert!(call(ask("silent_end", "")).is_ok(), "the log didn't name the game");
+        assert_eq!(call(ask("silent_end", "x.exe+0x1")).unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(call(ask("exception", "Blacklist_DX11_game.exe")).unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(call(ask("exit", "")).unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert!(call(ask("exception", "Blacklist_DX11_game.exe+0x6f205a")).is_ok());
+        drop(misc);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

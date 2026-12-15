@@ -1023,20 +1023,24 @@ mod tests {
         let private_room = storage.create_game_session(host, 1, private.into()).unwrap();
         storage.add_participants(1, private_room, vec![], vec![host]).unwrap();
         assert!(!storage.hosts_public_session(host).unwrap(), "private seats only");
+        assert!(!storage.is_public_room(private_room).unwrap(), "private seats only");
 
         let public = storage.create_game_session(host, 1, coop.into()).unwrap();
         assert!(!storage.hosts_public_session(host).unwrap(), "not in it yet");
         storage.add_participants(1, public, vec![], vec![host]).unwrap();
         assert!(storage.hosts_public_session(host).unwrap());
         assert!(!storage.hosts_public_session(other).unwrap());
+        assert!(storage.is_public_room(public).unwrap());
 
         // Announced invite-only: not public, whatever its seats.
         crate::storage::run(storage.set_advertised_session_async(host, Some(public), true, &[])).unwrap().unwrap();
         assert!(!storage.hosts_public_session(host).unwrap());
+        assert!(!storage.is_public_room(public).unwrap(), "invite-only");
         crate::storage::run(storage.set_advertised_session_async(host, Some(public), false, &[])).unwrap().unwrap();
         assert!(storage.hosts_public_session(host).unwrap());
         storage.delete_game_session(host, 1, public).unwrap();
         assert!(!storage.hosts_public_session(host).unwrap(), "ended");
+        assert!(!storage.is_public_room(public).unwrap(), "ended");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

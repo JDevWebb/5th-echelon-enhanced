@@ -70,6 +70,21 @@ pub fn accept(configured: Option<&str>) {
     let _ = ACCEPTED.set(keys);
 }
 
+/// Why a server takes no passes at all, when it's a relay of a network (`relay_only`) with no
+/// key of the matchmaking server's (`configured`, `[role] ticket_key`, as set) and none of its
+/// own (`issuing`): the network's players can't use it, though nothing else says so (its
+/// players' probes are refused one by one). None when it takes some, or isn't a relay.
+pub fn takes_none(relay_only: bool, issuing: bool, configured: Option<&str>) -> Option<&'static str> {
+    if !relay_only || issuing {
+        return None;
+    }
+    match configured.map(str::trim) {
+        None | Some("") => Some("[role] ticket_key isn't set"),
+        Some(k) if !identity::is_global_id(k) => Some("[role] ticket_key isn't a key"),
+        Some(_) => None,
+    }
+}
+
 /// `name`'s pass for today, for the sign-in answer (4 bytes of day, 64 of signature); None
 /// when this server doesn't sign them.
 pub fn issue(name: &str, key: Option<&nat_proto::SessionKey>) -> Option<Vec<u8>> {
@@ -215,6 +230,19 @@ mod tests {
         assert!(!plausible("Kiwi", 100, 100 + PASS_DAYS), "too old");
         assert!(!plausible("Kiwi", 101, 100), "dated ahead");
         assert!(!plausible(&"x".repeat(65), 100, 100), "no such name");
+    }
+
+    /// A relay with no key of the matchmaking server's takes no passes, and says why; a relay
+    /// with one, the matchmaking server itself and a game server of its own say nothing.
+    #[test]
+    fn a_relay_without_the_matchmaking_servers_key_is_told() {
+        let key = identity::Identity::from_secret(&[7; 32]).global_id();
+        assert_eq!(takes_none(true, false, None), Some("[role] ticket_key isn't set"));
+        assert_eq!(takes_none(true, false, Some(" ")), Some("[role] ticket_key isn't set"));
+        assert_eq!(takes_none(true, false, Some("not-a-key")), Some("[role] ticket_key isn't a key"));
+        assert_eq!(takes_none(true, false, Some(&key)), None);
+        assert_eq!(takes_none(true, true, None), None, "it signs its own");
+        assert_eq!(takes_none(false, false, None), None, "a game server of its own");
     }
 
     #[test]

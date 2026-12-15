@@ -157,6 +157,14 @@ pub struct Metrics {
     /// 0: none waiting).
     #[serde(skip_serializing_if = "is_zero")]
     pub recordings_unsent_secs: i64,
+    /// The network's matchmaking server: its checks of each relay's word on where a player is
+    /// against where they sign in from, since it started (relays::AddressChecks, 0.5.9).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relay_address_checks: Vec<crate::relays::AddressChecks>,
+    /// A relay or the matchmaking server: the round trip on its link to each other member,
+    /// the median of the last ten minutes (link_rtt.rs, 0.5.9).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub link_rtt: Vec<crate::link_rtt::LinkRtt>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -328,6 +336,8 @@ pub async fn collect(storage: &Storage) -> (Metrics, Vec<u32>) {
         uptime_secs: STARTED.get().map_or(0, |t| t.elapsed().as_secs()),
         geo: GEO.get().is_some_and(|g| g.ready()),
         recordings_unsent_secs: crate::recordings::oldest_unsent_secs(),
+        relay_address_checks: crate::relays::address_checks(),
+        link_rtt: crate::link_rtt::report(),
         ..Metrics::default()
     };
     if let Ok((online, total)) = storage.player_counts().await {

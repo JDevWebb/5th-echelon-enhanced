@@ -554,6 +554,8 @@ async fn session(logger: &Logger, name: String, ip: IpAddr, mut link: Link, serv
             "tunnel",
             serde_json::json!({ "open": true, "relay": false }),
         );
+        // A host whose room let nobody in has a new path to the server (unjoinable.rs).
+        crate::unjoinable::tunnel_opened(&name);
     }
     // At a relay: the matchmaking server is told whose sign-in comes from this port.
     if forwards {
