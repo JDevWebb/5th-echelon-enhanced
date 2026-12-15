@@ -22,7 +22,7 @@ export struct Row {
     // "field", "area" (several lines), "buttons", "item", "result", "code", "working", "rule",
     // "message" (a chat line), "mark" (the brand's mark and a heading, for empty pages), and
     // About's "caps" (a small heading), "about" (its head), "person", "support" and its
-    // smaller "support-strip".
+    // smaller "support-strip"; "relay-head" and "relay" (Settings › Network's relays).
     kind: string,
     id: string,
     label: string,
@@ -402,6 +402,51 @@ export component RowItem inherits Rectangle {
                     horizontal-alignment: right;
                     horizontal-stretch: 1;
                     wrap: word-wrap;
+                }
+            }
+            Rule {}
+        }
+        // A list of relays (Settings › Network) as a table: the heads of its columns, then a
+        // relay a row: its name, region, ping (mono; muted when it didn't answer, `on` false)
+        // and its marker (`placeholder`, in the accent or muted by `tone`).
+        if item.kind == "relay-head" || item.kind == "relay": VerticalLayout {
+            property <length> region-width: (root.width - 2 * root.pad-x) * 0.3;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 12px;
+                if item.kind == "relay-head": Caps { text: "RELAY"; horizontal-stretch: 1; overflow: elide; }
+                if item.kind == "relay-head": Caps { text: "REGION"; width: region-width; overflow: elide; }
+                if item.kind == "relay-head": Caps { text: "PING"; width: 84px; horizontal-alignment: right; }
+                if item.kind == "relay": Text {
+                    text: item.label;
+                    color: Theme.fg;
+                    font-weight: item.tone == "accent" ? 600 : 400;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if item.kind == "relay": Text {
+                    text: item.sub;
+                    color: Theme.soft;
+                    font-size: 13px;
+                    overflow: elide;
+                    width: region-width;
+                    vertical-alignment: center;
+                }
+                if item.kind == "relay": Text {
+                    text: item.text;
+                    font-family: Type.mono;
+                    font-size: 13px;
+                    color: item.on ? Theme.fg : Theme.muted;
+                    width: 84px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                Caps {
+                    text: item.kind == "relay" ? item.placeholder.to-uppercase() : "";
+                    color: item.tone == "accent" ? Theme.accent : Theme.muted;
+                    width: 64px;
+                    vertical-alignment: center;
                 }
             }
             Rule {}

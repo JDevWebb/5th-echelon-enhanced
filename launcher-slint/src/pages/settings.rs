@@ -51,6 +51,10 @@ pub struct SettingsPage {
     /// A lead tester's new known issue (title) and checklist item being written (BP16).
     beta_new_issue: String,
     beta_new_item: String,
+    /// The relays being measured (Settings › Network's Test again), on a thread of their own.
+    relays_probing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The server whose relays were measured on their own when the card first showed.
+    relays_asked: Option<String>,
 }
 
 impl SettingsPage {
@@ -80,6 +84,78 @@ impl SettingsPage {
     /// The connection test's results as if it had run (the screenshots).
     pub(crate) fn tested(&mut self, list: Vec<(String, String, String)>) {
         self.tests = Some(Ok(list));
+    }
+
+    /// Measures `server`'s relays on a thread of its own (never the page's: the page stays
+    /// usable), then shows Settings again. The pick is kept, as a start would keep it.
+    fn measure_relays(&mut self, app: &AppHandle, server: String) -> bool {
+        if !self.begin_relays_probe() {
+            return false;
+        }
+        let (probing, app) = (self.relays_probing.clone(), app.clone());
+        std::thread::spawn(move || {
+            let _ = launcher::task::guarded(|| {
+                launcher::services::rt().block_on(launcher::relays::measure(server));
+                Ok::<_, String>(())
+            });
+            probing.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = crate::tauri::Emitter::emit(&app, "settings", ());
+        });
+        true
+    }
+
+    /// Whether the Relays card should measure `server` on its own: no list cached for it, and
+    /// it hasn't been asked about yet.
+    fn relays_due(&self, listing: bool, server: &str) -> bool {
+        !listing && self.relays_asked.as_deref() != Some(server)
+    }
+
+    /// Takes the one probe slot; false when a measurement is already running.
+    fn begin_relays_probe(&self) -> bool {
+        !self.relays_probing.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Records `server` as asked only when its measurement actually started.
+    fn note_relays_asked(&mut self, server: &str, started: bool) -> bool {
+        if started {
+            self.relays_asked = Some(server.to_string());
+        }
+        started
+    }
+
+    /// The current server's relays and how the game uses them: its address, and the use.
+    fn relay_use(app: &AppHandle) -> Option<(String, launcher::relays::Use)> {
+        let running = crate::core::info(&app.state::<Launcher>().0).running;
+        let launcher = app.state::<Launcher>();
+        let inner = launcher.lock();
+        let g = inner.game.as_ref()?;
+        let server = g.cfg.current_profile()?.server.clone();
+        let n = &g.cfg.hook_config.networking;
+        let using = if running {
+            launcher::relays::Use::Running {
+                nat_host: n.nat_host.clone(),
+                // Through the server's own tunnel (not the one through a relay, SR).
+                tunnel: n.tunnel.as_ref().is_some_and(|t| t.via.is_none()),
+            }
+        } else {
+            launcher::relays::Use::Next {
+                tunnel: launcher::prefs::Prefs::tunnel_always() && !launcher::prefs::Prefs::sign_in_via_relay(),
+            }
+        };
+        Some((server, using))
+    }
+
+    fn relays(&mut self, app: &AppHandle, r: &mut Rows) {
+        let Some((server, using)) = Self::relay_use(app) else { return };
+        let listing = launcher::relays::last(&server);
+        // Not measured yet in this run: measured now, once, as a start would.
+        if self.relays_due(listing.is_none(), &server) {
+            let started = self.measure_relays(app, server.clone());
+            self.note_relays_asked(&server, started);
+        }
+        let probing = self.relays_probing.load(std::sync::atomic::Ordering::SeqCst);
+        let measured = listing.as_ref().map(|l| launcher::relays::measured_text(l.at, identity::now()));
+        relays_card(r, &launcher::relays::card(listing.as_ref(), &using), measured, probing);
     }
 
     pub fn set_size(&mut self, app: &AppHandle, size: f32) {
@@ -409,6 +485,11 @@ impl Screen for SettingsPage {
                     }
                 }
             }
+            "relays-test" => {
+                if let Some((server, _)) = Self::relay_use(app) {
+                    let _ = self.measure_relays(app, server);
+                }
+            }
             "check-network" => {
                 self.checking_network = true;
                 let _ = crate::settings::check_network(app, true);
@@ -637,9 +718,9 @@ impl SettingsPage {
                 .sub("The mercs' holographic sight is blurry and sits close to your face. This gives it the red dot's sight model, and the red dot the holographic's. Only the look changes. Takes effect the next time the game starts."),
         );
         r.add(
-            switch("quick_drop_emp", "Quick-drop EMP on the whistle key (Spies vs Mercs spies)", bo(g, "quick_drop_emp"))
+            switch("quick_drop_emp", "Quick-drop EMP on the whistle key (Spies vs Mercs Classic)", bo(g, "quick_drop_emp"))
                 .enabled(!running)
-                .sub("A spy drops their EMP with one press of the whistle key, as well as the game's double tap. Your key bindings stay as they are. Takes effect the next time the game starts."),
+                .sub("A spy in Spies vs Mercs Classic drops their EMP with one press of the whistle key, as well as the game's double tap. The Blacklist rules' EMP grenade isn't changed. Your key bindings stay as they are. Takes effect the next time the game starts."),
         );
         r.add_if(running, || note("Close the game to change the sight and EMP options."));
         let chat: Vec<(String, String)> = [("all", "Everyone"), ("team", "Team only"), ("off", "Off")]
@@ -735,6 +816,7 @@ impl SettingsPage {
             }
             None => {}
         }
+        self.relays(_app, r);
         r.card("Network adapter");
         r.add(note("The game uses one network adapter for matches: automatically, the one that reaches your server, chosen each time the game starts. Pin one only if your group plays over a VPN on purpose."));
         let mut options = vec![(String::new(), st(n, "automatic"))];
@@ -1332,6 +1414,52 @@ impl SettingsPage {
     }
 }
 
+/// Settings › Network's Relays card (0.5.9): the relays the server offers and the ping to each,
+/// to look at only (the nearest is always the one used); `measured` when, `probing` while
+/// they're measured again.
+pub(crate) fn relays_card(r: &mut Rows, card: &launcher::relays::Card, measured: Option<String>, probing: bool) {
+    use launcher::relays::Card;
+    use launcher::relays::Tag;
+    r.card("Relays");
+    // How the relay is chosen, where there's a choice among relays to show.
+    r.add_if(matches!(card, Card::List { .. } | Card::NotMeasured), || note(launcher::relays::EXPLAIN));
+    match card {
+        Card::NotMeasured => {
+            r.add_if(!probing, || note(launcher::relays::NOT_MEASURED));
+        }
+        Card::OwnOnly => {
+            r.add(text(launcher::relays::OWN_ONLY));
+        }
+        Card::Unreachable => {
+            r.add(warn(launcher::relays::UNREACHABLE));
+        }
+        Card::Tunnel => {
+            r.add(text(launcher::relays::TUNNEL));
+        }
+        Card::List { rows, notes } => {
+            r.add(relay_head());
+            for row in rows {
+                let tone = match row.tag {
+                    Tag::InUse | Tag::Picked => "accent",
+                    Tag::Tied => "muted",
+                    Tag::None => "",
+                };
+                r.add(relay(&row.name, &row.region, launcher::relays::ping_text(row.ms), row.tag.text(), tone, row.ms.is_some()));
+            }
+            for n in notes {
+                r.add(note(*n));
+            }
+        }
+    }
+    if probing {
+        r.add(working("Measuring the relays…"));
+    } else {
+        let mut row = line(measured.unwrap_or_default());
+        row = row.button(super::b("relays-test", "Test again"));
+        r.add(row);
+    }
+}
+
 fn notifications(v: &Value, r: &mut Rows) {
     let Some(n) = v.get("notifications").and_then(Value::as_array) else { return };
     let toasts = pairs(arr(v, "toasts"));
@@ -1366,4 +1494,44 @@ fn advanced(v: &Value, r: &mut Rows) {
     }
     r.add(note("For working out why two copies of the game refuse each other (\"a different version of the game\"): the game writes what its data version is made of to bl-dataversion.txt in its folder. Off, the file is deleted."));
     r.add(switch("log_data_version", "Write the game's data version (bl-dataversion.txt)", bo(v, "log_data_version")));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsPage;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Switching servers while the first server's relays are being measured must not record the
+    /// new server as asked: once the probe finishes, the new one is measured.
+    #[test]
+    fn switching_servers_while_probing_still_asks_the_new_one_afterwards() {
+        let mut page = SettingsPage {
+            relays_probing: Arc::new(AtomicBool::new(false)),
+            ..Default::default()
+        };
+        // The first server is due; its probe starts and is recorded as asked.
+        assert!(page.relays_due(false, "a.example"));
+        let started = page.begin_relays_probe();
+        assert!(started);
+        assert!(page.note_relays_asked("a.example", started));
+        assert_eq!(page.relays_asked.as_deref(), Some("a.example"));
+        // Switch to b while a's probe is still running: b is due, but the probe refuses to
+        // start, and b must not be recorded as asked.
+        assert!(page.relays_due(false, "b.example"));
+        let started = page.begin_relays_probe();
+        assert!(!started, "a probe is already running");
+        assert!(!page.note_relays_asked("b.example", started));
+        assert_eq!(page.relays_asked.as_deref(), Some("a.example"));
+        // a's probe finishes: b is still due and starts now.
+        page.relays_probing.store(false, Ordering::SeqCst);
+        assert!(page.relays_due(false, "b.example"));
+        let started = page.begin_relays_probe();
+        assert!(started);
+        assert!(page.note_relays_asked("b.example", started));
+        assert_eq!(page.relays_asked.as_deref(), Some("b.example"));
+        // A cached listing isn't measured again automatically.
+        assert!(!page.relays_due(true, "c.example"));
+    }
 }

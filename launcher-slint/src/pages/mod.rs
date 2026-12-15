@@ -231,6 +231,19 @@ pub fn pair(name: impl Into<String>, value: impl Into<String>, mono: bool) -> R 
         ..R::new("pair").text(value).on(mono)
     }
 }
+/// A relay in a list (Settings › Network): its name, region, ping (`answered` false: it didn't
+/// answer) and marker ("in use", "picked", "tied" or none) in `tone`.
+pub fn relay(name: &str, region: &str, ping: impl Into<String>, tag: &str, tone: &'static str, answered: bool) -> R {
+    R {
+        label: name.into(),
+        placeholder: tag.into(),
+        ..R::new("relay").sub(region).text(ping).tone(tone).on(answered)
+    }
+}
+/// The heads of a list of relays' columns.
+pub fn relay_head() -> R {
+    R::new("relay-head")
+}
 /// Tiles side by side, each a small heading, a value and a line under it (`addresses`: the
 /// values are addresses, in the mono type).
 pub fn stats(tiles: &[(&str, String, String)], addresses: bool) -> R {

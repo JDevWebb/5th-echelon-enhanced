@@ -87,6 +87,28 @@ pub fn run(dir: PathBuf) -> Result<(), slint::PlatformError> {
             set: settings,
             size: None,
         },
+        // Settings › Network's relays: eight, one far, one not answering, a long name; none
+        // offered; through the tunnel; the saved list (the server didn't answer).
+        Shot {
+            name: "settings-relays",
+            set: |w| settings_relays(w, "list"),
+            size: None,
+        },
+        Shot {
+            name: "settings-relays-none",
+            set: |w| settings_relays(w, "none"),
+            size: None,
+        },
+        Shot {
+            name: "settings-relays-tunnel",
+            set: |w| settings_relays(w, "tunnel"),
+            size: None,
+        },
+        Shot {
+            name: "settings-relays-saved",
+            set: |w| settings_relays(w, "saved"),
+            size: None,
+        },
         Shot {
             name: "friends",
             set: friends,
@@ -145,6 +167,11 @@ pub fn run(dir: PathBuf) -> Result<(), slint::PlatformError> {
         Shot {
             name: "chat",
             set: chat,
+            size: None,
+        },
+        Shot {
+            name: "chat-long",
+            set: chat_long,
             size: None,
         },
         Shot {
@@ -485,6 +512,74 @@ fn settings(w: &AppWindow) {
     r.add(result("Server config", "ok", ""));
     r.add(result("Signing in to the game service", "warn", "Slow to answer (900 ms)"));
     r.add(result("The server's helper for playing over the internet", "fail", "No answer on UDP 13000"));
+    w.set_page_rows(rows(r.done()));
+}
+
+/// Settings › Network with its Relays card as `case` has it ("list", "none", "tunnel", "saved"),
+/// built by the page's own code.
+fn settings_relays(w: &AppWindow, case: &str) {
+    use launcher::relays::card;
+    use launcher::relays::measured_text;
+    use launcher::relays::Listed;
+    use launcher::relays::Listing;
+    use launcher::relays::Source;
+    use launcher::relays::Use;
+
+    use crate::pages::*;
+    settings(w);
+    w.set_page_summary(s("Network"));
+    w.set_page_section(s("network"));
+    let relay = |id: &str, name: &str, region: &str, ms: Option<u32>| Listed {
+        id: id.into(),
+        name: name.into(),
+        region: region.into(),
+        host: format!("{id}.example.org"),
+        ms,
+    };
+    let mut l = Listing {
+        at: 0,
+        from: Source::Server,
+        relays: vec![
+            relay("ca1", "Canada (Beauharnois)", "North America", Some(212)),
+            relay("de1", "Germany (Falkenstein)", "Europe", Some(18)),
+            relay("au1", "Australia (Sydney)", "Oceania", Some(298)),
+            relay("fr1", "France (Gravelines)", "Europe", Some(27)),
+            relay("sg1", "Singapore", "Asia", Some(171)),
+            relay("us1", "United States (Hillsboro, Oregon), the long way round", "North America", Some(163)),
+            relay("cl1", "Chile (Santiago)", "South America", None),
+            relay("gb1", "United Kingdom (London)", "Europe", Some(29)),
+        ],
+        picked: Some("de1".into()),
+    };
+    let next = Use::Next { tunnel: false };
+    let card = match case {
+        "none" => {
+            l.relays.clear();
+            l.picked = None;
+            card(Some(&l), &next)
+        }
+        "tunnel" => {
+            l.relays.iter_mut().for_each(|r| r.ms = None);
+            l.picked = None;
+            card(Some(&l), &Use::Running { nat_host: None, tunnel: true })
+        }
+        "saved" => {
+            l.from = Source::Saved;
+            l.relays.iter_mut().for_each(|r| r.ms = None);
+            l.picked = None;
+            card(Some(&l), &next)
+        }
+        _ => card(Some(&l), &next),
+    };
+    let mut r = Rows::default();
+    r.card("Connection test");
+    r.add(result("Server config", "ok", ""));
+    r.add(result("The server's helper for playing over the internet", "ok", "the relay Germany (Falkenstein)"));
+    crate::pages::settings::relays_card(&mut r, &card, Some(measured_text(0, 180)), false);
+    r.card("Network adapter");
+    r.add(note(
+        "The game uses one network adapter for matches: automatically, the one that reaches your server, chosen each time the game starts.",
+    ));
     w.set_page_rows(rows(r.done()));
 }
 
@@ -1254,6 +1349,32 @@ fn chat(w: &AppWindow) {
         Some(5),
         Some("7"),
     );
+}
+
+/// Chat's Global scrolled to the newest, with long messages wrapping over two to four lines one
+/// after another from the same sender, between short ones: each line as high as its text wraps
+/// at the log's real width (no line drawn over the one before).
+fn chat_long(w: &AppWindow) {
+    let k = "K7QF2M9DAAAA";
+    let long = [
+        "honestly the new co-op patch feels so much better, the guards actually react when you take one of them down in the open and the whole level plays different because of it",
+        "and before anyone asks: yes, both of you want the same settings ticked in the launcher before you start, otherwise the second player sits on the loading screen for a while and then drops back",
+        "just saying",
+        "anyway the thing I wanted to say is that the extraction on Penthouse is way easier if the spy goes up the pipes on the left side, the mercs never look there and the drone can't see it either from the lower floor, so you get a free run to the terminal most rounds",
+    ];
+    let mut m = Vec::new();
+    let mut id = 1;
+    for round in 0..3 {
+        m.push(said(id, round * 3, "T4MS1NAAAAAA", "Tamsin", "gg", false, false, false));
+        id += 1;
+        for text in long {
+            m.push(said(id, round * 3 + 1, k, "Kestrel", text, false, true, false));
+            id += 1;
+        }
+        m.push(said(id, round * 3 + 2, "N1GHTAAAAAAA", "Nightshade", "fair enough", true, false, false));
+        id += 1;
+    }
+    chat_page(w, "global", None, chat_view(m, "", false, ""), None, None);
 }
 
 /// A direct message: Kestrel's strip with Join, yesterday's lines and today's, a line picked.
