@@ -155,6 +155,12 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
             .into_iter()
             .partition(|(session, _)| invitation_search || !crate::match_started::refusing(session.session_id));
         let started = started.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count();
+        // Nor one whose joins have been failing from several networks with nobody getting in
+        // (unjoinable.rs): its host's game looks fine to the server, but nobody can reach it.
+        let (scanned, unjoinable): (Vec<_>, Vec<_>) = scanned
+            .into_iter()
+            .partition(|(session, _)| invitation_search || !crate::unjoinable::hidden(session.session_id));
+        let unjoinable = unjoinable.iter().filter(|(_, attrs)| answers(&req_attrs, attrs, false)).count();
         // Nor a match whose free seats are promised to the players waiting for it
         // (match_queue.rs): they're let in first. An invitation goes where it was asked to.
         let now = std::time::Instant::now();
@@ -307,6 +313,10 @@ impl<CI> GameSessionExProtocolServerTrait<CI> for GameSessionExProtocolServerImp
         if started > 0 {
             info!(logger, "Left out {started} matches whose hosts are turning joiners away");
             detail["started"] = serde_json::json!(started);
+        }
+        if unjoinable > 0 {
+            info!(logger, "Left out {unjoinable} matches that let nobody in");
+            detail["unjoinable"] = serde_json::json!(unjoinable);
         }
         if steered {
             info!(logger, "{user_id} asked for a new match: nothing found, so the game hosts");

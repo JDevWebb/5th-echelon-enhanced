@@ -143,6 +143,7 @@ mod tracking;
 mod tracking_ext;
 mod tunnel;
 mod ubi_acc_mgmt;
+mod unjoinable;
 mod unreachable;
 mod uplay_win;
 mod uploads;
@@ -159,6 +160,8 @@ fn end_play(logger: &slog::Logger, storage: &Storage, user_id: u32) {
         relay_moves::signed_out(&name);
     }
     join_fallback::joins().signed_out(user_id);
+    // Their rooms end with them; none stays hidden (unjoinable.rs).
+    unjoinable::rooms().host_changed(user_id);
     fair_play_beats::beats().signed_out(user_id);
     if let Err(e) = storage.end_play(user_id) {
         error!(logger, "ending the play session of {user_id} failed: {e}");
@@ -294,6 +297,9 @@ fn start_server(logger: &slog::Logger, ctx: &Context, storage: &Arc<Storage>, de
         let (rooms_storage, rooms_logger) = (Arc::clone(storage), logger.clone());
         server.stale_connection_handler = Some(Box::new(move |ci: ClientInfo| {
             let (Some(user_id), Some(conn)) = (ci.user_id, ci.connection_id) else { return };
+            // A host whose rooms let nobody in is on a new connection: they're listed again
+            // (unjoinable.rs).
+            unjoinable::host_changed(user_id, "new_connection");
             let rooms = game_session::rooms_of(user_id, conn);
             if !rooms.is_empty() {
                 // A takeover a member parked for this host goes through before its rooms end.

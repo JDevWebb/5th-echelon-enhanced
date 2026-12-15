@@ -1216,19 +1216,49 @@ impl Storage {
             // A player is a guest of one match (and one party) at a time: joining another
             // leaves the last. Guests count towards a room being full ([`room_full_sql`]),
             // which hides it from matchmaking, so one account joining room after room would
-            // otherwise hide every public lobby from everyone else.
+            // otherwise hide every public lobby from everyone else. The friend search's
+            // pre-add puts a player among a room's participants before their game joins:
+            // left there, a join that finishes elsewhere leaves them counted in both (a
+            // ghost seat). So leave every other open room of the kind, participant or guest,
+            // and end one nobody is left in.
             if added {
                 let kind = attribute_sql(113);
                 let kind_of_this = kind.replace("g.attributes", "t.attributes");
-                sqlx::query(&format!(
-                    "DELETE FROM guests WHERE user_id = ?1 AND game_id != ?2 AND game_id IN (
-                       SELECT g.id FROM game_sessions g WHERE g.destroyed_at IS NULL
-                         AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2))"
+                let others: Vec<u32> = sqlx::query_scalar(&format!(
+                    "SELECT g.id FROM game_sessions g
+                     WHERE g.destroyed_at IS NULL AND g.id != ?2 AND g.creator_id != ?1
+                       AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)
+                       AND (EXISTS (SELECT 1 FROM participants p WHERE p.game_id = g.id AND p.user_id = ?1)
+                            OR EXISTS (SELECT 1 FROM guests gu WHERE gu.game_id = g.id AND gu.user_id = ?1))"
                 ))
                 .bind(user_id)
                 .bind(session_id)
-                .execute(&self.pool)
+                .fetch_all(&self.pool)
                 .await?;
+                for other in others {
+                    sqlx::query("DELETE FROM participants WHERE game_id = ? AND user_id = ?")
+                        .bind(other)
+                        .bind(user_id)
+                        .execute(&self.pool)
+                        .await?;
+                    sqlx::query("DELETE FROM guests WHERE game_id = ? AND user_id = ?")
+                        .bind(other)
+                        .bind(user_id)
+                        .execute(&self.pool)
+                        .await?;
+                    // Out of it: their time in it ends (R2).
+                    self.close_stints(players::Stints::UserInGame(user_id, other), players::StintEnd::Now).await?;
+                    let left: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM participants WHERE game_id = ?1) + (SELECT COUNT(*) FROM guests WHERE game_id = ?1)")
+                        .bind(other)
+                        .fetch_one(&self.pool)
+                        .await?;
+                    if left == 0 {
+                        sqlx::query("UPDATE game_sessions SET destroyed_at = CURRENT_TIMESTAMP WHERE id = ? AND destroyed_at IS NULL")
+                            .bind(other)
+                            .execute(&self.pool)
+                            .await?;
+                    }
+                }
                 sqlx::query("INSERT OR IGNORE INTO past_members (game_id, user_id) VALUES (?, ?)")
                     .bind(session_id)
                     .bind(user_id)
@@ -1991,11 +2021,12 @@ impl Storage {
     }
 
     /// The other open rooms of the same kind as `session_id` (a match, a party) that `user_id`
-    /// is a participant of without hosting: where the friend search's pre-add of them into
-    /// `session_id` leaves them as well. A player is in one match at a time (a guest's join
-    /// already takes them out of the last, [`Self::add_guest`]); a participant the game never
-    /// removed stayed counted in the room it was added to and never entered (Cloud's match 965,
-    /// 5 Dec 2026: seven players counted as eight).
+    /// is a participant or a guest of without hosting: where the friend search's pre-add of
+    /// them into `session_id` leaves them as well, or where their earlier guest join left them.
+    /// A player is in one match at a time (a guest's join already takes them out of the last,
+    /// [`Self::add_guest`]); a participant the game never removed stayed counted in the room
+    /// it was added to and never entered (Cloud's match 965, 5 Dec 2026: seven players counted
+    /// as eight), and the same guest seat was left by a search after a search join (0.5.9).
     pub fn other_rooms_of_kind(&self, user_id: u32, session_id: u32) -> Result<Vec<u32>> {
         let kind = attribute_sql(113);
         let kind_of_this = kind.replace("g.attributes", "t.attributes");
@@ -2003,7 +2034,12 @@ impl Storage {
             sqlx::query_scalar(&format!(
                 "SELECT g.id FROM game_sessions g JOIN participants p ON p.game_id = g.id
                  WHERE p.user_id = ?1 AND g.id != ?2 AND g.creator_id != ?1 AND g.destroyed_at IS NULL
-                   AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)"
+                   AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)
+                 UNION
+                 SELECT g.id FROM game_sessions g JOIN guests gu ON gu.game_id = g.id
+                  WHERE gu.user_id = ?1 AND g.id != ?2 AND g.creator_id != ?1 AND g.destroyed_at IS NULL
+                    AND {kind} = (SELECT {kind_of_this} FROM game_sessions t WHERE t.id = ?2)
+                 ORDER BY 1"
             ))
             .bind(user_id)
             .bind(session_id)
@@ -2277,6 +2313,19 @@ impl Storage {
                AND NOT {PRIVATE_SEATS_ONLY}"
         ))
         .bind(host)
+        .fetch_one(&self.pool))??;
+        Ok(n > 0)
+    }
+
+    /// Whether `room` is live and anyone may join it, as [`Self::hosts_public_session`] counts
+    /// rooms (not announced invite-only, not private seats only).
+    pub fn is_public_room(&self, room: u32) -> Result<bool> {
+        let n: i64 = run(sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM game_sessions g WHERE g.id = ? AND g.destroyed_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM advertised_sessions a WHERE a.session_id = g.id AND a.user_id = g.creator_id AND a.invite_only = 1)
+               AND NOT {PRIVATE_SEATS_ONLY}"
+        ))
+        .bind(room)
         .fetch_one(&self.pool))??;
         Ok(n > 0)
     }
@@ -2689,6 +2738,41 @@ pub(crate) mod tests {
         let db = dir.join("test.db");
         let logger = Logger::root(slog::Discard, slog::o!());
         (Storage::open(logger, db.to_str().unwrap()).unwrap(), dir)
+    }
+
+    /// A user with an id of the test's choosing, clear of the ids other tests' accounts get
+    /// (what the module's process-wide state, e.g. unjoinable.rs, keys by).
+    pub(crate) fn insert_user_with_id(storage: &Storage, id: u32, username: &str) {
+        run(async {
+            sqlx::query(
+                "INSERT INTO users (id, username, password_hash, ubi_id, name_key, token_epoch, tickets_after)
+                 VALUES (?, ?, 'x', ?, ?, 1, unixepoch())",
+            )
+            .bind(id)
+            .bind(username)
+            .bind(format!("ubi-{id}"))
+            .bind(name_key(username))
+            .execute(&storage.pool)
+            .await
+        })
+        .unwrap()
+        .unwrap();
+    }
+
+    /// A game session with an id of the test's choosing, clear of the ids other tests' rooms
+    /// get (what the module's process-wide state keys by).
+    pub(crate) fn insert_game_session_with_id(storage: &Storage, id: u32, creator: u32, type_id: u32, attributes: &str) {
+        run(async {
+            sqlx::query("INSERT INTO game_sessions (id, type_id, creator_id, attributes) VALUES (?, ?, ?, ?)")
+                .bind(id)
+                .bind(type_id)
+                .bind(creator)
+                .bind(attributes)
+                .execute(&storage.pool)
+                .await
+        })
+        .unwrap()
+        .unwrap();
     }
 
     /// Lobby chat goes to the match a player joined, not the party they made after it.
@@ -3670,6 +3754,53 @@ pub(crate) mod tests {
         storage.add_participants(1, target, vec![], vec![host_b]).unwrap();
         assert_eq!(storage.other_rooms_of_kind(mover, target).unwrap(), vec![old_match], "not the party, not their own match");
         assert!(storage.other_rooms_of_kind(host_b, target).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A friend search's pre-add leaves a participant row in the room it offered; joining a
+    /// different match from a search leaves that room too, and ends it when they were the last
+    /// member in it (0.5.9: ghost seats counted in two rooms at once).
+    #[test]
+    fn a_guest_join_leaves_the_friend_searches_pre_added_seat() {
+        let (storage, dir) = temp_storage("pre-added-seat");
+        let mut ids = vec![];
+        for name in ["PreHostA", "PreHostB", "PreMover"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host_a, host_b, mover] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let old_match = storage.create_game_session(host_a, 1, match_attrs.into()).unwrap();
+        // The pre-add put the mover in, with nobody else in that room now.
+        storage.add_participants(1, old_match, vec![mover], vec![]).unwrap();
+        let target = storage.create_game_session(host_b, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, target, vec![], vec![host_b]).unwrap();
+
+        assert!(storage.add_guest(target, mover, false).unwrap());
+        assert!(!run(storage.is_in_session(mover, old_match)).unwrap().unwrap(), "the old seat is gone");
+        assert!(storage.session_members(old_match).unwrap().is_none(), "nobody left in it: ended");
+        assert!(storage.is_guest(target, mover).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A search join left a guest seat in the old match; the friend search's pre-add finds
+    /// that room too, so leaving it there doesn't leave a guest counted in two matches.
+    #[test]
+    fn other_rooms_of_the_kind_include_a_guest_seat() {
+        let (storage, dir) = temp_storage("other-rooms-guest");
+        let mut ids = vec![];
+        for name in ["GuestHostA", "GuestHostB", "GuestMover"] {
+            storage.register_user(name, "pw", Some(name)).unwrap();
+            ids.push(storage.find_user_id_by_name(name).unwrap().unwrap());
+        }
+        let [host_a, host_b, mover] = ids[..] else { unreachable!() };
+        let match_attrs = "113 => 0;102 => 7;3 => 4;4 => 0";
+        let old_match = storage.create_game_session(host_a, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, old_match, vec![], vec![host_a]).unwrap();
+        assert!(storage.add_guest(old_match, mover, false).unwrap());
+        let target = storage.create_game_session(host_b, 1, match_attrs.into()).unwrap();
+        storage.add_participants(1, target, vec![], vec![host_b]).unwrap();
+        assert_eq!(storage.other_rooms_of_kind(mover, target).unwrap(), vec![old_match]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

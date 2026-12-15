@@ -204,6 +204,15 @@ pub(crate) fn test_keys() {
     let _ = KEYS.set(Keys { ticket: [1; 32], cookie: [2; 32] });
 }
 
+/// Registers `name` with this helper for a test (`relayed` or direct, from a public address).
+#[cfg(test)]
+pub(crate) fn test_register(name: &str, addr: SocketAddrV4, relayed: bool) {
+    let table = Arc::clone(TABLE.get_or_init(|| Arc::new(Mutex::new(Table::new(NatConfig::default(), Ipv4Addr::new(192, 0, 2, 1))))));
+    let now = Instant::now();
+    let (flags, mapping) = if relayed { (probe_flags::WANT_RELAY, None) } else { (0, Some(addr)) };
+    table.lock().unwrap_or_else(std::sync::PoisonError::into_inner).probe(addr, flags, 1, mapping, name, now);
+}
+
 /// Days a ticket works: the day it was issued and the next six. The game
 /// gets a new one each time it signs in to the API (at every start), so
 /// only a game left running for a week loses its relay; a ticket someone

@@ -273,6 +273,8 @@ pub fn joined(user: u32, room: u32, via: &'static str) {
     // A join that worked, for moving players whose joins keep failing (join_fallback.rs).
     crate::join_fallback::joins().worked(user, room, Instant::now());
     note(Who::Id(user), "join", json!({ "room": room, "via": via }));
+    // And a room hidden as letting nobody in is back (unjoinable.rs).
+    crate::unjoinable::joined(room);
 }
 
 /// Forgets `user`'s joins: their game signed in again (a restart, or a crash), and its join
@@ -341,6 +343,7 @@ pub fn room_ended(room: u32) {
     queue().lock().unwrap_or_else(std::sync::PoisonError::into_inner).joins.retain(|(_, r), _| *r != room);
     // What its host's game said of it goes too (the Matches tab).
     crate::lobbies::ended(room);
+    crate::unjoinable::rooms().ended(room);
 }
 
 /// Notes that `user`'s game kept sending but never acknowledged `packets` of the server's

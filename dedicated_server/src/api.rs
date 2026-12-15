@@ -759,6 +759,10 @@ impl Friends for MyFriends {
         if !self.storage.with_blocker_among_async(me, &[room]).await.map_err(internal)?.is_empty() {
             return reply(JoinStatus::NotFound, GONE);
         }
+        // Left out of the list as letting nobody in (unjoinable.rs): a pick from an older list.
+        if crate::unjoinable::hidden(room) {
+            return reply(JoinStatus::Started, "That match isn't letting players in now - pick another, or start a new one.");
+        }
         if crate::match_started::refusing(room) {
             if crate::match_queue::of(room, me, std::time::Instant::now()).1 > 0 {
                 queue_event(me, serde_json::json!({ "room": room, "host": host, "told": "refusing" }));
@@ -900,7 +904,8 @@ impl Friends for MyFriends {
         let online = self.storage.player_counts().await.map_or(0, |(online, _)| online);
         let under_way = |room: u32| crate::match_started::under_way_for(room).or_else(|| crate::match_started::started(room).then_some(std::time::Duration::ZERO));
         let ping = |other: u32| crate::far_rooms::estimate_by_relays(me, other).or_else(|| crate::far_rooms::estimate_ms(mine?, crate::metrics::address_of(other)?));
-        let moved_on = |room: u32| crate::game_session::host_migrated_to(room).is_some();
+        // A room a migration moved on from, or one that lets nobody in (unjoinable.rs): left out.
+        let moved_on = |room: u32| crate::game_session::host_migrated_to(room).is_some() || crate::unjoinable::hidden(room);
         let now = std::time::Instant::now();
         let queue = |room: u32| crate::match_queue::of(room, me, now);
         let live = crate::lobbies::Live {

@@ -156,10 +156,15 @@ fn taken_over_by(session_id: u32) -> Option<(u32, u32)> {
     takeovers().get(&session_id).filter(|t| t.at.elapsed() < SPLIT_AFTER_LEAVING).map(|t| (t.to, t.by))
 }
 
-/// Whether the new host's game removed `user_id` from the session that took `session_id` over
-/// ([`removed_while_waiting`]).
-fn removed_from_takeover(session_id: u32, user_id: u32) -> bool {
-    takeovers().get(&session_id).is_some_and(|t| t.removed.contains(&user_id))
+/// The session a member's split of `session_id` made while its host was still in it, lately,
+/// unless the new host's game removed `user_id` from it ([`removed_while_waiting`]): then
+/// their own split carries on without it.
+fn taken_over_for(session_id: u32, user_id: u32) -> Option<(u32, u32)> {
+    let waiting = takeovers();
+    waiting
+        .get(&session_id)
+        .filter(|t| t.at.elapsed() < SPLIT_AFTER_LEAVING && !t.removed.contains(&user_id))
+        .map(|t| (t.to, t.by))
 }
 
 /// Notes the members of `from` that a host migration moved to `to`: they joined it, and
@@ -2112,7 +2117,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         // follows the new host, so it moves along now.
         // Not one the new host's game removed from it: that game left them out, so theirs
         // carries on without it, in a session of its own (the split below).
-        if let Some((to, by)) = taken_over_by(key.session_id).filter(|_| !removed_from_takeover(key.session_id, user_id)) {
+        if let Some((to, by)) = taken_over_for(key.session_id, user_id) {
             if by != user_id {
                 let (moved, ended) = rmc_err!(self.storage.move_members(key.session_id, to, by, Some(user_id), &[]), logger, "error moving a member along")?;
                 let along = !moved.is_empty()
@@ -2684,7 +2689,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         // invited to (storage checks), and not faster than a game joins (JoinSession names any
         // id: a client looping over them would be a guest of every match).
         let mut admitted = invited;
-        if crate::rate_limit::game_requests().check(user_id) {
+        let paced = crate::rate_limit::game_requests().check(user_id);
+        if paced {
             match self.storage.add_guest(key.session_id, user_id, invited) {
                 Ok(true) => {
                     joined([user_id], key.session_id);
@@ -2693,19 +2699,6 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
                 Ok(false) => {}
                 Err(e) => warn!(logger, "Couldn't note {user_id} in session {}: {e}", key.session_id),
             }
-            // Sessions' join event too, at the same pace: each is kept, and remembered for
-            // ten minutes to match the join with how it went.
-            crate::session_events::joined(
-                user_id,
-                key.session_id,
-                if invited {
-                    "invite"
-                } else if asked {
-                    "join-now"
-                } else {
-                    "search"
-                },
-            );
         }
         // In the match's players (their matches played) only if they're in it: JoinSession
         // names any id, and a stranger's joins of a private match counted for them and the
@@ -2714,6 +2707,24 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
             admitted = crate::storage::run(self.storage.is_in_session(user_id, key.session_id)).is_ok_and(|r| r.unwrap_or(false));
         }
         if admitted {
+            // Sessions' join event, at the same pace as the guest note: each is kept, and
+            // remembered for ten minutes to match the join with how it went. Only for a real
+            // admission into someone else's room: a host's own JoinSession (a game following
+            // its room) didn't join it, and an unadmitted one mustn't unhide it.
+            let host = rmc_err!(self.storage.session_creator(key.session_id), logger, "error reading session")?;
+            if paced && host != Some(user_id) {
+                crate::session_events::joined(
+                    user_id,
+                    key.session_id,
+                    if invited {
+                        "invite"
+                    } else if asked {
+                        "join-now"
+                    } else {
+                        "search"
+                    },
+                );
+            }
             self.note_match_players(logger, key.session_id, [user_id]);
             self.drop_other_invites(logger, user_id, key.session_id);
         }
@@ -3110,8 +3121,13 @@ pub(crate) fn note_failed_join(storage: &Storage, logger: &Logger, user_id: u32,
         let moves = crate::join_fallback::joins().failed(user_id, join.room, std::time::Instant::now(), |room| {
             storage.room_of_failed_join(room).ok().flatten().map(|(creator, _, _)| creator)
         });
-        for user in moves {
-            move_to_relay(storage, logger, user, "failed_joins");
+        let actually_moved: Vec<u32> = moves.into_iter().filter(|&user| move_to_relay(storage, logger, user, "failed_joins")).collect();
+        // A public match whose joins keep failing from several networks is left out of
+        // searches for a while (unjoinable.rs): not when this failure moved the joiner or the
+        // host to the relay (the joiner's fault, or the host's path is new). An already-relayed
+        // host's move is a no-op, and the failure still counts.
+        if !actually_moved.contains(&user_id) {
+            note_unjoinable(storage, logger, user_id, &join, code, &actually_moved);
         }
         // A join into a player relayed at a relay the joiner's game doesn't know can't work:
         // moved at the first one.
@@ -3137,6 +3153,70 @@ pub(crate) fn note_failed_join(storage: &Storage, logger: &Logger, user_id: u32,
         },
         join.reported_room.map(|r| format!(" (the game said session {r})")).unwrap_or_default()
     );
+}
+
+/// A failed join counted against its room's host (unjoinable.rs): a connection that didn't
+/// come up (CONNECTION_FAILED, or the add-on seeing the join give up), into a live public
+/// match the server gave this joiner, not their own, not one whose host is going away or
+/// handed it on, and not from a game that can't reach that host at all. Hidden from searches
+/// once it lets nobody in.
+fn note_unjoinable(storage: &Storage, logger: &Logger, joiner: u32, join: &FailedJoin, code: u32, moves: &[u32]) {
+    const CONNECTION_FAILED: u32 = 0xb08a_1a05;
+    if join.own || join.follows || join.outcome != crate::reports::JoinOutcome::Failed || !matches!(code, CONNECTION_FAILED | crate::reports::NEVER_GOT_IN) {
+        return;
+    }
+    let Ok(Some((host, ended, attributes))) = storage.room_of_failed_join(join.room) else {
+        return;
+    };
+    if ended || host == joiner || moves.contains(&host) || attribute_value(&attributes, 113) != Some(0) || host_migrated_to(join.room).is_some() {
+        return;
+    }
+    // The room the server gave them (a made-up report mustn't hide anyone's match).
+    let given = crate::join_targets::target(joiner, |h| storage.public_room_for(h, joiner).ok().flatten());
+    if given != Some(join.room) || !storage.is_public_room(join.room).unwrap_or(false) || cut_off(storage, joiner, host) {
+        return;
+    }
+    let name = |id| storage.find_username_by_user_id(id).ok().flatten();
+    let (Some(me), Some(host_name)) = (name(joiner), name(host)) else { return };
+    let network = crate::nat_helper::real_of(&me)
+        .map(|a| std::net::IpAddr::V4(*a.ip()))
+        .or_else(|| crate::metrics::address_of(joiner));
+    let failure = crate::unjoinable::Failure {
+        joiner,
+        network,
+        room: join.room,
+        host,
+    };
+    let hidden = crate::unjoinable::rooms().failed(failure, &identity::name_key(&host_name), std::time::Instant::now());
+    let Some(hidden) = hidden else { return };
+    warn!(
+        logger,
+        "{host_name}'s match {} lets nobody in: {} failed joins from {} networks over {} s, none in; left out of searches for {} min",
+        hidden.room,
+        hidden.failures,
+        hidden.networks,
+        hidden.secs,
+        crate::unjoinable::HIDDEN_FOR.as_secs() / 60
+    );
+    crate::session_events::note(
+        crate::session_events::Who::Id(host),
+        "unjoinable",
+        serde_json::json!({
+            "room": hidden.room, "hidden": true, "failures": hidden.failures, "networks": hidden.networks,
+            "secs": hidden.secs, "for": crate::unjoinable::HIDDEN_FOR.as_secs(),
+        }),
+    );
+}
+
+/// Whether `player`'s game can't reach `peer` at all: direct, with `peer` relayed at a relay
+/// their game doesn't know ([`crate::join_fallback::cut_off`]).
+fn cut_off(storage: &Storage, player: u32, peer: u32) -> bool {
+    let name = |id| storage.find_username_by_user_id(id).ok().flatten();
+    let (Some(me), Some(them)) = (name(player), name(peer)) else { return false };
+    let (Some(mine), Some(theirs)) = (crate::nat_helper::place(&me), crate::nat_helper::place(&them)) else {
+        return false;
+    };
+    crate::join_fallback::cut_off(&mine, &theirs, crate::far_rooms::knows_relays(player))
 }
 
 /// Moves `player` to the relay at once if their game can't reach `peer` at all: direct, with
@@ -3166,12 +3246,15 @@ pub(crate) fn move_if_cut_off(storage: &Storage, logger: &Logger, player: u32, p
 
 /// Moves `user` to the relay (J2), if they're a direct player: their relay relays them from
 /// their next probe (here, or told over the link), and their overlay says why.
-pub(crate) fn move_to_relay(storage: &Storage, logger: &Logger, user: u32, why: &'static str) {
-    let Ok(Some(name)) = storage.find_username_by_user_id(user) else { return };
+/// Whether they were direct and moved now.
+pub(crate) fn move_to_relay(storage: &Storage, logger: &Logger, user: u32, why: &'static str) -> bool {
+    let Ok(Some(name)) = storage.find_username_by_user_id(user) else { return false };
     if crate::nat_helper::registration(&name) != Some(Some(false)) {
-        return;
+        return false;
     }
     crate::nat_helper::force_relay(&name, why);
+    // Their games take a new path: a room of theirs hidden as letting nobody in is back.
+    crate::unjoinable::host_changed(user, "relayed");
     let remote = crate::relays::relay_remote(&name);
     // On this network for a week, not only this session (JC2).
     let lasting = crate::nat_helper::real_of(&name).map(|real| crate::relay_moves::moved(storage, logger, user, &name, *real.ip(), why));
@@ -3197,6 +3280,7 @@ pub(crate) fn move_to_relay(storage: &Storage, logger: &Logger, user: u32, why: 
         _ => text.to_string(),
     };
     crate::reports::tell(user, crate::join_fallback::MOVED_TITLE.into(), text, None);
+    true
 }
 
 fn failed_join(storage: &Storage, user: u32, reported: u32, code: u32) -> FailedJoin {
@@ -3462,9 +3546,9 @@ mod tests {
         // from the new session doesn't count.
         super::removed_while_waiting(copy, taker, &[dropped, taker]);
         super::removed_while_waiting(copy, along, &[joiner]);
-        assert!(super::removed_from_takeover(game, dropped));
-        assert!(!super::removed_from_takeover(game, taker));
-        assert!(!super::removed_from_takeover(game, joiner));
+        assert!(super::taken_over_for(game, dropped).is_none(), "removed from the takeover: their own split");
+        assert_eq!(super::taken_over_for(game, taker), Some((copy, taker)));
+        assert_eq!(super::taken_over_for(game, joiner), Some((copy, taker)));
 
         super::host_left_rooms(&logger, &storage, host, &[game]);
         assert_eq!(server.migrated_to(game), Some(copy));
@@ -3474,6 +3558,99 @@ mod tests {
         let (_, in_game) = storage.session_members(game).unwrap().expect("still live: not everyone moved");
         assert!(in_game.contains(&dropped), "left where they were, for their own split");
         assert!(super::takeovers().get(&game).is_none(), "the takeover went through");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A member removed from the new host's session while the takeover waits splits the old
+    /// session into a room of their own, not into the copy they were removed from.
+    #[test]
+    fn a_removed_member_splitting_gets_a_room_of_its_own() {
+        use crate::protocols::game_session_service::game_session_protocol::GameSessionProtocolServerTrait;
+        use crate::protocols::game_session_service::game_session_protocol::SplitSessionRequest;
+        use crate::protocols::game_session_service::types::GameSessionKey;
+        let (storage, dir) = crate::storage::tests::temp_storage("split-removed");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let [host, taker, dropped, along] = [8_310_001, 8_310_002, 8_310_003, 8_310_004];
+        for (id, name) in [(host, "SplitHost"), (taker, "SplitTaker"), (dropped, "SplitDropped"), (along, "SplitAlong")] {
+            crate::storage::tests::insert_user_with_id(&storage, id, name);
+        }
+        let game = 8_320_000;
+        crate::storage::tests::insert_game_session_with_id(&storage, game, host, 1, "113 => 0;3 => 8;4 => 0");
+        storage.add_participants(1, game, vec![], vec![host, taker, dropped, along]).unwrap();
+        storage.set_online(host).unwrap();
+        let ctx = quazal::Context::default();
+        let registry = quazal::prudp::ClientRegistry::<()>::default();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ci = quazal::ClientInfo::<()>::new("127.0.0.1:2".parse().unwrap());
+        let request = || SplitSessionRequest {
+            game_session_key: GameSessionKey { type_id: 1, session_id: game },
+        };
+        // The taker splits while the host is still in it: the takeover waits for the host.
+        ci.user_id = Some(taker);
+        let copy = server
+            .split_session(&logger, &ctx, &mut ci, request(), &registry, &socket)
+            .unwrap()
+            .game_session_key_migrated
+            .session_id;
+        assert_ne!(copy, game);
+        // The new host's game removes `dropped` from the copy while the takeover waits.
+        super::removed_while_waiting(copy, taker, &[dropped]);
+        // Their own split of the old session carries on without the copy.
+        ci.user_id = Some(dropped);
+        let own = server
+            .split_session(&logger, &ctx, &mut ci, request(), &registry, &socket)
+            .unwrap()
+            .game_session_key_migrated
+            .session_id;
+        assert_ne!(own, copy, "not moved into the copy they were removed from");
+        assert_ne!(own, game);
+        assert!(storage.session_members(own).unwrap().unwrap().1.contains(&dropped));
+        assert!(!storage.session_members(copy).unwrap().unwrap().1.contains(&dropped));
+        assert!(!storage.is_guest(copy, dropped).unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A host already relayed whose joins keep failing still counts: join_fallback says to move
+    /// them, move_to_relay does nothing, and the failure must still hide the room after a
+    /// second network's failure minutes later.
+    #[test]
+    fn an_already_relayed_hosts_failures_still_hide_its_room() {
+        let (storage, dir) = crate::storage::tests::temp_storage("relayed-host-failure");
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let [host, joiner] = [8_400_001, 8_400_002];
+        crate::storage::tests::insert_user_with_id(&storage, host, "TunnelHost");
+        crate::storage::tests::insert_user_with_id(&storage, joiner, "SecondNet");
+        let room = 8_500_000;
+        crate::storage::tests::insert_game_session_with_id(&storage, room, host, 1, "113 => 0;3 => 8;4 => 0");
+        storage.add_participants(1, room, vec![], vec![host]).unwrap();
+        crate::nat_helper::test_register("TunnelHost", "198.51.100.21:13000".parse().unwrap(), true);
+        crate::nat_helper::test_register("SecondNet", "198.51.100.22:13000".parse().unwrap(), false);
+        // One failed join from another network, minutes before.
+        let now = std::time::Instant::now();
+        let host_key = identity::name_key("TunnelHost");
+        let first = crate::unjoinable::Failure {
+            joiner: 8_400_009,
+            network: Some("198.51.100.31".parse().unwrap()),
+            room,
+            host,
+        };
+        assert!(crate::unjoinable::rooms().failed(first, &host_key, now - std::time::Duration::from_secs(130)).is_none());
+        // join_fallback's host rule says to move the host now: two other players failed into it.
+        {
+            let mut joins = crate::join_fallback::joins();
+            assert!(joins.failed(8_400_011, room, now, |r| (r == room).then_some(host)).is_empty());
+            assert!(joins.failed(8_400_012, room, now, |r| (r == room).then_some(host)).is_empty());
+        }
+        crate::join_targets::searched(joiner, [(room, host)]);
+        super::note_failed_join(&storage, &logger, joiner, room, 0xb08a_1a05, &"game", 1);
+        assert!(crate::unjoinable::rooms().hidden(room, std::time::Instant::now()), "the second network's failure counts");
         std::fs::remove_dir_all(dir).ok();
     }
 
