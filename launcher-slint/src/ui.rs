@@ -122,17 +122,26 @@ impl Ui {
 
     /// Runs `f` on a worker thread, unless the look called `name` is running already.
     fn spawn(self: &Arc<Self>, name: &'static str, f: impl FnOnce(&Arc<Ui>) + Send + 'static) {
+        self.try_spawn(name, f);
+    }
+
+    /// As `spawn`, and whether `f` runs.
+    fn try_spawn(self: &Arc<Self>, name: &'static str, f: impl FnOnce(&Arc<Ui>) + Send + 'static) -> bool {
         if !self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name) {
-            return;
+            return false;
         }
         let ui = self.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 f(&ui);
                 ui.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
             })
-            .ok();
+            .is_ok();
+        if !started {
+            self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+        }
+        started
     }
 
     /// Runs `f` on a worker thread; asked for again while it runs, it runs once more after.
@@ -816,7 +825,7 @@ impl Ui {
             Some(l) if l.joinable && queued => {
                 seen.joining_queued = true;
                 drop(seen);
-                self.spawn("join", move |ui| {
+                let started = self.try_spawn("join", move |ui| {
                     let over = core::join_queued(&ui.core, room, &label);
                     let mut seen = ui.seen();
                     seen.joining_queued = false;
@@ -842,6 +851,10 @@ impl Ui {
                     ui.check_dialogs(false);
                     ui.load_info();
                 });
+                // The player is joining something by hand just now: the next refresh asks again.
+                if !started {
+                    self.seen().joining_queued = false;
+                }
             }
             Some(l) if l.joinable => {
                 seen.watching = None;

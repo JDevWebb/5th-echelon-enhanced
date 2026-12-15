@@ -3449,6 +3449,11 @@ async fn match_queue_held(ctx: &mut Ctx) -> Result<()> {
     );
     let r = waiter.join_room(room).await?;
     ensure!(r.status() == JoinStatus::Queued, "let into a held seat: {:?}", r.status());
+    // With nobody in line, the held seat alone makes it a match to wait for.
+    let r = waiter.queue_room(room, false).await?;
+    ensure!(r.status() == QueueStatus::Ok && r.waiting == 0, "leaving the line kept a place: {r:?}");
+    let r = waiter.queue_room(room, true).await?;
+    ensure!(r.status() == QueueStatus::Ok && (r.place, r.waiting) == (1, 1), "no line for a held seat: {r:?}");
     let r = late.queue_room(room, true).await?;
     ensure!(r.status() == QueueStatus::Ok && r.place == 2, "no place behind a held seat: {r:?}");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
