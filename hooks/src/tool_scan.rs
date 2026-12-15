@@ -289,19 +289,16 @@ mod tests {
 
     #[test]
     fn a_browsers_tab_naming_a_trainer_isnt_one() {
-        let procs = vec![
-            (10, String::from("firefox.exe"), String::new()),
-            (20, String::from("FLiNG Trainer.exe"), String::new()),
-            (30, String::from("WeMod.exe"), String::new()),
-        ];
+        let procs = vec![(10, String::from("firefox.exe"), String::new()), (20, String::from("FLiNG Trainer.exe"), String::new())];
         // A search in a browser: not a tool.
         let search = (String::from("splinter cell trainer - Recherche Google \u{2014} Mozilla Firefox"), 10);
         assert!(found(&procs, std::slice::from_ref(&search), &[]).is_empty());
         // The same title from another program is; a process match stays whatever its windows.
         let trainer = (String::from("Splinter Cell Blacklist v1.03 Plus 12 Trainer"), 20);
         assert_eq!(found(&procs, &[search.clone(), trainer], &[]).len(), 1);
+        let with_wemod = vec![(10, String::from("firefox.exe"), String::new()), (30, String::from("WeMod.exe"), String::new())];
         let wemod = (String::from("WeMod"), 30);
-        assert_eq!(found(&procs, &[search.clone(), wemod], &[]).into_iter().collect::<Vec<_>>(), ["WeMod"]);
+        assert_eq!(found(&with_wemod, &[search.clone(), wemod], &[]).into_iter().collect::<Vec<_>>(), ["WeMod"]);
         // An owner not known (0) isn't taken for a browser.
         assert_eq!(found(&procs, &[(search.0, 0)], &[]).len(), 1);
     }
