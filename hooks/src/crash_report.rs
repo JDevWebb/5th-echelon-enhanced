@@ -2,7 +2,9 @@
 //! 0.5.0 crash work, item 1). Before this only the players who sent a report from the launcher
 //! were seen: 33 of the 186 who played in a week (2026-11-09), and a crash ends the game before
 //! anything could be sent then. Now every player's game says, at its next start, what the
-//! previous run's log has (`hooks_config::crash_log` reads it; crash.rs wrote it).
+//! previous run's log has (`hooks_config::crash_log` reads it; crash.rs wrote it). A run whose
+//! log just stopped goes too, as a silent end (0.5.9's F8), unless the launcher sent it as the
+//! game went (`crash_log::SILENT_END_SENT`).
 //!
 //! The same agreement as the game's diagnostics (Settings › Feedback, `send_diagnostics`): off
 //! there, nothing is sent. The lines are redacted as the diagnostics are; they hold module
@@ -51,7 +53,13 @@ fn send(prev: &Path, username: &str) {
         return;
     }
     let crashes = crash_log::crashes(&text);
-    if crashes.is_empty() {
+    // The last run's silent end (its log just stopped: 0.5.9's F8), unless the launcher sent it
+    // as the game went. Its exit code isn't known here.
+    let silent_sent: Option<i64> = std::fs::read_to_string(prev.with_file_name(crash_log::SILENT_END_SENT))
+        .ok()
+        .and_then(|s| s.trim().parse().ok());
+    let silent = crash_log::silent_end(&text, None).filter(|c| Some(c.at) != silent_sent);
+    if crashes.is_empty() && silent.is_none() {
         let _ = std::fs::write(&marker, first.to_string());
         return;
     }
@@ -68,7 +76,8 @@ fn send(prev: &Path, username: &str) {
     let clean = |s: &str| hooks_config::redact::redact(s, &private);
     let skip = crashes.len().saturating_sub(MOST);
     let mut sent = 0;
-    for c in &crashes[skip..] {
+    // The silent end last: a server from before 0.5.9 refuses it, and the crashes go first.
+    for c in crashes[skip..].iter().chain(silent.iter()) {
         let request = server_api::misc::CrashRequest {
             kind: c.kind.as_str().into(),
             at: c.at,
@@ -86,6 +95,9 @@ fn send(prev: &Path, username: &str) {
             Ok(()) => sent += 1,
             // A server from before this: it can't take them.
             Err(crate::api::Error::GRPCStatus(s)) if s.code() == tonic::Code::Unimplemented => break,
+            // A server from before silent ends refuses one as "not a crash": not tried again
+            // (the log is marked sent below, as for the crashes it took).
+            Err(crate::api::Error::GRPCStatus(s)) if c.kind == crash_log::Kind::SilentEnd && s.code() == tonic::Code::InvalidArgument => break,
             Err(e) => {
                 warn!("Crash reports: sending the last run's failed: {e}");
                 return;

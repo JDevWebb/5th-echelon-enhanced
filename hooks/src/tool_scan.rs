@@ -7,7 +7,8 @@
 //!   services), and any process run from Cheat Engine's trainer folder (`%TEMP%\cetrainers`,
 //!   where MrAntiFun's and Abolfazl.k's trainers unpack Cheat Engine);
 //! * windows whose title names a trainer and this game ("Splinter Cell Blacklist … Trainer",
-//!   FLiNG's, LinGon's), or Cheat Engine, or Cheat Happens' MegaTrainer eXperience;
+//!   FLiNG's, LinGon's), or Cheat Engine, or Cheat Happens' MegaTrainer eXperience, unless a web
+//!   browser owns the window (a search or a download page, not a tool running: 0.5.9);
 //! * DLLs loaded into the game: Cheat Engine's injected ones, ALI213's, and `Trainer.dll`.
 //!
 //! **Only what it recognises is sent**, by the tool's name (and a matching window's title, which
@@ -98,6 +99,7 @@ mod os {
         fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, param: isize) -> i32;
         fn GetWindowTextW(window: isize, text: *mut u16, max: i32) -> i32;
         fn IsWindowVisible(window: isize) -> i32;
+        fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
     }
 
     /// `PROCESSENTRY32W`.
@@ -115,8 +117,8 @@ mod os {
         exe: [u16; 260],
     }
 
-    /// The running processes: file name and full path (empty when Windows won't say).
-    pub fn processes() -> Vec<(String, String)> {
+    /// The running processes: id, file name and full path (empty when Windows won't say).
+    pub fn processes() -> Vec<(u32, String, String)> {
         let mut out = Vec::new();
         // SAFETY: plain Win32 calls on a snapshot this function owns and closes.
         unsafe {
@@ -141,7 +143,7 @@ mod os {
                     }
                     CloseHandle(handle);
                 }
-                out.push((name, path));
+                out.push((entry.process, name, path));
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
@@ -151,7 +153,7 @@ mod os {
 
     extern "system" fn each_window(window: isize, param: isize) -> i32 {
         // SAFETY: `param` is the Vec `windows` passed below, alive for the whole EnumWindows call.
-        let titles = unsafe { &mut *(param as *mut Vec<String>) };
+        let titles = unsafe { &mut *(param as *mut Vec<(String, u32)>) };
         if titles.len() >= 4096 {
             return 0;
         }
@@ -164,25 +166,35 @@ mod os {
             GetWindowTextW(window, buf.as_mut_ptr(), buf.len() as i32)
         };
         if n > 0 {
-            titles.push(String::from_utf16_lossy(&buf[..n as usize]));
+            let mut owner = 0u32;
+            // SAFETY: the same window handle, and a u32 to write its process's id to.
+            unsafe { GetWindowThreadProcessId(window, &mut owner) };
+            titles.push((String::from_utf16_lossy(&buf[..n as usize]), owner));
         }
         1
     }
 
-    /// The visible top-level windows' titles.
-    pub fn windows() -> Vec<String> {
-        let mut titles: Vec<String> = Vec::new();
+    /// The visible top-level windows' titles, and their processes' ids (0: not known).
+    pub fn windows() -> Vec<(String, u32)> {
+        let mut titles: Vec<(String, u32)> = Vec::new();
         // SAFETY: the callback only touches `titles`, which outlives the call.
         unsafe { EnumWindows(each_window, std::ptr::addr_of_mut!(titles) as isize) };
         titles
     }
 }
 
-/// The known tools among what's running now (sorted, each once).
-fn found(processes: &[(String, String)], windows: &[String], modules: &[String]) -> BTreeSet<String> {
+/// The known tools among what's running now (sorted, each once): processes (id, file name, path),
+/// windows (title, owner's process id) and the game's DLLs. A window a web browser owns is a page
+/// or a tab, so its title doesn't count.
+fn found(processes: &[(u32, String, String)], windows: &[(String, u32)], modules: &[String]) -> BTreeSet<String> {
+    let browsers: BTreeSet<u32> = processes
+        .iter()
+        .filter(|(id, n, _)| *id != 0 && hooks_config::fair_play::browser_process(n))
+        .map(|(id, _, _)| *id)
+        .collect();
     let mut out = BTreeSet::new();
-    out.extend(processes.iter().filter_map(|(n, p)| process_tool(n, p)));
-    out.extend(windows.iter().filter_map(|t| window_tool(t)));
+    out.extend(processes.iter().filter_map(|(_, n, p)| process_tool(n, p)));
+    out.extend(windows.iter().filter(|(_, owner)| !browsers.contains(owner)).filter_map(|(t, _)| window_tool(t)));
     out.extend(modules.iter().filter_map(|m| module_tool(m)));
     out
 }
@@ -253,7 +265,7 @@ mod tests {
     #[ignore]
     fn scan_this_pc() {
         let (p, w, m) = (os::processes(), os::windows(), crate::code_check::modules());
-        let with_paths = p.iter().filter(|(_, path)| !path.is_empty()).count();
+        let with_paths = p.iter().filter(|(_, _, path)| !path.is_empty()).count();
         println!(
             "{} processes ({with_paths} with paths), {} windows, {} modules; found {:?}",
             p.len(),
@@ -261,17 +273,36 @@ mod tests {
             m.len(),
             found(&p, &w, &m)
         );
-        assert!(p.len() > 5 && with_paths > 0 && p.iter().any(|(n, _)| n.eq_ignore_ascii_case("explorer.exe") || n.eq_ignore_ascii_case("svchost.exe")));
+        assert!(p.len() > 5 && with_paths > 0 && p.iter().any(|(_, n, _)| n.eq_ignore_ascii_case("explorer.exe") || n.eq_ignore_ascii_case("svchost.exe")));
     }
 
     #[test]
     fn each_tool_is_said_once() {
         let procs = vec![
-            (String::from("cheatengine-i386.exe"), String::new()),
-            (String::from("cheatengine-x86_64.exe"), String::new()),
+            (1, String::from("cheatengine-i386.exe"), String::new()),
+            (2, String::from("cheatengine-x86_64.exe"), String::new()),
         ];
-        let wins = vec![String::from("Cheat Engine 7.5")];
+        let wins = vec![(String::from("Cheat Engine 7.5"), 2)];
         let f = found(&procs, &wins, &[]);
         assert_eq!(f.into_iter().collect::<Vec<_>>(), ["Cheat Engine"]);
+    }
+
+    #[test]
+    fn a_browsers_tab_naming_a_trainer_isnt_one() {
+        let procs = vec![
+            (10, String::from("firefox.exe"), String::new()),
+            (20, String::from("FLiNG Trainer.exe"), String::new()),
+            (30, String::from("WeMod.exe"), String::new()),
+        ];
+        // A search in a browser: not a tool.
+        let search = (String::from("splinter cell trainer - Recherche Google \u{2014} Mozilla Firefox"), 10);
+        assert!(found(&procs, std::slice::from_ref(&search), &[]).is_empty());
+        // The same title from another program is; a process match stays whatever its windows.
+        let trainer = (String::from("Splinter Cell Blacklist v1.03 Plus 12 Trainer"), 20);
+        assert_eq!(found(&procs, &[search.clone(), trainer], &[]).len(), 1);
+        let wemod = (String::from("WeMod"), 30);
+        assert_eq!(found(&procs, &[search.clone(), wemod], &[]).into_iter().collect::<Vec<_>>(), ["WeMod"]);
+        // An owner not known (0) isn't taken for a browser.
+        assert_eq!(found(&procs, &[(search.0, 0)], &[]).len(), 1);
     }
 }

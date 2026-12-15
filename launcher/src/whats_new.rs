@@ -40,12 +40,17 @@ pub const RELEASES: &[Release] = &[
         new: &[
             Item {
                 title: "Two new game options",
-                text: "A holographic sight fix for Spies vs Mercs mercs (the holographic sight and the red dot swap sight models, as the community's fix does), and a quick-drop of the spy's EMP on the whistle key. Both are off until you choose: you're asked when this update starts, and Settings › Game changes them any time.",
+                text: "A holographic sight fix for Spies vs Mercs mercs (the holographic sight and the red dot swap sight models, as the community's fix does), and a quick-drop of the Classic spy's EMP on the whistle key (Spies vs Mercs Classic only). Both are off until you choose: you're asked when this update starts, and Settings › Game changes them any time.",
                 community: false,
             },
             Item {
                 title: "Fair play without 0.5.8's noise",
                 text: "The weapon check reads only your own weapons (0.5.8's reports were all of other players' guns), and health counts as held only when a real hit is put back, not the game's own small rises. 0.5.8's noisy reports aren't counted against anyone. Still report only.",
+                community: false,
+            },
+            Item {
+                title: "The relays and your ping to each",
+                text: "Settings › Network lists every relay your server offers, with its region and your ping to it, nearest first, and marks the one your game uses. The nearest is still chosen for you at each start; Test again measures them again.",
                 community: false,
             },
         ],
@@ -61,6 +66,34 @@ pub const RELEASES: &[Release] = &[
             Fix {
                 lead: "After a host migration,",
                 rest: " players the new host's game had already dropped are no longer put into its match, where every step of theirs was refused.",
+            },
+            Fix {
+                lead: "A public match nobody can get into",
+                rest: " is left out of searches and the Matches tab for a while, once players on two networks have failed to join it minutes apart, so searches stop sending you there. It's back as soon as a join works or its host reconnects.",
+            },
+            Fix {
+                lead: "Long chat messages",
+                rest: " are no longer drawn over the line below them in the launcher's Chat.",
+            },
+            Fix {
+                lead: "A copy of the game whose files differ by a few bytes",
+                rest: " from the versions 5th Echelon knew no longer stops at start: two more builds of version 1.03 are recognised. Start the game with Play in the launcher.",
+            },
+            Fix {
+                lead: "The overlay's pings say what they are:",
+                rest: " the header reads relay or server before the number, the Server tab's response time is no longer called a ping, and players in your match show an estimated ping where the relays carry your traffic.",
+            },
+            Fix {
+                lead: "The overlay's Chat badge",
+                rest: " no longer counts direct messages you've already read as new each time the game starts.",
+            },
+            Fix {
+                lead: "An invitation that can't be sent",
+                rest: " says why in the overlay (the server's answer didn't come, or it refused: too many invitations in a minute) instead of always \"Host or join a match first\".",
+            },
+            Fix {
+                lead: "When your network changes mid-game",
+                rest: " (Wi-Fi to a hotspot, a VPN), the overlay tells you the match you were in was lost, so you can host or join again.",
             },
         ],
     },

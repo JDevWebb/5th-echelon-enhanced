@@ -196,11 +196,51 @@ fn keep(list: &mut Vec<Msg>, m: Msg) {
     }
 }
 
-/// Takes messages in: deletions applied, unseen counted, a pop-up when the settings say
-/// (`toasts`: not for the backlog a start brings).
-fn take(messages: Vec<server_api::chat::Message>, toasts: bool) {
+/// Marks the direct conversations in `reads` read, each on its own thread.
+fn mark_read(reads: BTreeMap<String, i64>) {
+    for (with, up_to) in reads {
+        std::thread::spawn(move || {
+            if let Err(e) = crate::api::chat_mark_read(&with, up_to) {
+                warn!("Chat: couldn't mark read: {e}");
+            }
+        });
+    }
+}
+
+/// The direct conversations to mark read from `messages`: the one showing at its latest id.
+/// Live, that's the messages arriving there from others; on a reconnect's first answer
+/// (`live == false`), what arrived while the game was away.
+fn read_marks(messages: &[server_api::chat::Message], showing: Option<&(Room, String)>, live: bool) -> BTreeMap<String, i64> {
+    let mut read = BTreeMap::new();
+    let Some((room, open)) = showing else { return read };
+    if *room != Room::Direct {
+        return read;
+    }
+    for m in messages {
+        if m.deletes != 0 || m.room() != Room::Direct || (live && m.mine) {
+            continue;
+        }
+        let other = if m.mine { m.to.as_str() } else { m.from.as_str() };
+        if other != open {
+            continue;
+        }
+        let up_to = read.entry(other.to_string()).or_insert(m.id);
+        *up_to = (*up_to).max(m.id);
+    }
+    read
+}
+
+/// Takes messages in: deletions applied, and, for `live` ones (not the backlog a start brings,
+/// a conversation's history or the player's own sends), unseen counted and a pop-up when the
+/// settings say. The backlog is what the server still holds from before: those messages may
+/// well have been read already, so what's unread comes from the server's own count
+/// ([`seed_unread`]). A live direct message read as it arrives (its conversation is showing) is
+/// marked read for the server too, or it would count as unread at the next start.
+fn take(messages: Vec<server_api::chat::Message>, live: bool) {
+    let toasts = live;
     let showing = SHOWING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let settings = hooks_config::get().map(|c| c.notifications).unwrap_or_default();
+    let read_now = if live { read_marks(&messages, showing.as_ref(), true) } else { BTreeMap::new() };
     update(|v| {
         for m in messages {
             if m.deletes != 0 {
@@ -221,7 +261,7 @@ fn take(messages: Vec<server_api::chat::Message>, toasts: bool) {
                 Room::Lobby => (settings.lobby, "Lobby"),
                 Room::Direct => (settings.direct, "Message"),
             };
-            if !m.mine && !seen {
+            if live && !m.mine && !seen {
                 if m.room == Room::Direct {
                     *v.unread.entry(m.from.clone()).or_default() += 1;
                 } else if m.mentions_me {
@@ -258,6 +298,40 @@ fn take(messages: Vec<server_api::chat::Message>, toasts: bool) {
             }
         }
     });
+    mark_read(read_now);
+}
+
+/// Takes the server's own unread counts for the direct conversations (all but the one the panel
+/// shows), replacing what was counted: what it holds from before the start isn't counted
+/// message by message, as it may have been read.
+fn seed_unread() {
+    match crate::api::chat_conversations() {
+        Ok(list) => {
+            let open = SHOWING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            update(|v| {
+                apply_unread(
+                    v,
+                    list.into_iter().map(|c| (c.with, c.with_name, c.unread)),
+                    open.as_ref().filter(|(room, _)| *room == Room::Direct).map(|(_, with)| with.as_str()),
+                )
+            });
+        }
+        Err(e) => warn!("Chat: couldn't read the conversations' unread counts: {e}"),
+    }
+}
+
+/// Sets `v.unread` from the server's counts (`with`, name, unread), leaving out the open one.
+fn apply_unread(v: &mut View, counts: impl Iterator<Item = (String, String, u32)>, open: Option<&str>) {
+    let mut unread = BTreeMap::new();
+    for (with, name, count) in counts {
+        if !name.is_empty() {
+            v.names.entry(with.clone()).or_insert_with(|| clip(&name, MAX_NAME));
+        }
+        if count > 0 && open != Some(with.as_str()) {
+            unread.insert(with, count);
+        }
+    }
+    v.unread = unread;
 }
 
 /// Takes who joined or left the lobby (by id, once), keeping the newest [`KEEP`].
@@ -339,6 +413,7 @@ pub fn start() {
                 available = refresh_status();
                 if available && !was {
                     info!("Chat: open");
+                    seed_unread();
                     if let Ok(history) = crate::api::chat_history(Room::Global, "") {
                         take(history, false);
                     }
@@ -371,7 +446,16 @@ pub fn start() {
                         take_events(answer.events);
                     }
                     // The first answer is what the server kept: no pop-ups for it.
+                    if !primed {
+                        // Messages that arrived while away in the conversation on screen are
+                        // read too: the panel shows them now.
+                        let showing = SHOWING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                        mark_read(read_marks(&answer.messages, showing.as_ref(), false));
+                    }
                     take(answer.messages, primed);
+                    if !primed {
+                        seed_unread();
+                    }
                     primed = true;
                 }
                 Err(e) => {
@@ -451,4 +535,62 @@ pub fn delete(id: i64) {
         Ok(()) => crate::community::say("Deleted.".into(), false),
         Err(e) => crate::community::say(says(&e), true),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts(list: &[(&str, &str, u32)]) -> impl Iterator<Item = (String, String, u32)> {
+        list.iter().map(|(w, n, c)| (w.to_string(), n.to_string(), *c)).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn unread_comes_from_the_servers_counts_not_the_backlog() {
+        let mut v = View::default();
+        // A start's backlog counted nothing; the server says one conversation has 2 unread.
+        apply_unread(&mut v, counts(&[("A", "Ann", 0), ("B", "Bo", 2)]), None);
+        assert_eq!(v.unread.get("B"), Some(&2));
+        assert_eq!(v.unread.get("A"), None);
+        assert_eq!(v.badge(), 2);
+        assert_eq!(v.names.get("B").map(String::as_str), Some("Bo"));
+    }
+
+    #[test]
+    fn the_open_conversation_is_not_counted_and_stale_counts_go() {
+        let mut v = View::default();
+        v.unread.insert("OLD".into(), 5);
+        apply_unread(&mut v, counts(&[("B", "Bo", 3)]), Some("B"));
+        assert_eq!(v.badge(), 0);
+    }
+
+    fn direct(id: i64, from: &str, to: &str, mine: bool) -> server_api::chat::Message {
+        server_api::chat::Message {
+            id,
+            room: Room::Direct.into(),
+            from: from.into(),
+            to: to.into(),
+            mine,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn live_messages_from_one_sender_mark_read_once_at_the_latest() {
+        let showing = (Room::Direct, "A".to_string());
+        let messages = vec![direct(10, "A", "me", false), direct(12, "A", "me", false), direct(11, "B", "me", false)];
+        let marks = read_marks(&messages, Some(&showing), true);
+        assert_eq!(marks.into_iter().collect::<Vec<_>>(), vec![("A".to_string(), 12)]);
+        assert!(read_marks(&messages, None, true).is_empty(), "not showing");
+        assert!(read_marks(&messages, Some(&(Room::Global, String::new())), true).is_empty(), "another room");
+    }
+
+    #[test]
+    fn a_reconnect_marks_the_open_conversations_new_messages_read() {
+        let showing = (Room::Direct, "A".to_string());
+        let messages = vec![direct(10, "A", "me", false), direct(14, "A", "me", false), direct(13, "B", "me", false)];
+        let marks = read_marks(&messages, Some(&showing), false);
+        assert_eq!(marks.into_iter().collect::<Vec<_>>(), vec![("A".to_string(), 14)]);
+        assert!(read_marks(&messages, None, false).is_empty(), "no conversation open");
+    }
 }

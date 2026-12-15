@@ -1030,6 +1030,14 @@ pub struct ViaRelayFound {
     /// "http" (the server's HTTP: its /api/info, news). Empty from add-ons before it was kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+    /// The network the game found it on, by every name it has (`portmap::network_ids`: "mac …"
+    /// when the gateway's hardware address was known, then "gw …"), so the launcher credits that
+    /// network even when the PC moved before it read this, and even when one of the two couldn't
+    /// look the hardware address up (0.5.9's F4). Empty from add-ons before it was kept, or when
+    /// the add-on couldn't name the network: the launcher then takes it for the network it reads
+    /// it on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
 }
 
 /// [`ViaRelayFound`]'s file, in the game's folder.
@@ -1642,6 +1650,22 @@ pub fn default() -> Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_via_relay_finding_names_its_network_when_it_can() {
+        // From an add-on before 0.5.9's F4: no network, still read.
+        let old: ViaRelayFound = serde_json::from_str(r#"{"at":1700000000,"why":"4 calls lost","failed":["api 4"]}"#).unwrap();
+        assert!(old.networks.is_empty());
+        let mut found = ViaRelayFound {
+            networks: vec!["mac 00:11:22:33:44:55".into(), "gw 192.168.1.1".into()],
+            ..old
+        };
+        let text = serde_json::to_string(&found).unwrap();
+        assert!(text.contains(r#""networks":["mac 00:11:22:33:44:55","gw 192.168.1.1"]"#), "{text}");
+        assert_eq!(serde_json::from_str::<ViaRelayFound>(&text).unwrap(), found);
+        found.networks.clear();
+        assert!(!serde_json::to_string(&found).unwrap().contains("network"), "nothing written without one");
+    }
 
     #[test]
     fn the_overlay_key_is_f5_unless_chosen() {

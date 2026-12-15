@@ -390,6 +390,48 @@ struct Fonts {
 unsafe impl Send for Fonts {}
 unsafe impl Sync for Fonts {}
 
+/// The header's ping, saying which it is: the round trip to the relay (the NAT helper the game
+/// uses, where its traffic goes), else the server's response time (an API call's, server work
+/// included) until the relay has answered; nothing when neither is known.
+fn header_ping(relay_ms: Option<u16>, server: Option<Duration>) -> Option<String> {
+    relay_ms
+        .map(|ms| format!("relay {ms} ms"))
+        .or_else(|| server.map(|d| format!("server {} ms", d.as_millis())))
+}
+
+/// Our ping to a player in our room as the overlay's rows say it: an estimate, so "about"
+/// (the fonts have no "≈"); nothing for a server that couldn't estimate it (0).
+fn room_ping_text(estimate_ms: u32) -> Option<String> {
+    (estimate_ms > 0).then(|| format!("ping about {estimate_ms} ms"))
+}
+
+/// Who a row is: a match player by the server's user id, a friend by name (a friend's id is
+/// another kind of id).
+#[derive(Clone, Copy)]
+enum RowWho<'a> {
+    Id(&'a str),
+    Name(&'a str),
+}
+
+/// Our estimated ping to `who` from `pings` (the server's: user id, name, ms; asked at `at`),
+/// while fresh.
+fn room_ping_of(pings: &[(String, String, u32)], at: Option<Instant>, who: RowWho<'_>, now: Instant) -> Option<String> {
+    if at.is_none_or(|at| now.duration_since(at) > ROOM_PINGS_FRESH) {
+        return None;
+    }
+    pings
+        .iter()
+        .find(|(id, name, _)| match who {
+            RowWho::Id(want) => id == want,
+            RowWho::Name(want) => name.eq_ignore_ascii_case(want),
+        })
+        .and_then(|(.., ms)| room_ping_text(*ms))
+}
+
+/// How often the Match and Friends tabs ask for our estimated pings, and how long they show.
+const ROOM_PINGS_EVERY: Duration = Duration::from_secs(10);
+const ROOM_PINGS_FRESH: Duration = Duration::from_secs(60);
+
 /// The screen scale for a screen this high (1.0 at 1080p).
 fn screen_scale(height: f32) -> f32 {
     if height > 0.0 {
@@ -621,6 +663,8 @@ struct MyRenderLoop {
     /// The Match tab's report being written: the player (id, name), the reason picked and
     /// our words; and when it last asked who's in the match.
     reporting: std::sync::Mutex<(Option<(String, String, usize, String)>, Option<Instant>)>,
+    /// When the Match or Friends tab last asked for our estimated pings to our room's players.
+    room_pings_asked: std::sync::Mutex<Option<Instant>>,
     /// The panel just opened: log what it's drawn with on the next frame.
     log_draw_state: bool,
     /// Chat as last read (each frame the panel shows), the room shown, the open conversation,
@@ -914,6 +958,7 @@ impl MyRenderLoop {
         let esc = down(VK_ESCAPE.0);
         if esc && !self.esc_down && in_front && self.ui_state == UiState::Show {
             self.ui_state = UiState::Hide;
+            crate::game_state::overlay(false, "Esc");
         } else if esc && !self.esc_down && crate::quickstart::navigating() {
             // Esc while navigating: the game in front, or no window in front at all (Wine
             // without a window manager names none; Windows always does). Another program in
@@ -1454,7 +1499,8 @@ impl MyRenderLoop {
             },
         );
         x += name_w.max(sub_w) + self.s(16.0);
-        self.with_font(
+        // Where the release's box ends, in the window: the status stays right of it.
+        let left_end = self.with_font(
             ui,
             |f| f.caps,
             || {
@@ -1467,25 +1513,29 @@ impl MyRenderLoop {
                     .thickness(1.0)
                     .build();
                 dl.add_text([x + bp[0], by + bp[1]], pal().label, RELEASE);
+                x + t[0] + bp[0] * 2.0 - pos[0]
             },
         );
         let body_h = ui.text_line_height();
 
         // Connection on the right.
+        let r = self.s(4.5);
         let (dot, status) = if self.connection_error.is_some() {
             (pal().bad, String::from("Not connected"))
         } else {
-            // The relay's round trip, where the game's traffic goes; the server's own (the
-            // matchmaking server's, on the community network) until the relay has answered.
-            let ms = crate::hooks::nat::relay_ms()
-                .map(|ms| format!("{ms} ms"))
-                .or_else(|| self.data.response_time.map(|d| format!("{} ms", d.as_millis())));
-            let parts: Vec<String> = [Some(String::from("Connected")), ms, crate::api::username()].into_iter().flatten().collect();
-            (pal().ok, parts.join("  ·  "))
+            let ms = header_ping(crate::hooks::nat::relay_ms(), self.data.response_time);
+            let join = |parts: [Option<String>; 3]| parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+            let full = join([Some(String::from("Connected")), ms.clone(), crate::api::username()]);
+            // A long name on a narrow screen: the name goes, the ping stays.
+            let room = width - pad - r * 4.0 - left_end - self.s(16.0);
+            if ui.calc_text_size(&full)[0] <= room {
+                (pal().ok, full)
+            } else {
+                (pal().ok, join([Some(String::from("Connected")), ms, None]))
+            }
         };
         let text_w = ui.calc_text_size(&status)[0];
         let x = width - pad - text_w;
-        let r = self.s(4.5);
         ui.get_window_draw_list().add_circle([pos[0] + x - r * 3.0, pos[1] + h / 2.0], r, dot).filled(true).build();
         ui.set_cursor_pos([x, (h - body_h) / 2.0]);
         ui.text_colored(pal().muted, status);
@@ -1904,6 +1954,24 @@ impl MyRenderLoop {
         }
     }
 
+    /// Asks for our estimated pings to our room's players, every [`ROOM_PINGS_EVERY`] at most
+    /// while a tab that shows them is open.
+    fn ask_room_pings(&self) {
+        let mut asked = self.room_pings_asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asked.is_none_or(|at| at.elapsed() > ROOM_PINGS_EVERY) {
+            *asked = Some(Instant::now());
+            community::room_pings();
+        }
+    }
+
+    /// `detail` and our estimated ping to `who`, when the server gave one.
+    fn with_room_ping(&self, detail: &str, who: RowWho<'_>) -> String {
+        match room_ping_of(&self.data.room_pings, self.data.room_pings_at, who, Instant::now()) {
+            Some(ping) => format!("{detail}  ·  {ping}"),
+            None => detail.to_string(),
+        }
+    }
+
     fn status(p: &community::Player) -> String {
         if p.online {
             p.activity.clone().unwrap_or_else(|| String::from("Online, in the menus"))
@@ -1925,6 +1993,11 @@ impl MyRenderLoop {
 
     fn pane_friends(&self, ui: &Ui) {
         use community::FriendChange as C;
+        // Friends in our room (match, else party) show our estimated ping to them; a friend in
+        // another room shows none, as the server estimates only for the caller's own room.
+        if self.data.friends.iter().any(|p| p.online) {
+            self.ask_room_pings();
+        }
         let note = if self.data.everyone_mode {
             "Everyone on this server can invite you. Find players to add friends."
         } else {
@@ -1989,7 +2062,13 @@ impl MyRenderLoop {
                 if join_offered && Self::joinable(p) {
                     actions.push(RowAction::Join);
                 }
-                self.player_row(ui, "friend", p, &Self::status(p), &actions);
+                // In our room: our estimated ping to them.
+                let detail = if p.online {
+                    self.with_room_ping(&Self::status(p), RowWho::Name(&p.name))
+                } else {
+                    Self::status(p)
+                };
+                self.player_row(ui, "friend", p, &detail, &actions);
             }
         });
         if let Some(playing) = &self.data.playing {
@@ -2629,6 +2708,7 @@ impl MyRenderLoop {
             self.active_invites[i].clicked = true;
             self.invite_notification = None;
             self.ui_state = UiState::Hide;
+            crate::game_state::overlay(false, "an invitation accepted");
         } else if let Some(i) = decline {
             self.active_invites.remove(i);
             self.invite_notification = None;
@@ -2686,6 +2766,7 @@ impl MyRenderLoop {
             state.1 = Some(Instant::now());
             community::match_players();
         }
+        self.ask_room_pings();
         self.card(ui, "Report a player", || {
             if self.data.match_players.is_empty() {
                 self.note(ui, "Players in your match, and in your matches of the last 30 minutes, show here to report to the admins.");
@@ -2706,9 +2787,11 @@ impl MyRenderLoop {
                 let open = state.0.as_ref().is_some_and(|(o, ..)| o == id);
                 let muted = crate::match_chat::is_muted(name);
                 let detail = if muted && *now { "Muted: their chat lines are hidden until the match ends" } else { detail };
+                // In our match now: our estimated ping to them.
+                let detail = if *now { self.with_room_ping(detail, RowWho::Id(id)) } else { detail.to_string() };
                 let report_w = if reported || open { 0.0 } else { w };
                 let buttons_w = if *now { report_w + mute_w + if report_w > 0.0 { gap } else { 0.0 } } else { report_w };
-                self.row_colored(ui, None, name, detail, pal().muted, buttons_w, || {
+                self.row_colored(ui, None, name, &detail, pal().muted, buttons_w, || {
                     if *now {
                         let mute = if muted { "Unmute" } else { "Mute" };
                         if self.button(ui, &format!("{mute}##fe-mute-{:016x}", ui_id(id)), false) {
@@ -2864,9 +2947,13 @@ impl MyRenderLoop {
             self.row(ui, Some(dot), &host, state, 0.0, || {});
             ui.dummy([0.0, self.s(2.0)]);
             self.fact(ui, "Server", &server);
-            self.fact(ui, "Ping to the server", &response);
+            // An API call's time, the server's work in it: not a ping. The relay's round trip is
+            // the game's own (nat.rs), to where its traffic goes when relayed.
+            self.fact(ui, "Server response time", &response);
             self.fact(ui, "Ping to your relay", &relay);
             self.fact(ui, "Other players reach you", &reach);
+            ui.dummy([0.0, self.s(2.0)]);
+            self.note(ui, "The response time is how long the server takes to answer the overlay, its own work included. The relay's ping is your game's own round trip: quote that one when you report lag.");
         });
         let identity = if self.data.my_identity.is_empty() {
             String::from("Not linked")
@@ -3531,6 +3618,7 @@ fn init_hudhook<T: hudhook::Hooks + 'static>(invites: crossbeam_channel::Receive
             searched: false,
             confirming: std::sync::Mutex::new(None),
             reporting: std::sync::Mutex::new((None, None)),
+            room_pings_asked: std::sync::Mutex::new(None),
             log_draw_state: false,
             chat: chat::View::default(),
             chat_room: server_api::chat::Room::Global,
@@ -3579,6 +3667,11 @@ fn init_dx11(invites: crossbeam_channel::Receiver<Result<Option<InviteEvent>, cr
 }
 
 pub fn init(engine: Engine, invites: crossbeam_channel::Receiver<Result<Option<InviteEvent>, crate::api::Error>>) -> anyhow::Result<()> {
+    // Other programs' overlays hook the same drawing (0.5.9's F9: RivaTuner/MSI Afterburner
+    // clashes with ours unless its Detours hooking is on; shimo's game "just stops"). Crash and
+    // freeze records name them too, and a silent end carries this line.
+    let others = crate::crash::find_other_overlays();
+    info!("{}{}", hooks_config::crash_log::OTHER_OVERLAYS_LINE, hooks_config::crash_log::other_overlays_text(others));
     match engine {
         Engine::DX9 => init_dx9(invites),
         Engine::DX11 => init_dx11(invites),
@@ -3615,4 +3708,42 @@ fn bug_key_name() -> Option<String> {
 fn is_function_key() -> bool {
     let (name, _) = overlay_key();
     name.starts_with('F') && name.len() > 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The header says which ping it shows: the relay's once measured, the server's response
+    /// time until then, nothing without either.
+    #[test]
+    fn the_headers_ping_says_what_it_is() {
+        assert_eq!(header_ping(Some(32), Some(Duration::from_millis(120))).as_deref(), Some("relay 32 ms"));
+        assert_eq!(header_ping(None, Some(Duration::from_millis(120))).as_deref(), Some("server 120 ms"));
+        assert_eq!(header_ping(None, None), None);
+    }
+
+    /// A player's estimated ping shows as one, while fresh; an older server's 0 (or a player
+    /// it couldn't estimate, or one not in our room) shows nothing.
+    #[test]
+    fn a_room_ping_is_an_estimate_or_nothing() {
+        assert_eq!(room_ping_text(85).as_deref(), Some("ping about 85 ms"));
+        assert_eq!(room_ping_text(0), None, "a server from before 0.5.9");
+        let now = Instant::now();
+        let pings = vec![(String::from("7"), String::from("Kiwi"), 85)];
+        assert_eq!(room_ping_of(&pings, Some(now), RowWho::Id("7"), now).as_deref(), Some("ping about 85 ms"));
+        assert_eq!(
+            room_ping_of(&pings, Some(now), RowWho::Name("kiwi"), now).as_deref(),
+            Some("ping about 85 ms"),
+            "a friend, by name"
+        );
+        assert_eq!(room_ping_of(&pings, Some(now), RowWho::Id("8"), now), None, "not in our room, or not estimated");
+        assert_eq!(room_ping_of(&pings, Some(now), RowWho::Name("7"), now), None, "an id isn't a name");
+        assert_eq!(room_ping_of(&pings, None, RowWho::Id("7"), now), None, "never asked");
+        assert_eq!(
+            room_ping_of(&pings, Some(now), RowWho::Id("7"), now + ROOM_PINGS_FRESH + Duration::from_secs(1)),
+            None,
+            "stale"
+        );
+    }
 }

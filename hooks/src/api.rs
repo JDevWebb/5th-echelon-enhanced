@@ -379,8 +379,8 @@ pub fn beta_info() -> Result<server_api::misc::BetaInfoResponse, Error> {
 
 /// Each player's connection in a room this game is in (0.5.7, for a lobby list): relayed or
 /// direct, through which relay, and their round trip to the server; room 0 is the match room,
-/// else the party's. Not used by the overlay yet: for the lobby list of builds that show it.
-#[allow(dead_code)]
+/// else the party's; from 0.5.9 servers, the caller's estimated ping to each (the overlay's
+/// Match and Friends tabs).
 pub fn room_connections(room: u32) -> Result<server_api::misc::RoomConnectionsResponse, Error> {
     run(signed_in(|| async {
         let mut client = connect!(MiscClient);
@@ -1128,6 +1128,18 @@ pub fn chat_delete(id: i64) -> Result<(), Error> {
         let mut client = connect!(ChatClient);
         client.delete(tonic::Request::new(server_api::chat::MessageRequest { id, why: String::new() })).await?;
         Ok(())
+    }))
+}
+
+/// The player's direct conversations, with how many messages in each the server counts unread.
+pub fn chat_conversations() -> Result<Vec<server_api::chat::Conversation>, Error> {
+    run(signed_in(|| async {
+        let mut client = connect!(ChatClient);
+        Ok(client
+            .conversations(tonic::Request::new(server_api::chat::ConversationsRequest {}))
+            .await?
+            .into_inner()
+            .conversations)
     }))
 }
 

@@ -498,6 +498,7 @@ fn gethostbyname(name: *const c_char) -> *mut HOSTENT {
 
     unsafe {
         let mut addr_list = (*ent).h_addr_list;
+        let mut seen = Vec::new();
         let found = loop {
             let addr = *addr_list;
             if addr.is_null() {
@@ -511,12 +512,24 @@ fn gethostbyname(name: *const c_char) -> *mut HOSTENT {
             if found {
                 break Some(addr);
             }
+            seen.push(ip_addr.to_string());
             addr_list = addr_list.add(1);
         };
 
         if let Some(addr) = found {
             *(*ent).h_addr_list = addr;
             *(*ent).h_addr_list.add(1) = std::ptr::null_mut();
+        } else {
+            // The PC changed networks since the launcher picked the address (another Wi-Fi, a
+            // hotspot, a VPN): the game goes on with Windows' own list. The game asks at each
+            // bind; once is enough to say so.
+            static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                warn!(
+                    "This PC no longer has {target}, the address the launcher picked (it has {}); the game uses Windows' own, the launcher picks again at the next start",
+                    if seen.is_empty() { "none".to_string() } else { seen.join(", ") }
+                );
+            }
         }
     }
     ent

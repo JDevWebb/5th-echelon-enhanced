@@ -42,9 +42,28 @@ pub fn unreachable(server: &str) -> bool {
     UNREACHABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|s| *s == server)
 }
 
-/// Adds or refreshes `network` in `list`, the oldest going past [`MAX_KEPT`].
-pub fn remember(list: &mut Vec<(String, i64)>, network: &str, at: i64) {
-    list.retain(|(n, _)| n != network);
+/// The names this PC's lookup can give `network`: every alias of the current network (the
+/// hardware-address and address forms), or just `network` when it's another network's name.
+fn network_names(network: &str) -> Vec<String> {
+    let ids = portmap::network_ids();
+    if ids.iter().any(|n| n == network) {
+        ids
+    } else {
+        vec![network.to_string()]
+    }
+}
+
+/// Whether the stored `stored` name and `network` name are the same network, given `names`
+/// (the aliases the launcher knows for `network`).
+fn same_network_name(stored: &str, network: &str, names: &[String]) -> bool {
+    stored == network || portmap::same_network(&[stored.to_string()], names)
+}
+
+/// Adds or refreshes `network` in `list`, the oldest going past [`MAX_KEPT`]. Any entry naming
+/// the same network under another alias (a saved `"gw …"` when ARP now gives `"mac …"`) is
+/// replaced, not kept beside it.
+fn remember_with(list: &mut Vec<(String, i64)>, network: &str, names: &[String], at: i64) {
+    list.retain(|(n, _)| !same_network_name(n, network, names));
     list.push((network.to_string(), at));
     list.sort_by_key(|(_, at)| *at);
     while list.len() > MAX_KEPT {
@@ -52,9 +71,21 @@ pub fn remember(list: &mut Vec<(String, i64)>, network: &str, at: i64) {
     }
 }
 
+/// [`remember_with`] for the current network.
+pub fn remember(list: &mut Vec<(String, i64)>, network: &str, at: i64) {
+    let names = network_names(network);
+    remember_with(list, network, &names, at);
+}
+
+/// [`found`], with the aliases the launcher knows for `network`.
+fn found_in(list: &[(String, i64)], network: &str, names: &[String], now: i64) -> bool {
+    list.iter().any(|(n, at)| now - at < FRESH && same_network_name(n, network, names))
+}
+
 /// Whether `network` signs in through the relay at `now`.
 pub fn found(list: &[(String, i64)], network: &str, now: i64) -> bool {
-    list.iter().any(|(n, at)| n == network && now - at < FRESH)
+    let names = network_names(network);
+    found_in(list, network, &names, now)
 }
 
 /// Why the game should sign in through the relay this start, if it should: the player chose it,
@@ -90,18 +121,79 @@ pub fn take_finding(game_dir: &std::path::Path) {
     }
 }
 
-/// The add-on's finding for `network` (the PC rarely changes networks between the game closing
-/// and the launcher reading this), when it's newer than what's kept.
+/// Whether the add-on's finding made at `at` is taken for `network` at `now`: once, for one
+/// network. A finding from an add-on before 0.5.9's F4 says nothing of its network, so it's taken
+/// for the network the launcher first read it on, and a finding already kept for one network (the
+/// same `at`) isn't the next network's too: before 0.5.9 a PC that moved within the week went on
+/// through the relay on every new network it met (0.5.9's F4, from Santhosh_7487's logs). Nor is
+/// one taken when it's past [`FRESH`] (nothing would come of it), or older than what `network`
+/// has kept. Kept lists from before this need nothing: each entry already names its network, and
+/// a finding the old launcher copied onto other networks lapses within [`FRESH`].
+fn takes_with(list: &[(String, i64)], network: &str, names: &[String], at: i64, now: i64) -> bool {
+    if now - at >= FRESH {
+        return false;
+    }
+    let same = |n: &str| same_network_name(n, network, names);
+    // The same finding (the same time) already kept for another network isn't taken again.
+    if list.iter().any(|(n, kept)| *kept == at && !same(n)) {
+        return false;
+    }
+    // This network's own newer finding, or the same one already under its current name: no.
+    // A same-time entry under another alias (the old "gw …" name) is let through so `remember`
+    // can upgrade it to the "mac …" name when ARP now succeeds.
+    !list.iter().any(|(n, kept)| same(n) && (*kept > at || (*kept == at && n == network)))
+}
+
+/// [`takes_with`] for the current network aliases.
+fn takes(list: &[(String, i64)], network: &str, at: i64, now: i64) -> bool {
+    let names = network_names(network);
+    takes_with(list, network, &names, at, now)
+}
+
+/// The network a finding is credited to, by the name the launcher looks it up by. `recorded` is
+/// what the add-on named ([`hooks_config::ViaRelayFound::networks`]); `here` is the network the
+/// launcher reads it on ([`crate::reach::here`]) and `here_names` every name it has
+/// ([`portmap::network_ids`], `here` among them). The two may name one network differently (the
+/// hardware-address form or, when an ARP lookup failed, the address form), so they're matched by
+/// [`portmap::same_network`], and a match is credited to `here`, the name [`found`] is asked with.
+/// Nothing recorded (an add-on from before 0.5.9's F4, or one that couldn't name its network):
+/// `here`, as before (the PC rarely changes networks between the game closing and the launcher
+/// reading this). Recorded names that don't match: the finding is another network's, and goes
+/// to the first of them, the one `network_id` gave there, which is what the launcher looks up
+/// when back on it; never to `here`, which the game didn't find it on (0.5.9's F4).
+fn credited_to<'a>(recorded: &'a [String], here: &'a str, here_names: &[String]) -> &'a str {
+    match recorded.first() {
+        Some(first) if !portmap::same_network(recorded, here_names) => first.as_str(),
+        _ => here,
+    }
+}
+
+/// The add-on's finding, kept for the network it was found on ([`credited_to`]) when it's newer
+/// than what's kept and no other network took it ([`takes`]). `network` is the one this PC is on
+/// now; a finding made on another one is kept for that one, and doesn't send this one through the
+/// relay.
 fn take_game_finding(game_dir: &std::path::Path, network: &str) {
     let Ok(text) = std::fs::read_to_string(game_dir.join(hooks_config::VIA_RELAY_FILE)) else {
         return;
     };
     let Ok(f) = serde_json::from_str::<hooks_config::ViaRelayFound>(&text) else { return };
-    if crate::prefs::Prefs::via_relay_networks().iter().any(|(n, at)| n == network && *at >= f.at) {
+    let mut here_names = portmap::network_ids();
+    if !here_names.iter().any(|n| n == network) {
+        here_names.insert(0, network.to_string());
+    }
+    let target = credited_to(&f.networks, network, &here_names);
+    if !takes(&crate::prefs::Prefs::via_relay_networks(), target, f.at, identity::now()) {
         return;
     }
-    tracing::info!("This network, as the game found it: {}; signing in through the nearest relay", f.why);
-    crate::prefs::Prefs::remember_via_relay(network, f.at);
+    if target == network {
+        tracing::info!("This network, as the game found it: {}; signing in through the nearest relay", f.why);
+    } else {
+        tracing::info!(
+            "Another network, as the game found it there: {}; it signs in through the nearest relay when this PC is back on it",
+            f.why
+        );
+    }
+    crate::prefs::Prefs::remember_via_relay(target, f.at);
 }
 
 /// Whether the relay at `host` passes sign-in on (`relay-sign-in` in its `/api/info`).
@@ -149,6 +241,83 @@ mod tests {
             remember(&mut list, &format!("gw-{i}"), 6000 + i);
         }
         assert_eq!(list.len(), MAX_KEPT);
+    }
+
+    #[test]
+    fn the_games_finding_is_taken_for_the_network_it_was_read_on_only() {
+        let now = 100_000;
+        let at = now - 60;
+        assert!(takes(&[], "gw-a", at, now), "a new finding, nothing kept");
+        let mut list = Vec::new();
+        remember(&mut list, "gw-a", at);
+        assert!(!takes(&list, "gw-a", at, now), "already kept for this network");
+        assert!(!takes(&list, "gw-b", at, now), "taken on another network: not this one's too");
+        assert!(takes(&list, "gw-b", at + 30, now), "a newer finding, made on this one");
+        assert!(takes(&list, "gw-a", at + 30, now), "a newer finding on the same network refreshes it");
+        remember(&mut list, "gw-a", at + 30);
+        assert!(!takes(&list, "gw-a", at, now), "older than what this network kept");
+        assert!(!takes(&[], "gw-a", now - FRESH, now), "a week old: nothing would come of it");
+        // A list kept by a launcher before this (the same finding copied onto two networks):
+        // still read, and the finding goes to no third one.
+        let old = vec![("gw-a".to_string(), at), ("gw-b".to_string(), at)];
+        assert!(found(&old, "gw-b", now), "kept entries still hold until they lapse");
+        assert!(!takes(&old, "gw-c", at, now));
+    }
+
+    #[test]
+    fn the_games_finding_goes_to_the_network_it_names() {
+        let names = |l: &[&str]| l.iter().map(|n| (*n).to_string()).collect::<Vec<_>>();
+        let a = names(&["mac aa:aa:aa:aa:aa:aa", "gw 192.168.1.1"]);
+        let a_gw = names(&["gw 192.168.1.1"]);
+        let b = names(&["mac bb:bb:bb:bb:bb:bb", "gw 192.168.1.1"]);
+        // On the network the game found it on, by either name: credited to the launcher's own name
+        // for it, whichever form the add-on or the launcher got.
+        assert_eq!(credited_to(&a, "mac aa:aa:aa:aa:aa:aa", &a), "mac aa:aa:aa:aa:aa:aa");
+        assert_eq!(credited_to(&a, "gw 192.168.1.1", &a_gw), "gw 192.168.1.1", "the launcher's ARP lookup failed");
+        assert_eq!(credited_to(&a_gw, "mac aa:aa:aa:aa:aa:aa", &a), "mac aa:aa:aa:aa:aa:aa", "the add-on's ARP lookup failed");
+        // The PC moved from a, where the game found it, to b (another router on the same address)
+        // before the launcher read it: a's, by the name the launcher gives a, not b's.
+        assert_eq!(credited_to(&a, "mac bb:bb:bb:bb:bb:bb", &b), "mac aa:aa:aa:aa:aa:aa");
+        let c = names(&["mac cc:cc:cc:cc:cc:cc", "gw 10.0.0.1"]);
+        assert_eq!(credited_to(&a_gw, "mac cc:cc:cc:cc:cc:cc", &c), "gw 192.168.1.1", "only the address form recorded");
+        let mut list: Vec<(String, i64)> = Vec::new();
+        let target = credited_to(&a, "mac bb:bb:bb:bb:bb:bb", &b);
+        assert!(takes(&list, target, 1000, 2000));
+        remember(&mut list, target, 1000);
+        assert!(
+            found_on(&list, "mac aa:aa:aa:aa:aa:aa") && !found_on(&list, "mac bb:bb:bb:bb:bb:bb"),
+            "b isn't sent through the relay"
+        );
+        assert!(!takes(&list, credited_to(&a, "mac aa:aa:aa:aa:aa:aa", &a), 1000, 2000), "back on a: already kept, once");
+        // From an add-on before 0.5.9's F4, or one that couldn't name its network: the one it's read on.
+        assert_eq!(credited_to(&[], "mac bb:bb:bb:bb:bb:bb", &b), "mac bb:bb:bb:bb:bb:bb");
+    }
+
+    fn found_on(list: &[(String, i64)], network: &str) -> bool {
+        found(list, network, 2000)
+    }
+
+    /// A `"gw …"` entry saved while ARP failed still names the same network when ARP now gives
+    /// its `"mac …"` name; the same finding upgrades the stored name rather than being refused.
+    #[test]
+    fn a_saved_gateway_name_matches_the_arp_name_and_is_upgraded() {
+        let names = vec!["mac aa:aa:aa:aa:aa:aa".to_string(), "gw 192.168.1.1".to_string()];
+        let saved = vec![("gw 192.168.1.1".to_string(), 1000)];
+        assert!(found_in(&saved, "mac aa:aa:aa:aa:aa:aa", &names, 2000));
+        // Two different known hardware addresses are still two networks.
+        let other = vec!["mac bb:bb:bb:bb:bb:bb".to_string(), "gw 192.168.1.1".to_string()];
+        let saved_mac = vec![("mac aa:aa:aa:aa:aa:aa".to_string(), 1000)];
+        assert!(!found_in(&saved_mac, "mac bb:bb:bb:bb:bb:bb", &other, 2000));
+        // The same finding (same time) upgrades gw -> mac; remember replaces the old name.
+        assert!(takes_with(&saved, "mac aa:aa:aa:aa:aa:aa", &names, 1000, 2000));
+        let mut list = saved.clone();
+        remember_with(&mut list, "mac aa:aa:aa:aa:aa:aa", &names, 1000);
+        assert_eq!(list, vec![("mac aa:aa:aa:aa:aa:aa".to_string(), 1000)]);
+        assert!(!takes_with(&list, "mac aa:aa:aa:aa:aa:aa", &names, 1000, 2000), "already kept under the new name");
+        assert!(!takes_with(&saved, "mac aa:aa:aa:aa:aa:aa", &names, 900, 2000), "newer kept: an older finding isn't taken");
+        // The same finding already taken for another network isn't taken here too.
+        let other_saved = vec![("mac bb:bb:bb:bb:bb:bb".to_string(), 1000)];
+        assert!(!takes_with(&other_saved, "mac aa:aa:aa:aa:aa:aa", &names, 1000, 2000));
     }
 
     #[test]

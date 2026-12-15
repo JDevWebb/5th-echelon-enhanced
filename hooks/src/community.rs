@@ -20,6 +20,7 @@ use hooks_config::join_request;
 use hooks_config::text::clip;
 use serde::Deserialize;
 use server_api::friends;
+use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
@@ -287,6 +288,12 @@ pub struct Snapshot {
     pub match_players: Vec<(String, String, bool)>,
     /// The players we reported this game, by id.
     pub reported: Vec<String>,
+    /// Our estimated ping to each other player in our match room (else our party's), by id, as
+    /// the server worked it out (RoomConnections' `estimate_ms`, servers from 0.5.9): only those
+    /// it could estimate (the server's user id, as the match players', and their name, as a
+    /// friend is known by: friend ids are another kind); and when it was asked.
+    pub room_pings: Vec<(String, String, u32)>,
+    pub room_pings_at: Option<Instant>,
     /// Friends we know from other servers, by name key.
     known: std::collections::HashMap<String, Vec<Known>>,
 }
@@ -362,6 +369,8 @@ enum Action {
     NewMatch(bool),
     /// Who's in our match, or was lately (the Match tab's Report).
     MatchPlayers,
+    /// Our estimated ping to the others in our room (the Match and Friends tabs).
+    RoomPings,
     /// A report of one of them: id, name, reason, our words.
     ReportPlayer(String, String, &'static str, String),
     Change {
@@ -637,6 +646,11 @@ pub fn match_players() {
     send(Action::MatchPlayers);
 }
 
+/// Asks for our estimated ping to the others in our room (the Match and Friends tabs, as shown).
+pub fn room_pings() {
+    send(Action::RoomPings);
+}
+
 /// Reports player `id` (`name`) for `reason` (cheating, griefing, name, other) in our words.
 pub fn report_player(id: String, name: String, reason: &'static str, text: String) {
     send(Action::ReportPlayer(id, name, reason, text));
@@ -761,6 +775,7 @@ pub fn start() {
                 Ok(Action::JoinRoom(room, line)) => join_room_now(room, &line),
                 Ok(Action::NewMatch(on)) => new_match_now(on),
                 Ok(Action::MatchPlayers) => match_players_now(),
+                Ok(Action::RoomPings) => room_pings_now(),
                 Ok(Action::ReportPlayer(id, name, reason, text)) => report_player_now(&id, &name, reason, &text),
                 Ok(Action::Change { change, id, identity, name }) => {
                     change_now(change, &id, &identity, &name);
@@ -794,10 +809,25 @@ fn invite_now(id: &str, name: &str) {
         Ok(()) => say(format!("Invite sent to {name}"), false),
         Err(e) => {
             warn!("Invite to {name} failed: {e}");
-            let why = reason(&e).unwrap_or_else(|| String::from("Host or join a match first, then try again."));
-            say(format!("Couldn't invite {name}. {why}"), true);
+            say(invite_failed(name, &e), true);
         }
     }
+}
+
+/// What the player is told when an invitation didn't go (0.5.9's F6): the server's own words
+/// ("Too many invitations; try again in a minute"), or that its answer never came. Not "Host or
+/// join a match first", as before: the server takes an invitation from a player in no match (it
+/// goes unbound), so that was never why, and a lost answer or a refusal showed it too.
+fn invite_failed(name: &str, e: &crate::api::Error) -> String {
+    let why = if crate::route_check::lost_answer(e) {
+        String::from("The server's answer didn't come; try again.")
+    } else if let crate::api::Error::Refused(refused) = e {
+        // Refused this game (an outdated add-on, a ban): trying again won't help until it restarts.
+        clip(refused, MAX_TEXT)
+    } else {
+        reason(e).unwrap_or_else(|| String::from("Try again in a moment."))
+    };
+    format!("Couldn't invite {name}. {why}")
 }
 
 fn join_now_impl(id: &str, name: &str) {
@@ -882,6 +912,22 @@ fn match_players_now() {
         Ok(players) => update(|s| s.match_players = players.into_iter().map(|p| (p.id, hooks_config::text::clip(&p.name, 32), p.now)).collect()),
         Err(e) => warn!("Who's in our match: {e}"),
     }
+}
+
+/// Our estimated ping to the others in our room. A server from before 0.5.9 estimates nothing
+/// (0), and one from before 0.5.7 doesn't know the call: nothing is shown either way.
+fn room_pings_now() {
+    let pings = match crate::api::room_connections(0) {
+        Ok(room) => room.players.into_iter().filter(|p| p.estimate_ms > 0).map(|p| (p.id, p.name, p.estimate_ms)).collect(),
+        Err(e) => {
+            debug!("Our room's connections: {e}");
+            Vec::new()
+        }
+    };
+    update(|s| {
+        s.room_pings = pings;
+        s.room_pings_at = Some(Instant::now());
+    });
 }
 
 fn report_player_now(id: &str, name: &str, why: &str, text: &str) {
@@ -1156,36 +1202,41 @@ fn tls_config() -> std::io::Result<std::sync::Arc<rustls::ClientConfig>> {
 
 /// The network's relays as its server offers them (`/api/info`'s `relays`, given by a network's
 /// matchmaking server): each one's address and the range its relayed players' ports come from.
-/// `None` when the server didn't answer; empty when it offers none (a server that isn't a
-/// network's matchmaking server, or one from before 0.5.0). Read apart from the overlay's
-/// refresh: the game needs them with the overlay off too.
+/// `None` when the server didn't answer or its answer wasn't JSON (a captive portal's HTML, a
+/// cut-off body); empty when valid JSON offers none (a server that isn't a network's
+/// matchmaking server, or one from before 0.5.0). Read apart from the overlay's refresh: the
+/// game needs them with the overlay off too.
 pub(crate) fn offered_relays() -> Option<Vec<(std::net::Ipv4Addr, u16, u16)>> {
     let api = crate::config::get().and_then(|c| HttpApi::of(&c.api_server))?;
     let body = http_get(&api, "/api/info").ok()?;
-    Some(relays_in_info(&body))
+    relays_in_info(&body)
 }
 
 /// The relays in an `/api/info` answer, as `{"ip": "1.2.3.4", "ports": [40000, 40999], ...}`:
 /// any it can't read are left out (never the whole answer), the rest kept to the first 64.
-fn relays_in_info(body: &[u8]) -> Vec<(std::net::Ipv4Addr, u16, u16)> {
+/// `None` when the body isn't JSON at all (so the caller keeps retrying); `Some(vec![])` when
+/// it is JSON without a `"relays"` list.
+fn relays_in_info(body: &[u8]) -> Option<Vec<(std::net::Ipv4Addr, u16, u16)>> {
     let Ok(info) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return Vec::new();
+        return None;
     };
     let Some(relays) = info.get("relays").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
-    relays
-        .iter()
-        .filter_map(|r| {
-            let ip: std::net::Ipv4Addr = r.get("ip")?.as_str()?.parse().ok()?;
-            let ports = r.get("ports")?.as_array()?;
-            let [first, last] = ports.as_slice() else { return None };
-            let first = u16::try_from(first.as_u64()?).ok()?;
-            let last = u16::try_from(last.as_u64()?).ok()?;
-            (!ip.is_unspecified() && first > 0 && first <= last).then_some((ip, first, last))
-        })
-        .take(64)
-        .collect()
+    Some(
+        relays
+            .iter()
+            .filter_map(|r| {
+                let ip: std::net::Ipv4Addr = r.get("ip")?.as_str()?.parse().ok()?;
+                let ports = r.get("ports")?.as_array()?;
+                let [first, last] = ports.as_slice() else { return None };
+                let first = u16::try_from(first.as_u64()?).ok()?;
+                let last = u16::try_from(last.as_u64()?).ok()?;
+                (!ip.is_unspecified() && first > 0 && first <= last).then_some((ip, first, last))
+            })
+            .take(64)
+            .collect(),
+    )
 }
 
 fn http_get(api: &HttpApi, path: &str) -> std::io::Result<Vec<u8>> {
@@ -1273,6 +1324,33 @@ fn content_length(head: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// An invitation that didn't go says why (0.5.9's F6), never "Host or join a match first".
+    #[test]
+    fn a_failed_invitation_says_the_real_reason() {
+        use crate::api::Error;
+        let said = |e: Error| super::invite_failed("Sam", &e);
+        assert_eq!(
+            said(Error::GRPCStatus(tonic::Status::resource_exhausted("Too many invitations; try again in a minute"))),
+            "Couldn't invite Sam. Too many invitations; try again in a minute"
+        );
+        assert_eq!(
+            said(Error::GRPCStatus(tonic::Status::permission_denied("Only friends can invite each other on this server"))),
+            "Couldn't invite Sam. Only friends can invite each other on this server"
+        );
+        let lost = "Couldn't invite Sam. The server's answer didn't come; try again.";
+        assert_eq!(said(Error::NotConnected), lost);
+        assert_eq!(said(Error::GRPCStatus(tonic::Status::unavailable("transport error"))), lost);
+        assert_eq!(said(Error::GRPCStatus(tonic::Status::cancelled("Timeout expired"))), lost, "not the timeout's own words");
+        assert_eq!(
+            said(Error::GRPCStatus(tonic::Status::internal("internal error"))),
+            "Couldn't invite Sam. Try again in a moment."
+        );
+        assert_eq!(
+            said(Error::Refused(String::from("Update the 5th Echelon launcher"))),
+            "Couldn't invite Sam. Update the 5th Echelon launcher"
+        );
+    }
+
     #[test]
     fn the_server_info_comes_over_https_when_the_api_does() {
         let of = |url: &str| super::HttpApi::of(&url.parse().unwrap()).unwrap();
@@ -1290,10 +1368,11 @@ mod tests {
         let info = r#"{"name":"x","version":"0.5.9","features":[],"relays":[
             {"id":"de1","name":"Germany","region":"eu","host":"de1.example","ip":"5.6.7.8","port":21128,"ports":[40000,40999]},
             {"id":"sg1","name":"","region":"","host":"","ip":"9.8.7.6","port":21128,"ports":[41000,41499]}]}"#;
-        assert_eq!(read(info), [(Ipv4Addr::new(5, 6, 7, 8), 40000, 40999), (Ipv4Addr::new(9, 8, 7, 6), 41000, 41499)]);
-        assert_eq!(read(r#"{"name":"x","version":"0.4.7"}"#), [], "a server offering none, or from before relays");
-        assert_eq!(read("<html>"), [], "not JSON");
-        assert_eq!(read(r#"{"relays":{"ip":"5.6.7.8"}}"#), [], "not a list");
+        assert_eq!(read(info), Some(vec![(Ipv4Addr::new(5, 6, 7, 8), 40000, 40999), (Ipv4Addr::new(9, 8, 7, 6), 41000, 41499)]));
+        assert_eq!(read(r#"{"name":"x","version":"0.4.7"}"#), Some(vec![]), "a server offering none, or from before relays");
+        assert_eq!(read(r#"{"relays":{"ip":"5.6.7.8"}}"#), Some(vec![]), "valid JSON, not a list");
+        assert_eq!(read("<html>"), None, "a captive portal's page: try again");
+        assert_eq!(read(r#"{"relays":[{"ip":"5.6.7.8""#), None, "a cut-off body: try again");
         // Entries it can't read are left out, the others kept.
         let mixed = r#"{"relays":[
             {"ip":"relay.example","ports":[40000,40999]},
@@ -1304,9 +1383,9 @@ mod tests {
             {"ip":"0.0.0.0","ports":[40000,40999]},
             {"ports":[40000,40999]},
             {"ip":"1.2.3.4","ports":[40000,40000],"new_field":true}]}"#;
-        assert_eq!(read(mixed), [(Ipv4Addr::new(1, 2, 3, 4), 40000, 40000)]);
+        assert_eq!(read(mixed), Some(vec![(Ipv4Addr::new(1, 2, 3, 4), 40000, 40000)]));
         let many = format!(r#"{{"relays":[{}]}}"#, vec![r#"{"ip":"1.2.3.4","ports":[40000,40999]}"#; 100].join(","));
-        assert_eq!(read(&many).len(), 64, "the first 64");
+        assert_eq!(read(&many).unwrap().len(), 64, "the first 64");
     }
 
     #[test]

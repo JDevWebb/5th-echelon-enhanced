@@ -115,21 +115,29 @@ fn lost(kind: Kind) {
         note_at(seen, true, kind, Instant::now()).then(|| kinds(seen))
     };
     if let Some(failed) = tipped {
-        write(failed);
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default());
+        // On a thread of its own: naming the network asks Windows for the gateway's hardware
+        // address (an ARP request when it isn't known yet), not to be waited on by the call
+        // that lost its answer.
+        std::thread::spawn(move || write(at, failed));
     }
 }
 
-fn write(failed: Vec<String>) {
+fn write(at: i64, failed: Vec<String>) {
     let found = hooks_config::ViaRelayFound {
-        at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default()),
+        at,
         why: format!(
             "{FAILURES} calls to the server got no answer within {} minutes ({})",
             WITHIN.as_secs() / 60,
             failed.join(", ")
         ),
         failed,
+        // The network it was found on (0.5.9's F4), by both the names the launcher may give it
+        // (its hardware-address form and its address form): the launcher credits that one even if
+        // the PC moves before it reads this, or its own ARP lookup gives the other form.
+        networks: portmap::network_ids(),
     };
     let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
         return;

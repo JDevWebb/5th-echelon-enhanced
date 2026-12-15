@@ -607,8 +607,9 @@ const RELAYS_ASKED_AT: [Duration; 5] = [
 ];
 
 /// The network's relays from the server (its `/api/info`), when the launcher gave none: set once
-/// it answers (an older server, or one that isn't a network's matchmaking server, offers none:
-/// nothing changes). A few tries, far apart: never a loop at the server.
+/// it answers with JSON (an older server, or one that isn't a network's matchmaking server,
+/// offers none: nothing changes; a captive portal's HTML or a cut-off body isn't an answer and
+/// is tried again). A few tries, far apart: never a loop at the server.
 fn relays_from_server() {
     let started = Instant::now();
     for at in RELAYS_ASKED_AT {
@@ -696,19 +697,56 @@ fn bind(s: usize, name: *const u8, namelen: i32) -> i32 {
                 }
                 if old != s {
                     info!("NAT: Storm socket bound on {addr}");
-                    let mut st = state();
-                    st.reply = None;
-                    st.first_reply_at = None;
-                    st.second_observed = None;
-                    st.symmetric = false;
-                    st.last_probe = None;
-                    // Online again: registering takes a moment, not a warning.
-                    st.lost_at = Some(Instant::now());
+                    {
+                        let mut st = state();
+                        st.reply = None;
+                        st.first_reply_at = None;
+                        st.second_observed = None;
+                        st.symmetric = false;
+                        st.last_probe = None;
+                        // Online again: registering takes a moment, not a warning.
+                        st.lost_at = Some(Instant::now());
+                    }
+                    storm_address_bound(*addr.ip());
                 }
             }
         }
     }
     res
+}
+
+/// The address the game last bound its Storm socket to (this PC's address on its network).
+static STORM_IP: Mutex<Option<Ipv4Addr>> = Mutex::new(None);
+
+/// Whether binding the Storm socket on `now` after `before` means this PC changed networks
+/// (Wi-Fi to a phone's hotspot, a VPN coming up). Binding on any address (0.0.0.0) says nothing
+/// about the network, before or after.
+fn storm_address_moved(before: Option<Ipv4Addr>, now: Ipv4Addr) -> bool {
+    !now.is_unspecified() && before.is_some_and(|b| !b.is_unspecified() && b != now)
+}
+
+/// The game bound its Storm socket on `ip`: if that's another address than last time, the PC
+/// changed networks mid-session, and every match it was in went with the old address (a player's
+/// PC moved to another network twice in two days and their matches dropped, 2026-12-08 and 09;
+/// the log only said the socket was bound again).
+fn storm_address_bound(ip: Ipv4Addr) {
+    let before = {
+        let mut last = STORM_IP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = *last;
+        if !ip.is_unspecified() {
+            *last = Some(ip);
+        }
+        before
+    };
+    if !storm_address_moved(before, ip) {
+        return;
+    }
+    let before = before.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    warn!("NAT: the Storm socket moved from {before} to {ip}: this PC changed networks, and matches in progress on the old one are lost");
+    crate::community::tell(
+        "Your network changed",
+        "This PC moved to another network (Wi-Fi, a hotspot or a VPN), so any match you were in was lost. Host or join again. If others can't reach you, restart the game so the launcher picks the new network.",
+    );
 }
 
 /// The game closes its Storm socket when it goes offline (no party left: back to the main
@@ -1628,22 +1666,25 @@ fn worker(host: String, port: u16) {
         for (data, to) in probes {
             if let Some(to) = to {
                 // Only on the Storm socket as it is now (see `SEND_LOCK`).
-                let (sent, gone) = {
+                let (sent, error) = {
                     let _sending = SEND_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if STORM_SOCKET.load(Ordering::SeqCst) != socket {
                         break;
                     }
                     let sent = send_raw(socket, &data, to);
-                    (sent, sent < 0 && socket_gone())
+                    // Read at once, on this thread: the next socket call replaces it.
+                    (sent, if sent < 0 { last_socket_error() } else { 0 })
                 };
                 // Closed meanwhile (the game went offline, or is quitting): not a failure.
-                if gone {
+                if sent < 0 && socket_gone(error) {
                     drop_storm_socket(socket);
                     break;
                 }
                 let mut st = state();
                 if sent < 0 && !st.send_failing {
-                    warn!("NAT: sending a probe to the NAT helper {to} failed ({sent})");
+                    // The Windows code, not sendto's -1, which says only that it failed.
+                    let meaning = socket_error_meaning(error).map(|m| format!(": {m}")).unwrap_or_default();
+                    warn!("NAT: sending a probe to the NAT helper {to} failed (Windows socket error {error}{meaning})");
                     st.send_failing = true;
                 } else if sent >= 0 && st.send_failing {
                     info!("NAT: probes to the NAT helper go again");
@@ -1654,14 +1695,41 @@ fn worker(host: String, port: u16) {
     }
 }
 
-/// Whether the send that just failed (on this thread) was on a socket that's no longer there
-/// (closed, or Winsock shut down as the game quits) rather than one Windows wouldn't send on.
-fn socket_gone() -> bool {
-    use windows::Win32::Networking::WinSock::WSAGetLastError;
-    use windows::Win32::Networking::WinSock::WSAENOTSOCK;
-    use windows::Win32::Networking::WinSock::WSANOTINITIALISED;
-    let e = unsafe { WSAGetLastError() };
-    e == WSAENOTSOCK || e == WSANOTINITIALISED
+/// The Winsock error of the socket call that just failed on this thread (WSAGetLastError).
+fn last_socket_error() -> i32 {
+    unsafe { windows::Win32::Networking::WinSock::WSAGetLastError() }.0
+}
+
+/// Whether a send that failed with `error` was on a socket that's no longer there (closed, or
+/// Winsock shut down as the game quits) rather than one Windows wouldn't send on.
+fn socket_gone(error: i32) -> bool {
+    error == WSAENOTSOCK || error == WSANOTINITIALISED
+}
+
+// Winsock's codes, as numbers (the same on every Windows), so they read the same in tests.
+const WSAEACCES: i32 = 10013;
+const WSAENOTSOCK: i32 = 10038;
+const WSAEADDRNOTAVAIL: i32 = 10049;
+const WSAENETDOWN: i32 = 10050;
+const WSAENETUNREACH: i32 = 10051;
+const WSAENOBUFS: i32 = 10055;
+const WSAEHOSTUNREACH: i32 = 10065;
+const WSANOTINITIALISED: i32 = 10093;
+
+/// What a Winsock error a probe's send failed with means, for the log; None for the rest (the
+/// number is logged either way).
+fn socket_error_meaning(error: i32) -> Option<&'static str> {
+    Some(match error {
+        WSAEACCES => "not allowed (a firewall or security program)",
+        WSAENOTSOCK => "the socket is closed",
+        WSAEADDRNOTAVAIL => "this PC no longer has the address the socket is on (it changed networks)",
+        WSAENETDOWN => "the network is down",
+        WSAENETUNREACH => "no route to that network (disconnected, or the network changed)",
+        WSAENOBUFS => "Windows is out of socket buffers",
+        WSAEHOSTUNREACH => "no route to the NAT helper",
+        WSANOTINITIALISED => "Winsock is shut down (the game is quitting)",
+        _ => return None,
+    })
 }
 
 /// The tunnel and the game's overlapped socket (its sign-in, Quazal): what it sends to one of the
@@ -1844,6 +1912,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// F2: another address than last time is another network; the first bind, the same address
+    /// again (the game binds two sockets in a row) and any address (0.0.0.0) are not.
+    #[test]
+    fn the_storm_socket_on_another_address_is_another_network() {
+        let home = Ipv4Addr::new(192, 168, 1, 3);
+        let other = Ipv4Addr::new(10, 240, 116, 102);
+        assert!(storm_address_moved(Some(home), other));
+        assert!(!storm_address_moved(None, home), "the first bind");
+        assert!(!storm_address_moved(Some(home), home), "bound again on the same network");
+        assert!(!storm_address_moved(Some(home), Ipv4Addr::UNSPECIFIED), "any address now");
+        assert!(!storm_address_moved(Some(Ipv4Addr::UNSPECIFIED), other), "any address before");
+    }
+
+    /// F3: a failed probe's send says Windows' code and, for the usual ones, what it means; only
+    /// a closed socket or Winsock shut down count as the socket gone.
+    #[test]
+    fn a_failed_probe_says_the_windows_socket_error() {
+        assert!(socket_gone(10038));
+        assert!(socket_gone(10093));
+        assert!(!socket_gone(10049));
+        assert!(!socket_gone(0));
+        assert!(socket_error_meaning(10049).is_some_and(|m| m.contains("changed networks")));
+        assert!(socket_error_meaning(10065).is_some());
+        assert_eq!(socket_error_meaning(10035), None);
+    }
 
     fn online(now: Instant) -> State {
         State {

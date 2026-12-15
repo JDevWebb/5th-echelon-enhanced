@@ -122,6 +122,8 @@ extern "system" {
     fn CloseHandle(handle: isize) -> i32;
     fn GetSystemTime(time: *mut SystemTime);
     fn SetUnhandledExceptionFilter(filter: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>) -> Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>;
+    // As code_check.rs declares it.
+    fn GetModuleHandleW(name: *const u16) -> usize;
 }
 
 /// The filter that was there before ours (the game's, or Windows' default), called after ours.
@@ -153,10 +155,80 @@ pub fn install(log: &std::path::Path) {
         tracing::warn!("Crash details: the exception handler couldn't be added");
     }
     // The last chance: nothing handled it. The game may set its own filter later and take
-    // this one's place; the next start then tells a fatal crash by the log's end instead.
+    // this one's place; the next start then tells a fatal crash by the log's end instead
+    // ([`check_filter`] says whether it did).
     if let Some(previous) = unsafe { SetUnhandledExceptionFilter(Some(unhandled)) } {
         PREVIOUS_FILTER.store(previous as usize, Ordering::Relaxed);
     }
+    find_other_overlays();
+}
+
+/// Whether our last-chance filter is still the one in place, once Direct3D is up (the first
+/// frame; 0.5.9's F10): the game, its graphics driver or another program's overlay may have put
+/// its own in, and a crash nothing handles then ends the game without our line (a silent end).
+/// Windows has no call that only reads it: it's set and, if it wasn't ours, the other one is put
+/// back as it was.
+fn check_filter() {
+    let ours = unhandled as usize;
+    let now = unsafe { SetUnhandledExceptionFilter(Some(unhandled)) };
+    match now {
+        Some(f) if f as usize == ours => tracing::info!("Crash details: our last-chance exception filter is still in place after Direct3D's start"),
+        other => {
+            unsafe { SetUnhandledExceptionFilter(other) };
+            let mut line = Line::new();
+            match other {
+                Some(f) => unsafe { place(&mut line, f as usize) },
+                None => line.push("none (Windows' own)"),
+            }
+            tracing::warn!(
+                "Crash details: our last-chance exception filter was replaced after the game started, by {}: a crash nothing handles ends the game without its line",
+                String::from_utf8_lossy(line.bytes()).trim_end()
+            );
+        }
+    }
+}
+
+// ---------- Other overlays (0.5.9's F9) ----------
+
+/// Other programs' overlays found loaded in the game: bit `i` is
+/// `hooks_config::crash_log::OTHER_OVERLAYS[i]`. Kept once found. Read by the exception handler
+/// and the freeze watch, which must not look for modules themselves (that waits on the loader).
+static OTHER_OVERLAYS: AtomicU32 = AtomicU32::new(0);
+
+/// Looks for other programs' overlays loaded in the game (by their DLLs' names), at start and at
+/// our overlay's start: crash and freeze records name them. Answers those loaded now.
+pub fn find_other_overlays() -> u32 {
+    let mut loaded = 0u32;
+    for (i, (dll, _)) in hooks_config::crash_log::OTHER_OVERLAYS.iter().enumerate() {
+        let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        if unsafe { GetModuleHandleW(name.as_ptr()) } != 0 {
+            loaded |= 1 << i;
+        }
+    }
+    OTHER_OVERLAYS.fetch_or(loaded, Ordering::Relaxed);
+    loaded
+}
+
+/// Writes the other overlays found (`other overlays RTSS, Discord; `), first in what the game was
+/// doing (the server keeps 190 characters of it), or nothing when there are none.
+fn other_overlays(line: &mut Line) {
+    let loaded = OTHER_OVERLAYS.load(Ordering::Relaxed);
+    if loaded == 0 {
+        return;
+    }
+    line.push("other overlays ");
+    // The 32-bit and 64-bit DLLs of one program are next to each other: its name once.
+    let mut last = "";
+    for (i, (_, short)) in hooks_config::crash_log::OTHER_OVERLAYS.iter().enumerate() {
+        if loaded & (1 << i) != 0 && *short != last {
+            if !last.is_empty() {
+                line.push(", ");
+            }
+            line.push(short);
+            last = *short;
+        }
+    }
+    line.push("; ");
 }
 
 /// The last-chance filter: says the game is closing on it, then hands it on.
@@ -192,10 +264,32 @@ fn what(code: u32) -> Option<&'static str> {
     })
 }
 
+/// The first exception of a run that [`what`] doesn't list was written (0.5.9's F10).
+static UNLISTED_WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first exception of a run whose code [`what`] doesn't list, a warning or an error
+/// (`hooks_config::crash_log::unlisted_worth_a_line`), written once: an exception the game
+/// handles, or one that ends it which the list misses. Not in the words of an exception's line:
+/// the crash log's reader doesn't take it for a crash.
+unsafe fn unlisted(record: &ExceptionRecord) {
+    if UNLISTED_WRITTEN.load(Ordering::Relaxed) || !hooks_config::crash_log::unlisted_worth_a_line(record.code) || UNLISTED_WRITTEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut line = Line::new();
+    timestamp(&mut line);
+    let _ = write!(line, " WARN hooks::crash: An exception of a kind not on the crash list: {:#010X} at ", record.code);
+    place(&mut line, record.address as usize);
+    line.push(" (only the run's first such one is written)");
+    append(line.bytes());
+}
+
 unsafe extern "system" fn handler(pointers: *mut ExceptionPointers) -> i32 {
     let Some(pointers) = pointers.as_ref() else { return EXCEPTION_CONTINUE_SEARCH };
     let Some(record) = pointers.record.as_ref() else { return EXCEPTION_CONTINUE_SEARCH };
-    let Some(name) = what(record.code) else { return EXCEPTION_CONTINUE_SEARCH };
+    let Some(name) = what(record.code) else {
+        unlisted(record);
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
     if WRITTEN.fetch_add(1, Ordering::Relaxed) >= MAX_WRITTEN {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -385,8 +479,10 @@ fn refresh_doing() {
     DOING_LEN.store(n, Ordering::Release);
 }
 
-/// Writes what the game was doing, how long after its start and its last save.
+/// Writes what the game was doing, how long after its start and its last save; first, the other
+/// programs' overlays in it ([`other_overlays`]).
 fn doing(line: &mut Line) {
+    other_overlays(line);
     let n = DOING_LEN.load(Ordering::Acquire).min(DOING_MAX);
     let mut bytes = [0u8; DOING_MAX];
     for (b, slot) in bytes.iter_mut().zip(&DOING[..n]) {
@@ -427,10 +523,14 @@ unsafe fn stack(line: &mut Line, esp: usize, skip: usize, most: usize) {
     let mut found = 0;
     let mut page_end = 0;
     for i in 0..STACK_WORDS {
-        let at = esp + i * 4;
-        if at + 4 > page_end {
+        let Some(at) = esp.checked_add(i * 4) else { break };
+        let Some(at_end) = at.checked_add(4) else { break };
+        if at_end > page_end {
             let Some(end) = readable_until(at) else { break };
             page_end = end;
+        }
+        if at_end > page_end {
+            break;
         }
         let value = std::ptr::read_unaligned(at as *const u32) as usize;
         if is_code(value) {
@@ -716,6 +816,8 @@ pub fn frame() {
     FRAME_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     if LAST_FRAME.swap(since_start().max(1), Ordering::Relaxed) == 0 {
         tracing::info!("Overlay: its first frame drawn, {} s after the game started", since_start() / 1000);
+        // Direct3D is up: is our last-chance filter still the one in place?
+        check_filter();
     }
 }
 

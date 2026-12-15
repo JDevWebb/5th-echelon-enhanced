@@ -94,7 +94,8 @@ pub fn start(app: &tauri::AppHandle) {
     });
 }
 
-/// The game closed: the beta log goes if beta features are on, and the player is asked.
+/// The game closed: a log that just stopped goes to the server as a silent end, the beta log
+/// goes if beta features are on, and the player is asked.
 fn closed(app: &tauri::AppHandle, code: Option<i32>) {
     let feedback = app.state::<Feedback>();
     let mut st = feedback.lock();
@@ -114,6 +115,12 @@ fn closed(app: &tauri::AppHandle, code: Option<i32>) {
     let _ = app.emit("checks", ());
     let app = app.clone();
     std::thread::spawn(move || {
+        // A game whose log just stopped: the server hears it now (F8), before the beta log and the ask.
+        match launcher::task::guarded(|| f::send_silent_end(&dir, exit)) {
+            Ok(Some(done)) => tracing::info!("{done}"),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("{e}"),
+        }
         beta(&app, &dir, exit, &checks);
         if ask {
             let found = launcher::task::guarded(|| f::check(dir, exit, checks, false));

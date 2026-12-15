@@ -207,6 +207,91 @@ pub fn beta_log(game_dir: &std::path::Path, exit: GameExit, checks: &str) -> Res
     }))
 }
 
+/// The crash record of a game whose log just stopped (0.5.9's F8: no closing line, no crash or
+/// freeze line; `hooks_config::crash_log::silent_end`), from the log and how the game ended,
+/// redacted as the add-on redacts the crashes it sends.
+pub fn silent_end_request(log: &str, exit: GameExit, private: &setup::feedback::Private) -> Option<server_api::misc::CrashRequest> {
+    let code = exit.code().map(|c| u32::from_ne_bytes(c.to_ne_bytes()));
+    let c = hooks_config::crash_log::silent_end(log, code)?;
+    let clean = |s: &str| setup::feedback::redact(s, private);
+    Some(server_api::misc::CrashRequest {
+        kind: c.kind.as_str().into(),
+        at: c.at,
+        code: clean(&c.code),
+        place: clean(&c.place),
+        stack: clean(&c.stack),
+        registers: clean(&c.registers),
+        callers: clean(&c.callers),
+        doing: clean(&c.doing),
+        fatal: c.fatal,
+        release: env!("FE_RELEASE").into(),
+        run_release: c.release.unwrap_or_default(),
+    })
+}
+
+/// The game in `game_dir` just closed: if its log just stopped, the server hears it at once
+/// (0.5.9's F8), not at the next start with the add-on (which may be days off, or never: shimo's
+/// game "just stops"). With the player's agreement to the game's diagnostics, as the add-on's
+/// crash reports (Settings › Feedback), and an account here. Answers what was done, for the
+/// launcher's log. Once a run: the record's time is kept beside the log
+/// (`crash_log::SILENT_END_SENT`), which the add-on reads before sending it itself.
+pub fn send_silent_end(game_dir: &std::path::Path, exit: GameExit) -> Result<Option<String>, String> {
+    if setup::game::game_running() {
+        return Ok(None);
+    }
+    let log = std::fs::read(game_dir.join("bl-tracing.log"))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let marker = game_dir.join(hooks_config::crash_log::SILENT_END_SENT);
+    // Its log just stopped, but its exit code says it ended normally (a quit, Windows closing
+    // it): marked as done, or the add-on, which doesn't know the code, sends it at the next start.
+    if let (None, Some(c)) = (
+        hooks_config::crash_log::silent_end(&log, exit.code().map(|c| u32::from_ne_bytes(c.to_ne_bytes()))),
+        hooks_config::crash_log::silent_end(&log, None),
+    ) {
+        let _ = std::fs::write(&marker, c.at.to_string());
+        return Ok(None);
+    }
+    let Some(profile) = current_profile(game_dir) else { return Ok(None) };
+    if !Config::load(game_dir).hook_config.send_diagnostics {
+        return Ok(None);
+    }
+    // The server's address is the server's, not the player's (as the add-on's crash reports).
+    let private = setup::feedback::Private::of_this_pc(Vec::new()).showing(&profile.user.username);
+    let Some(request) = silent_end_request(&log, exit, &private) else { return Ok(None) };
+    if std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse::<i64>().ok()) == Some(request.at) {
+        return Ok(None);
+    }
+    let Some(password) = profile.user.secret() else {
+        return Ok(Some(
+            "A silent end of the game wasn't sent: the saved password can't be read here (the add-on sends it at the next start)".into(),
+        ));
+    };
+    let at = request.at;
+    let what = format!("{} ({})", request.code, request.place);
+    let sent = crate::services::rt().block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::network::send_crash(profile.api_server_url().to_string(), &profile.user.username, &password, request),
+        )
+        .await
+    });
+    match sent {
+        Ok(Ok(())) => {
+            let _ = std::fs::write(&marker, at.to_string());
+            Ok(Some(format!("Told the server the game ended silently: {what}")))
+        }
+        // A server from before silent ends: it doesn't take them, now or at the next start.
+        Ok(Err(crate::network::Error::Rpc(status))) if matches!(status.code(), tonic::Code::InvalidArgument | tonic::Code::Unimplemented) => {
+            let _ = std::fs::write(&marker, at.to_string());
+            Ok(Some(format!("The server doesn't take silent ends yet ({})", status.message())))
+        }
+        // Not marked: the add-on tries at the next start.
+        Ok(Err(e)) => Err(format!("Couldn't tell the server the game ended silently: {e}")),
+        Err(_) => Err("Couldn't tell the server the game ended silently: it didn't answer in time".into()),
+    }
+}
+
 impl crate::task::FromPanic for Option<Ask> {
     fn from_panic(_: String) -> Self {
         None
@@ -295,11 +380,16 @@ pub fn check(game_dir: PathBuf, exit: GameExit, checks: String, manual: bool) ->
         .collect();
     let private = setup::feedback::Private::of_this_pc(keep).showing(&profile.user.username);
     // Servers before 0.4.4 drop the report's `exit_code`: the checklist carries it too.
-    let checks = if checks.is_empty() {
+    let mut checks = if checks.is_empty() {
         exit.checklist_line()
     } else {
         format!("{checks}\n{}", exit.checklist_line())
     };
+    // The relays as last measured (Settings › Network shows them): ids, regions and pings only.
+    if let Some(relays) = crate::relays::report_block(&profile.server) {
+        checks.push_str("\n\n");
+        checks.push_str(&relays);
+    }
     let mut extra = vec![("checklist.txt", checks)];
     if let Some(s) = &server {
         extra.push(("server-summary.json", s.json.clone()));
@@ -567,6 +657,40 @@ mod tests {
         assert_eq!(crashed.client.get("exit_code").map(String::as_str), Some("0xC0000005"));
         let started_elsewhere = report_of(&ask(GameExit::Unknown));
         assert_eq!(started_elsewhere.client.get("exit_code").map(String::as_str), Some("unknown"));
+    }
+
+    /// A game whose log just stopped is sent as a silent end with the exit code the launcher saw
+    /// (F8); a normal quit or a log that says how it ended isn't, and nothing the log's lines say goes.
+    #[test]
+    fn a_log_that_just_stopped_is_sent_as_a_silent_end() {
+        let log = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:00:00.100000Z  INFO ThreadId(01) hooks: 779: 5th Echelon add-on release 0.5.8
+2026-12-09T10:00:00.200000Z  INFO ThreadId(01) hooks: 696: Running Blacklist_DX11_game.exe, started by the launcher
+2026-12-09T10:04:59.000000Z  INFO      overlay-chat ThreadId(17) hooks::chat: 325: Chat: Kiwi said hello
+";
+        let private = setup::feedback::Private::default();
+        // The PC's account is Kiwi: hidden (and the chat line's words don't go at all).
+        let hidden = setup::feedback::Private {
+            names: vec!["Kiwi".into()],
+            ..Default::default()
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let r = silent_end_request(log, GameExit::Code(0xC000_0409_u32 as i32), &hidden).expect("a silent end");
+        assert_eq!(r.kind, "silent_end");
+        assert_eq!(r.code, "the log just stopped, exit code 0xC0000409 stack buffer overrun or fail-fast");
+        assert_eq!(r.place, "Blacklist_DX11_game.exe");
+        assert!(r.fatal);
+        assert_eq!(r.run_release, "0.5.8");
+        assert_eq!(r.release, env!("FE_RELEASE"));
+        assert_eq!(r.doing, "ran 299 s; last line: INFO hooks::chat: 325", "where the last line is from, not what it says");
+        assert_eq!(
+            silent_end_request(log, GameExit::Unknown, &private).map(|r| r.code),
+            Some("the log just stopped, exit code not known".to_string())
+        );
+        assert!(silent_end_request(log, GameExit::Code(0), &private).is_none(), "a normal quit");
+        let closed = format!("{log}2026-12-09T10:05:00.000000Z  INFO hooks: The game is closing (a normal exit)\n");
+        assert!(silent_end_request(&closed, GameExit::Unknown, &private).is_none());
     }
 
     #[test]

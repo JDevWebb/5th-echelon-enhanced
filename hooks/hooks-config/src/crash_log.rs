@@ -13,12 +13,19 @@
 //!
 //! A log can hold more than one run (a run that closed at once is added to, not replaced):
 //! each run starts at the add-on's `attaching` line, and each is read on its own.
+//!
+//! A run whose log just stops, with no closing line and no crash or freeze line, is a silent
+//! end ([`silent_end`], 0.5.9's F8: shimo's game "just stops" within five minutes, 9 Dec 2026):
+//! not one of [`crashes`], which the coordinator also reads from reports' logs (a report sent
+//! while the game runs has a log that hasn't ended).
 
 /// What went wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Exception,
     Freeze,
+    /// The log just stopped ([`silent_end`]).
+    SilentEnd,
 }
 
 impl Kind {
@@ -26,6 +33,7 @@ impl Kind {
         match self {
             Kind::Exception => "exception",
             Kind::Freeze => "freeze",
+            Kind::SilentEnd => "silent_end",
         }
     }
 }
@@ -63,6 +71,8 @@ impl Crash {
         match self.kind {
             Kind::Exception => self.place.clone(),
             Kind::Freeze => format!("freeze at {}", self.place),
+            Kind::SilentEnd if self.place.is_empty() => "silent end".to_string(),
+            Kind::SilentEnd => format!("silent end in {}", self.place),
         }
     }
 }
@@ -91,6 +101,12 @@ fn starts_run(line: &str) -> bool {
 
 /// The crashes and freezes in `log`, oldest first.
 pub fn crashes(log: &str) -> Vec<Crash> {
+    runs(log).iter().flat_map(|run| in_run(run)).collect()
+}
+
+/// `log`'s runs, each from its `attaching` line (the first may have none: a log read from its
+/// end).
+fn runs(log: &str) -> Vec<Vec<&str>> {
     let mut runs: Vec<Vec<&str>> = vec![Vec::new()];
     for line in log.lines() {
         if starts_run(line) && runs.last().is_some_and(|r| !r.is_empty()) {
@@ -100,7 +116,189 @@ pub fn crashes(log: &str) -> Vec<Crash> {
             run.push(line);
         }
     }
-    runs.iter().flat_map(|run| in_run(run)).collect()
+    runs
+}
+
+// ---------- Silent ends (0.5.9's F8) ----------
+
+/// The add-on's line when the DLL unloads from a game that goes on running (lib.rs): not an end.
+const UNLOADED: &str = "Unloaded from a running game";
+/// A panic of the add-on's, written straight to the file (lib.rs's panic hook).
+const PANIC: &str = "hooks::panic:";
+/// The add-on's line naming the game's executable (`Running Blacklist_DX11_game.exe, started by
+/// the launcher`).
+const RUNNING: &str = "Running ";
+/// A run shorter than this is Steam's or Ubisoft Connect's start-and-close, not a game played
+/// (the launcher's `SHORT_RUN_SECS`, the add-on's stub log).
+const SILENT_END_SHORTEST: i64 = 10;
+/// The file beside the log that names the silent end sent already (its time, [`Crash::at`]): the
+/// launcher sends it as soon as the game has gone, and the add-on doesn't send it again at the
+/// next start.
+pub const SILENT_END_SENT: &str = "bl-tracing.silent-end.sent";
+
+/// The last run of `log` (a game that has ended) as a silent end, if it was one: its log just
+/// stops, with no closing line (`The game is closing`, or the add-on unloaded from a running
+/// game), no crash or freeze line, no unhandled exception and no panic of the add-on's, after
+/// at least [`SILENT_END_SHORTEST`]. Something ended the game without a word: Task Manager, a
+/// fail-fast (`0xC0000409`, which no exception handler sees), another program's hook, power.
+///
+/// `exit_code` is the game's, when the launcher started it and saw it end: a normal quit (0) and
+/// Windows closing it (`0xC000013A`: a shutdown or sign-out) aren't silent ends.
+pub fn silent_end(log: &str, exit_code: Option<u32>) -> Option<Crash> {
+    if matches!(exit_code, Some(0 | 0xC000_013A)) {
+        return None;
+    }
+    let runs = runs(log);
+    let run = runs.last()?;
+    if !run.iter().any(|l| starts_run(l)) {
+        return None;
+    }
+    let mut times = run.iter().filter_map(|l| crate::diagnostics::line_time(l));
+    let first = times.next()?;
+    let last = times.last().unwrap_or(first);
+    if last - first < SILENT_END_SHORTEST {
+        return None;
+    }
+    let ended_with_a_word = run
+        .iter()
+        .any(|l| (l.contains(" hooks: ") && (l.contains(CLOSING) || l.contains(UNLOADED))) || l.contains(UNHANDLED) || l.contains(PANIC));
+    if ended_with_a_word || in_run(run).iter().any(|c| c.fatal) {
+        return None;
+    }
+    let release = run
+        .iter()
+        .find_map(|l| after(l, RELEASE_LINE).filter(|_| l.contains(" hooks: ")))
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && r.len() <= 32 && r.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')));
+    let exe = run
+        .iter()
+        .filter(|l| l.contains(" hooks: "))
+        .filter_map(|l| after(l, RUNNING))
+        .map(|rest| rest.split(',').next().unwrap_or_default().trim())
+        .find(|e| (1..=64).contains(&e.len()) && e.to_ascii_lowercase().ends_with(".exe") && e.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+        .unwrap_or_default();
+    let code = match exit_code {
+        None => "the log just stopped, exit code not known".to_string(),
+        Some(c) => match crash_exit_code(c) {
+            Some(what) => format!("the log just stopped, exit code {c:#010X} {what}"),
+            None => format!("the log just stopped, exit code {c:#010X}"),
+        },
+    };
+    let mut doing = format!("ran {} s", last - first);
+    if let Some(overlays) = run.iter().rev().find_map(|l| other_overlays_line(l)) {
+        doing.push_str("; other overlays: ");
+        doing.push_str(overlays);
+    }
+    // Where the last line is from, not what it says (a chat line, another player's name): a
+    // crash record holds nothing of the player's.
+    if let Some(source) = run.iter().rev().find(|l| crate::diagnostics::line_time(l).is_some()).and_then(|l| line_source(l)) {
+        doing.push_str("; last line: ");
+        doing.push_str(&source);
+    }
+    Some(Crash {
+        kind: Kind::SilentEnd,
+        at: last,
+        code,
+        place: exe.to_string(),
+        stack: String::new(),
+        registers: String::new(),
+        callers: String::new(),
+        doing,
+        fatal: true,
+        release: release.map(str::to_string),
+    })
+}
+
+/// Where a log line is from, without what it says: its level, target and source line
+/// (`INFO hooks::chat: 325`), from `<time> <level> [thread] [spans] <target>: <line>: <message>`.
+fn line_source(line: &str) -> Option<String> {
+    let mut words = line.split_whitespace().skip(1);
+    let level = words.next().filter(|w| matches!(*w, "TRACE" | "DEBUG" | "INFO" | "WARN" | "ERROR"))?;
+    let words: Vec<&str> = words.collect();
+    fn number(w: &str) -> Option<&str> {
+        w.strip_suffix(':').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+    let at = words.iter().position(|w| number(w).is_some())?;
+    let target = words.get(at.checked_sub(1)?)?.strip_suffix(':')?;
+    let fits = (1..=64).contains(&target.len()) && target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'));
+    fits.then(|| format!("{level} {target}: {}", number(words[at]).unwrap_or_default()))
+}
+
+// ---------- Other overlays (0.5.9's F9) ----------
+
+/// Other programs' overlays, by the DLL they load into the game, and the short name crash and
+/// freeze records give them (their `doing` is cut at 190 characters). RivaTuner (with MSI
+/// Afterburner) clashes with ours unless its Detours hooking is on (docs/future-investigations.md).
+/// The game is 32-bit, so the `64` ones never load into it; listed all the same.
+pub const OTHER_OVERLAYS: [(&str, &str); 6] = [
+    ("RTSSHooks.dll", "RTSS"),
+    ("RTSSHooks64.dll", "RTSS"),
+    ("GameOverlayRenderer.dll", "Steam"),
+    ("GameOverlayRenderer64.dll", "Steam"),
+    ("DiscordHook.dll", "Discord"),
+    ("DiscordHook64.dll", "Discord"),
+];
+
+/// The add-on's line at the overlay's start that names them ([`other_overlays_text`]); a silent
+/// end carries it.
+pub const OTHER_OVERLAYS_LINE: &str = "Other overlays in the game: ";
+
+/// The overlay text of a real add-on overlay log line (`hooks::overlay`), or None: a chat line
+/// or another player's text that merely contains [`OTHER_OVERLAYS_LINE`] is ignored, and what
+/// follows must be only the known overlay DLL names (or `none`), so nothing of the player's can
+/// leak into a crash record's `doing`.
+fn other_overlays_line(line: &str) -> Option<&str> {
+    let marker = line.find(OTHER_OVERLAYS_LINE)?;
+    let mut before = line[..marker].trim_end();
+    // The overlay's log line carries its source line number: `hooks::overlay: 3670: Other...`.
+    if let Some((head, number)) = before.rsplit_once(' ') {
+        if number.strip_suffix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            before = head.trim_end();
+        }
+    }
+    if !(before.ends_with(" hooks::overlay:") || before == "hooks::overlay:") {
+        return None;
+    }
+    let text = line[marker + OTHER_OVERLAYS_LINE.len()..].trim();
+    let known = |dll: &str| OTHER_OVERLAYS.iter().any(|(name, _)| *name == dll);
+    let valid = text == "none" || (!text.is_empty() && text.split(", ").all(known));
+    valid.then_some(text)
+}
+
+/// The DLLs of [`OTHER_OVERLAYS`] whose bits are set in `loaded` (bit `i`: the `i`th), as the
+/// overlay's start line gives them: `RTSSHooks.dll, DiscordHook.dll`, or `none`.
+pub fn other_overlays_text(loaded: u32) -> String {
+    let dlls: Vec<&str> = OTHER_OVERLAYS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| loaded & (1 << i) != 0)
+        .map(|(_, (dll, _))| *dll)
+        .collect();
+    if dlls.is_empty() {
+        "none".to_string()
+    } else {
+        dlls.join(", ")
+    }
+}
+
+/// The short names of those in `loaded`, each once, in [`OTHER_OVERLAYS`]' order: `RTSS, Discord`.
+pub fn other_overlays_short(loaded: u32) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for (i, (_, short)) in OTHER_OVERLAYS.iter().enumerate() {
+        if loaded & (1 << i) != 0 && !names.contains(short) {
+            names.push(short);
+        }
+    }
+    names.join(", ")
+}
+
+// ---------- Exceptions the add-on's handler doesn't list (0.5.9's F10) ----------
+
+/// Whether an exception code the crash handler doesn't list is worth the one line a run has for
+/// one: a warning or an error (its top two bits `10` or `11`, a C++ exception among them), not
+/// success or information (a thread being named, `0x406D1388`; debug output, `0x40010006`).
+pub fn unlisted_worth_a_line(code: u32) -> bool {
+    code >> 30 >= 2
 }
 
 fn in_run(lines: &[&str]) -> Vec<Crash> {
@@ -298,6 +496,77 @@ fn froze(rest: &str, at: i64) -> Option<Crash> {
     })
 }
 
+/// What a game's exit code says of a crash, when it says one: Windows' exception codes a
+/// process ends with when nothing handled the exception, as the launcher sees the game's exit
+/// code. Not codes that aren't a crash: Ctrl+C or Windows closing it (0xC000013A), a debugger
+/// or shutdown (0x40010004), a start that failed for a missing DLL (0xC0000135), an antivirus
+/// refusing the file (0xC0000906), nor codes no Windows exception has (0xCFFFFFFF: the add-on's
+/// own panic in its unload, before 0.5.8).
+pub fn crash_exit_code(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0xC000_0005 => "access violation",
+        0xC000_0006 => "in-page error",
+        0xC000_001D => "illegal instruction",
+        0xC000_0025 => "noncontinuable exception",
+        0xC000_008C => "array bounds exceeded",
+        0xC000_008D..=0xC000_0093 => "floating-point exception",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_0095 => "integer overflow",
+        0xC000_0096 => "privileged instruction",
+        0xC000_00FD => "stack overflow",
+        0xC000_0374 => "heap corruption",
+        0xC000_0409 => "stack buffer overrun or fail-fast",
+        0xC000_0417 => "invalid C runtime parameter",
+        0xC000_0420 => "assertion failure",
+        0x8000_0001 => "guard page violation",
+        0x8000_0002 => "datatype misalignment",
+        0x8000_0003 => "breakpoint",
+        0xE06D_7363 => "unhandled C++ exception",
+        _ => return None,
+    })
+}
+
+/// An exit code as a report gives it (`0xC0000005`, as Windows shows it), as a number.
+pub fn parse_exit_code(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::*;
+
+    #[test]
+    fn crash_exit_codes_are_windows_exceptions_only() {
+        let named = |t: &str| parse_exit_code(t).and_then(crash_exit_code);
+        assert_eq!(named("0xC0000005"), Some("access violation"));
+        assert_eq!(named("0xC0000409"), Some("stack buffer overrun or fail-fast"));
+        assert_eq!(named("0xC00000FD"), Some("stack overflow"));
+        assert_eq!(named("0xC0000374"), Some("heap corruption"));
+        assert_eq!(named("0x80000003"), Some("breakpoint"));
+        assert_eq!(named("0xc0000090"), Some("floating-point exception"), "lower case too");
+        for not in [
+            "0x00000000",
+            "0x00000001",
+            "0xC000013A",
+            "0x40010004",
+            "0xC0000135",
+            "0xC0000906",
+            "0xCFFFFFFF",
+            "unknown",
+            "running",
+            "",
+            "0x",
+            "0x1C0000005",
+        ] {
+            assert_eq!(named(not), None, "{not}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +736,170 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].place, "Blacklist_game.exe+0x15d626b");
         assert!(c[0].stack.contains("main thread at ntdll.dll+0x7826c"));
+    }
+
+    /// A run of five minutes whose log just stops: shimo's (9 Dec 2026).
+    const STOPPED: &str = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:00:00.100000Z  INFO ThreadId(01) hooks: 779: 5th Echelon add-on release 0.5.8
+2026-12-09T10:00:00.200000Z  INFO ThreadId(01) hooks: 696: Running Blacklist_DX11_game.exe, started by the launcher
+2026-12-09T10:00:25.000000Z  INFO      overlay-thread ThreadId(05) hooks::overlay: 3670: Other overlays in the game: RTSSHooks.dll
+2026-12-09T10:04:59.000000Z  INFO      overlay-chat ThreadId(17) hooks::chat: 325: Chat: 3 new messages
+";
+
+    #[test]
+    fn a_log_that_just_stops_is_a_silent_end() {
+        let c = silent_end(STOPPED, None).expect("a silent end");
+        assert_eq!(c.kind, Kind::SilentEnd);
+        assert_eq!(c.kind.as_str(), "silent_end");
+        assert_eq!(c.at, crate::diagnostics::line_time("2026-12-09T10:04:59").unwrap(), "when the log stopped");
+        assert_eq!(c.code, "the log just stopped, exit code not known");
+        assert_eq!(c.place, "Blacklist_DX11_game.exe");
+        assert_eq!(c.signature(), "silent end in Blacklist_DX11_game.exe");
+        assert_eq!(
+            c.doing, "ran 299 s; other overlays: RTSSHooks.dll; last line: INFO hooks::chat: 325",
+            "where the last line is from, not what it says"
+        );
+        assert_eq!(c.release.as_deref(), Some("0.5.8"));
+        assert!(c.fatal);
+        // Not one of the crashes the coordinator counts from reports' logs.
+        assert!(crashes(STOPPED).is_empty());
+    }
+
+    #[test]
+    fn a_silent_end_says_the_exit_code_the_launcher_saw() {
+        assert_eq!(
+            silent_end(STOPPED, Some(0xC000_0409)).unwrap().code,
+            "the log just stopped, exit code 0xC0000409 stack buffer overrun or fail-fast"
+        );
+        assert_eq!(silent_end(STOPPED, Some(1)).unwrap().code, "the log just stopped, exit code 0x00000001");
+        // A normal quit, and Windows closing it (a shutdown): not silent ends.
+        assert!(silent_end(STOPPED, Some(0)).is_none());
+        assert!(silent_end(STOPPED, Some(0xC000_013A)).is_none());
+    }
+
+    #[test]
+    fn a_log_that_says_how_it_ended_is_no_silent_end() {
+        let with = |line: &str| format!("{STOPPED}2026-12-09T10:05:00.000000Z {line}\n");
+        for ended in [
+            "  INFO hooks: The game is closing (a normal exit)",
+            "  INFO hooks: Unloaded from a running game",
+            " ERROR hooks::crash: The game is closing on an unhandled exception 0xC0000005 at Blacklist_DX11_game.exe+0x6f205a",
+            " ERROR hooks::panic: Panic occurred in file 'x.rs' at line 1 | boom",
+            "ERROR hooks::crash: The game hit an exception: 0xC0000005 access violation (reading 0x00000538) at Blacklist_DX11_game.exe+0x6f205a. On the stack: Blacklist_DX11_game.exe+0xa94680. If the game handles it, it carries on.",
+            "ERROR hooks::crash: The game froze: no frame for 11 s; the thread that draws (thread 1) is at Blacklist_DX11_game.exe+0x123456. On the stack: ntdll.dll+0x1",
+        ] {
+            assert!(silent_end(&with(ended), None).is_none(), "{ended}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_run_of_a_played_game_can_end_silently() {
+        // A run of a few seconds (Steam's start-and-close).
+        let short = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:00:04.000000Z  INFO ThreadId(01) hooks::overlay: 1: something
+";
+        assert!(silent_end(short, None).is_none());
+        // No `attaching` line: not the add-on's run, or a log read from its end.
+        assert!(silent_end("2026-12-09T10:00:00Z a\n2026-12-09T10:09:00Z b\n", None).is_none());
+        assert!(silent_end("", None).is_none());
+        // The run that stopped, then one that closed: the last one closed.
+        let closed = format!(
+            "{STOPPED}2026-12-09T10:06:00.000000Z  INFO ThreadId(01) hooks: 591: attaching\n2026-12-09T10:20:00.000000Z  INFO hooks: The game is closing (a normal exit)\n"
+        );
+        assert!(silent_end(&closed, None).is_none());
+        // A closed run, then the one that stopped: that one.
+        let stopped_after = format!(
+            "2026-12-09T09:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching\n2026-12-09T09:30:00.000000Z  INFO hooks: The game is closing (a normal exit)\n{STOPPED}"
+        );
+        assert_eq!(silent_end(&stopped_after, None).unwrap().doing.split(';').next(), Some("ran 299 s"));
+    }
+
+    #[test]
+    fn a_silent_end_without_the_newer_lines_has_less_to_say() {
+        let old = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:01:00.000000Z  WARN hooks::chat: 325: Kiwi: see you
+";
+        let c = silent_end(old, None).unwrap();
+        assert_eq!(c.place, "");
+        assert_eq!(c.signature(), "silent end");
+        assert_eq!(c.release, None);
+        assert_eq!(c.doing, "ran 60 s; last line: WARN hooks::chat: 325");
+        // A line in spans, and one that isn't the add-on's form: its source, or nothing.
+        assert_eq!(
+            line_source("2026-11-04T21:13:06.800418Z  INFO ThreadId(01) UPLAY_SAVE_Close{out_save_handle=0x23e883d0}: hooks::uplay_r1_loader::save: 54: UPLAY_SAVE_Close")
+                .as_deref(),
+            Some("INFO hooks::uplay_r1_loader::save: 54")
+        );
+        assert_eq!(line_source("2026-11-04T21:13:06Z  INFO hooks: The game is closing (a normal exit)"), None);
+        assert_eq!(line_source("2026-11-04T21:13:06Z something 12: else"), None);
+    }
+
+    #[test]
+    fn other_overlays_are_named_by_their_dlls_and_short_names() {
+        // The game (crash.rs) finds them by these names, loaded or not; the bits follow the list.
+        assert_eq!(OTHER_OVERLAYS[0].0, "RTSSHooks.dll");
+        assert!(OTHER_OVERLAYS.iter().all(|(dll, _)| dll.ends_with(".dll")));
+        assert_eq!(other_overlays_text(0), "none");
+        assert_eq!(other_overlays_text(1 | (1 << 4)), "RTSSHooks.dll, DiscordHook.dll");
+        assert_eq!(other_overlays_short(0), "");
+        assert_eq!(other_overlays_short(1 | (1 << 1) | (1 << 2)), "RTSS, Steam", "each once");
+        // Bits past the list are nothing.
+        assert_eq!(other_overlays_text(1 << 20), "none");
+    }
+
+    /// A chat message can spell the overlay line's words: it's not the add-on's overlay log,
+    /// and its text must never leak into a silent end's `doing`.
+    #[test]
+    fn a_spoofed_other_overlays_line_is_ignored() {
+        let log = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:01:00.000000Z  INFO ThreadId(17) hooks::chat: 325: Other overlays in the game: SecretOverlay.dll
+2026-12-09T10:01:30.000000Z  INFO ThreadId(17) hooks::overlay: 3670: Other overlays in the game: A Player's Name
+2026-12-09T10:02:00.000000Z  INFO ThreadId(17) hooks::chat: 325: Chat: 2 new messages
+";
+        let c = silent_end(log, None).expect("a silent end");
+        assert_eq!(c.doing, "ran 120 s; last line: INFO hooks::chat: 325");
+        assert!(!c.doing.contains("other overlays"), "{:?}", c.doing);
+        assert!(!c.doing.contains("SecretOverlay") && !c.doing.contains("Player"), "{:?}", c.doing);
+        // A real overlay line still counts; `none` is accepted.
+        let real = STOPPED.replace("RTSSHooks.dll", "none");
+        assert_eq!(silent_end(&real, None).unwrap().doing, "ran 299 s; other overlays: none; last line: INFO hooks::chat: 325");
+    }
+
+    /// A handled exception earlier in the run doesn't hide a silent stop later: only a fatal
+    /// crash (or freeze) means the log didn't just stop.
+    #[test]
+    fn a_handled_exception_doesnt_mask_a_silent_end() {
+        let log = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:01:00.000000Z ERROR hooks::crash: The game hit an exception: 0xC0000005 access violation (reading 0x00000538) at Blacklist_DX11_game.exe+0x6f205a. On the stack: Blacklist_DX11_game.exe+0xa94680. If the game handles it, it carries on.
+2026-12-09T10:04:59.000000Z  INFO ThreadId(17) hooks::chat: 325: Chat: 3 new messages
+";
+        let c = silent_end(log, None).expect("a silent end after a handled exception");
+        assert_eq!(c.kind, Kind::SilentEnd);
+        assert_eq!(c.doing, "ran 299 s; last line: INFO hooks::chat: 325");
+        let recovered = "\
+2026-12-09T10:00:00.000000Z  INFO ThreadId(01) hooks: 591: attaching
+2026-12-09T10:00:42.988000Z ERROR hooks::crash: The game froze: no frame for 11 s; the thread that draws (thread 1) is at ntdll.dll+0x7826c. On the stack: Blacklist_DX11_game.exe+0x123456
+2026-12-09T10:00:42.989000Z ERROR hooks::crash: The game froze: no frame for 11 s; the main thread (thread 2) is at ntdll.dll+0x88d802. On the stack: ntdll.dll+0x93dc9
+2026-12-09T10:00:52.000000Z  INFO      freeze-watch ThreadId(02) hooks::crash: 1: The game's frames came back: it was frozen for 50 s
+2026-12-09T10:04:59.000000Z  INFO ThreadId(17) hooks::chat: 325: Chat: 3 new messages
+";
+        let c = silent_end(recovered, None).expect("a silent end after a recovered freeze");
+        assert_eq!(c.kind, Kind::SilentEnd);
+    }
+
+    #[test]
+    fn unlisted_exceptions_worth_a_line_are_warnings_and_errors() {
+        assert!(unlisted_worth_a_line(0xE06D_7363), "a C++ exception");
+        assert!(unlisted_worth_a_line(0xC000_0409));
+        assert!(unlisted_worth_a_line(0x8000_0003), "a breakpoint");
+        assert!(!unlisted_worth_a_line(0x406D_1388), "a thread being named");
+        assert!(!unlisted_worth_a_line(0x4001_0006), "debug output");
+        assert!(!unlisted_worth_a_line(0x0000_0001));
     }
 
     #[test]

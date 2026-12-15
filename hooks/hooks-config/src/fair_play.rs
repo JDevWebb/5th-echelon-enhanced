@@ -88,9 +88,64 @@ pub fn health_rise_could_be_undone(after_hit: f32, current: f32) -> bool {
     after_hit > 0.0 && current - after_hit >= HELD_BACK_SHARE * HELD_HIT_POINTS.max(HELD_HIT_SHARE * after_hit)
 }
 
+/// Web browsers' process file names, lowercased: a window of theirs is a page or a tab, so its
+/// title naming a trainer is a search or a download page, not one running (the tool scan; 0.5.8:
+/// "splinter cell trainer - Recherche Google — Mozilla Firefox").
+const BROWSERS: [&str; 16] = [
+    "firefox.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "steamwebhelper.exe",
+    "chromium.exe",
+    "arc.exe",
+    "zen.exe",
+    "iexplore.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "waterfox.exe",
+    "librewolf.exe",
+    "floorp.exe",
+];
+
+/// Whether a process's file name (any case, a path's last part) is a web browser's.
+pub fn browser_process(file: &str) -> bool {
+    let file = file.rsplit(['\\', '/']).next().unwrap_or(file).trim().to_lowercase();
+    BROWSERS.contains(&file.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsers_are_known_by_their_file_names() {
+        for b in [
+            "firefox.exe",
+            "Chrome.exe",
+            "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+            "opera_gx.exe",
+            "brave.exe",
+            "steamwebhelper.exe",
+            "chromium.exe",
+            "arc.exe",
+            "zen.exe",
+        ] {
+            assert!(browser_process(b), "{b}");
+        }
+        for p in [
+            "WeMod.exe",
+            "cheatengine-x86_64.exe",
+            "Splinter Cell Blacklist Trainer.exe",
+            "explorer.exe",
+            "Discord.exe",
+            "",
+        ] {
+            assert!(!browser_process(p), "{p}");
+        }
+    }
 
     #[test]
     fn a_switch_on_an_own_weapon_says_whether_it_was_on_from_the_start() {

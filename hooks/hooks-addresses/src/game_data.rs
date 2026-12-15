@@ -78,7 +78,7 @@ pub static HOLO_SIGHT: DataMod = DataMod {
     },
 };
 
-/// Quick-drop EMP on the whistle key (Spies vs Mercs spies): the spy's escape bomb's other drop
+/// Quick-drop EMP on the whistle key (Spies vs Mercs Classic spies): the spy's escape bomb's other drop
 /// action (`DropEscBombAlternate`, a double tap of the right shoulder button on a pad) also on
 /// the whistle input, so a keyboard drops it with one press of the whistle key. The line goes in
 /// place of a commented-out one of the same length a few lines below (`ExitCover`, not a mapping

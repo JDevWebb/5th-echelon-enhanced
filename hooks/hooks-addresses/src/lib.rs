@@ -339,6 +339,18 @@ fn dx9_addresses() -> HashMap<[u8; 32], Addresses> {
             0xaf, 0x06, 0x72, 0x09, 0x45, 0x88, 0x04, 0xe6, 0xad, 0xce, 0xca, 0x43, 0x2b, 0x50, 0xfb, 0x25, 0x52, 0x08, 0x71, 0x6f, 0xb2, 0x30, 0x37, 0xe8, 0x25, 0x24, 0x4d, 0xbc,
             0x9f, 0x3b, 0x19, 0x5c,
         ],
+        // Another build of v1.03 players have (7 Dec 2026): the second above but for 3 bytes, none in
+        // what the add-on patches or looks for. Checked on the gamebox: hooks in, signed in, online.
+        [
+            0xf4, 0xef, 0x57, 0xf8, 0xb0, 0x90, 0xa6, 0x0d, 0xfd, 0x6b, 0x26, 0x07, 0xdb, 0x1b, 0xb7, 0xf9, 0x6d, 0x14, 0x00, 0x46, 0x65, 0x6e, 0x15, 0x8c, 0x0b, 0x76, 0xaa, 0xeb,
+            0x1b, 0x6e, 0x63, 0x88,
+        ],
+        // And another (7 Dec 2026): the second above but for 5 bytes, none in what the add-on
+        // patches or looks for (every pattern search finds the same). Gamebox: online lobby.
+        [
+            0xcf, 0x2c, 0x21, 0x38, 0x73, 0xcd, 0x92, 0xee, 0xd2, 0x8a, 0x81, 0xf8, 0xad, 0xd2, 0xcd, 0x53, 0x43, 0x98, 0x95, 0x86, 0x97, 0xa4, 0x2d, 0x5e, 0xe7, 0x9b, 0x01, 0xf0,
+            0x5d, 0xad, 0xec, 0xfe,
+        ],
     ];
 
     HashMap::from(dx9_hashes.map(|h| (h, dx9_addrs.clone())))
@@ -448,6 +460,18 @@ fn dx11_addresses() -> HashMap<[u8; 32], Addresses> {
         [
             0xb5, 0x21, 0xc4, 0xb0, 0x23, 0x62, 0x72, 0xe7, 0x3f, 0xcb, 0xf9, 0x35, 0xdb, 0x33, 0x80, 0xa8, 0x4b, 0x7c, 0x0f, 0xa9, 0x80, 0x47, 0x66, 0x43, 0x77, 0xdb, 0x1c, 0xda,
             0xaf, 0xde, 0x06, 0x7f,
+        ],
+        // Another build of v1.03 players have (7 Dec 2026): the second above but for 3 bytes, none in
+        // what the add-on patches or looks for. Checked on the gamebox: hooks in, signed in, online.
+        [
+            0x6c, 0x3f, 0x47, 0xf8, 0xa1, 0x26, 0xe3, 0x26, 0xbf, 0x99, 0x89, 0x90, 0x22, 0x46, 0xee, 0x03, 0xe8, 0xf3, 0x49, 0x19, 0x44, 0x0e, 0xa8, 0x2b, 0x1a, 0x3b, 0x83, 0x0f,
+            0x57, 0x00, 0x24, 0x56,
+        ],
+        // And another (7 Dec 2026): the second above but for 5 bytes, none in what the add-on
+        // patches or looks for (every pattern search finds the same). Gamebox: online lobby.
+        [
+            0xfe, 0xbf, 0xcb, 0xd1, 0x38, 0xdf, 0x06, 0xb6, 0x1f, 0x3a, 0x69, 0xc8, 0x59, 0x3e, 0xc3, 0xe8, 0xf1, 0x1e, 0xee, 0xf7, 0xe0, 0x89, 0x6c, 0x10, 0x08, 0x93, 0xa5, 0x17,
+            0x29, 0x9e, 0x5c, 0x6c,
         ],
     ];
 
@@ -967,6 +991,42 @@ mod nat_tests {
         };
         fill_nat(&mut a, (Some(7), Some(8)));
         assert_eq!((a.func_nat_echo_send, a.func_nat_packet_parse), (Some(1), Some(8)));
+    }
+
+    /// The v1.03 build that differs by 3 bytes (7 Dec 2026) is known, with v1.03's addresses.
+    #[test]
+    fn the_other_v103_build_is_known() {
+        let key = |h: &str| -> [u8; 32] { std::array::from_fn(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()) };
+        let dx9 = dx9_addresses();
+        let dx11 = dx11_addresses();
+        let other9 = &dx9[&key("f4ef57f8b090a60dfd6b2607db1bb7f96d140046656e158c0b76aaeb1b6e6388")];
+        let other11 = &dx11[&key("6c3f47f8a126e326bf9989902246ee03e8f34919440ea82b1a3b830f57002456")];
+        assert_eq!(
+            other9.func_net_core,
+            dx9[&key("7fcd3a18d4dcc692719984b07268bd42764108e7df37049f1490f20929f9925d")].func_net_core
+        );
+        assert_eq!(
+            other11.func_net_core,
+            dx11[&key("c52b3d0927591e477424f389ff0b1314a300938e19ce61a7b0a7bc09f81c2c89")].func_net_core
+        );
+    }
+
+    /// The v1.03 build that differs by 5 bytes (7 Dec 2026) is known, with v1.03's addresses.
+    #[test]
+    fn the_third_v103_build_is_known() {
+        let key = |h: &str| -> [u8; 32] { std::array::from_fn(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()) };
+        let dx9 = dx9_addresses();
+        let dx11 = dx11_addresses();
+        let third9 = &dx9[&key("cf2c213873cd92eed28a81f8add2cd534398958697a42d5ee79b01f05dadecfe")];
+        let third11 = &dx11[&key("febfcbd138df06b61f3a69c8593ec3e8f11eeef7e0896c100893a517299e5c6c")];
+        assert_eq!(
+            third9.func_net_core,
+            dx9[&key("7fcd3a18d4dcc692719984b07268bd42764108e7df37049f1490f20929f9925d")].func_net_core
+        );
+        assert_eq!(
+            third11.func_net_core,
+            dx11[&key("c52b3d0927591e477424f389ff0b1314a300938e19ce61a7b0a7bc09f81c2c89")].func_net_core
+        );
     }
 }
 

@@ -134,8 +134,8 @@ pub const OPTIONS: &[NewOption] = &[
     },
     NewOption {
         id: "quick-drop-emp",
-        title: "Quick-drop EMP on the whistle key (Spies vs Mercs spies)",
-        text: "A spy drops their EMP with one press of the whistle key (Z unless you changed it), as well as the game's double tap. Your key bindings stay as they are.",
+        title: "Quick-drop EMP on the whistle key (Spies vs Mercs Classic)",
+        text: "A spy in Spies vs Mercs Classic drops their EMP with one press of the whistle key (Z unless you changed it), as well as the game's double tap. The Blacklist rules' EMP grenade isn't changed. Your key bindings stay as they are.",
         recommended: false,
         setting: Setting::Hook(|c, on| c.quick_drop_emp = on),
         blocked: |_| None,
@@ -392,5 +392,19 @@ mod tests {
         let mut c = c;
         set(&mut c, true);
         assert!(c.disable_autoclimb);
+    }
+
+    #[test]
+    fn the_holo_sight_and_quick_drop_emp_options_are_offered_off_and_set_their_keys() {
+        let options: Vec<&NewOption> = OPTIONS.iter().filter(|o| o.id == "holo-sight-fix" || o.id == "quick-drop-emp").collect();
+        assert_eq!(options.len(), 2);
+        assert_eq!(offered(&options, Path::new(".")), vec![false, false]);
+        let mut c = hooks_config::default();
+        assert!(!c.holo_sight_fix && !c.quick_drop_emp, "off until chosen");
+        for option in &options {
+            let Setting::Hook(set) = option.setting else { panic!("a uplay.toml key") };
+            set(&mut c, true);
+        }
+        assert!(c.holo_sight_fix && c.quick_drop_emp);
     }
 }

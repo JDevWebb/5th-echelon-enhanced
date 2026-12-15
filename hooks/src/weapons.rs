@@ -454,28 +454,30 @@ static SWITCHES_SEEN: Mutex<(hooks_config::fair_play::OwnWeaponSwitches, bool)> 
 /// server once a match (`fair_play`, check `weapon`), saying whether the switch was on when the
 /// weapon was first seen or turned on later. Report only.
 pub fn check_switches(under_way: bool) {
-    let mut seen = SWITCHES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !under_way {
-        seen.0.reset();
-        seen.1 = false;
-        OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        return;
-    }
-    let Some(f) = found() else { return };
-    let mut found: Vec<(&str, String, bool)> = Vec::new();
-    for (weapon, name, on) in switches_on(f) {
-        for (switch, turned) in seen.0.judge(weapon, &on) {
-            found.push((switch, name.clone(), turned));
+    let (detail, count) = {
+        let mut seen = SWITCHES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !under_way {
+            seen.0.reset();
+            seen.1 = false;
+            OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            return;
         }
-    }
-    if found.is_empty() || seen.1 {
-        return;
-    }
-    seen.1 = true;
-    let detail = hooks_config::fair_play::own_switches_note(&found);
+        let Some(f) = found() else { return };
+        let mut found: Vec<(&str, String, bool)> = Vec::new();
+        for (weapon, name, on) in switches_on(f) {
+            for (switch, turned) in seen.0.judge(weapon, &on) {
+                found.push((switch, name.clone(), turned));
+            }
+        }
+        if found.is_empty() || seen.1 {
+            return;
+        }
+        seen.1 = true;
+        (hooks_config::fair_play::own_switches_note(&found), found.len())
+    };
     tracing::warn!("Weapons: {detail}");
     #[allow(clippy::cast_precision_loss)]
-    crate::api::fair_play_check("weapon", &detail, found.len() as f64, hooks_config::running_under_wine());
+    crate::api::fair_play_check("weapon", &detail, count as f64, hooks_config::running_under_wine());
 }
 
 static LAST: Mutex<Option<(Instant, BTreeMap<String, u32>, bool)>> = Mutex::new(None);

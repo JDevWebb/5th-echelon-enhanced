@@ -203,11 +203,38 @@ pub fn default_gateway() -> Option<Ipv4Addr> {
 /// Which network this PC is on (0.5.2's J4: the launcher remembers what each allows): the
 /// default gateway's hardware address, else its IP address. Kept on this PC only.
 pub fn network_id() -> Option<String> {
-    let gateway = default_gateway()?;
-    Some(match gateway_mac(gateway) {
-        Some(mac) => format!("mac {}", mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")),
-        None => format!("gw {gateway}"),
-    })
+    network_ids().into_iter().next()
+}
+
+/// Every name [`network_id`] can give this network: the hardware-address form ("mac …") when
+/// the gateway's is known, then always the address form ("gw …"). The first is [`network_id`].
+/// `network_id` falls back to the address form when the ARP lookup fails, so one program can name
+/// a network "mac …" and another, a moment apart, "gw …": with both, they still match (0.5.9's
+/// F4). Empty when there's no default gateway.
+pub fn network_ids() -> Vec<String> {
+    default_gateway().map_or_else(Vec::new, |gateway| names(gateway, gateway_mac(gateway)))
+}
+
+/// [`network_ids`] for `gateway` and its hardware address, if known.
+fn names(gateway: Ipv4Addr, mac: Option<[u8; 6]>) -> Vec<String> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(mac) = mac {
+        out.push(format!("mac {}", mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")));
+    }
+    out.push(format!("gw {gateway}"));
+    out
+}
+
+/// Whether two lists of [`network_ids`] name the same network. When both know the gateway's
+/// hardware address it decides: two routers on the same address (192.168.1.1 on most home
+/// networks) are two networks. Otherwise the gateway's address does.
+pub fn same_network(a: &[String], b: &[String]) -> bool {
+    let macs = |l: &[String]| l.iter().filter(|n| n.starts_with("mac ")).cloned().collect::<Vec<_>>();
+    let (ma, mb) = (macs(a), macs(b));
+    if !ma.is_empty() && !mb.is_empty() {
+        return ma.iter().any(|m| mb.contains(m));
+    }
+    a.iter().any(|n| n.starts_with("gw ") && b.contains(n))
 }
 
 /// The hardware address of `gateway` (the system's ARP table).
@@ -418,6 +445,24 @@ mod tests {
         assert_eq!(super::mac_from_arp_table(table, Ipv4Addr::new(192, 168, 1, 1)), Some([0xa4, 0x2b, 0xb0, 0x12, 0x34, 0x56]));
         assert_eq!(super::mac_from_arp_table(table, Ipv4Addr::new(192, 168, 1, 9)), None, "incomplete");
         assert_eq!(super::mac_from_arp_table(table, Ipv4Addr::new(10, 0, 0, 1)), None);
+    }
+
+    /// 0.5.9's F4: a network's names, hardware-address form first, and when two lists match.
+    #[test]
+    fn a_network_has_both_names_and_they_match() {
+        let gw = Ipv4Addr::new(192, 168, 1, 1);
+        let mac = [0xa4, 0x2b, 0xb0, 0x12, 0x34, 0x56];
+        let both = super::names(gw, Some(mac));
+        assert_eq!(both, vec!["mac a4:2b:b0:12:34:56".to_string(), "gw 192.168.1.1".to_string()]);
+        let gw_only = super::names(gw, None);
+        assert_eq!(gw_only, vec!["gw 192.168.1.1".to_string()]);
+        assert!(super::same_network(&both, &both));
+        assert!(super::same_network(&both, &gw_only), "one side's ARP lookup failed: the address decides");
+        assert!(super::same_network(&gw_only, &both));
+        let other_router = super::names(gw, Some([1, 2, 3, 4, 5, 6]));
+        assert!(!super::same_network(&both, &other_router), "same address, another router");
+        assert!(!super::same_network(&gw_only, &super::names(Ipv4Addr::new(10, 0, 0, 1), None)));
+        assert!(!super::same_network(&[], &both));
     }
 
     /// PCP (RFC 6887): a MAP request as the RFC lays it out, and its answer read back.

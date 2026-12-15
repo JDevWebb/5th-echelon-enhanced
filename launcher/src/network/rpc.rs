@@ -415,6 +415,18 @@ pub async fn send_report(
     Ok(client.report(report).await?.into_inner().id)
 }
 
+/// Sends the server a crash record of the game that just closed (feedback.rs's silent end, as
+/// the add-on sends a run's crashes at the next start).
+pub async fn send_crash(api_url: String, username: &str, password: &str, crash: server_api::misc::CrashRequest) -> Result<(), Error> {
+    let (channel, token) = signed_in(&api_url, username, password).await?;
+    let mut client = server_api::misc::misc_client::MiscClient::with_interceptor(channel, move |mut req: tonic::Request<()>| {
+        req.metadata_mut().insert("authorization", token.clone());
+        Ok(req)
+    });
+    client.crash(crash).await?;
+    Ok(())
+}
+
 /// Whether `name` is free for a new account on the server (`NameAvailable`): its answer, and why.
 pub async fn name_available(api_url: String, name: &str) -> Result<(server_api::users::name_available_response::Answer, String), Error> {
     let mut client = UsersClient::new(super::connect(&api_url).await?);
