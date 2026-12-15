@@ -354,13 +354,18 @@ impl Coordinator {
                 .bind(to)
                 .fetch_all(&self.pool)
                 .await?;
-        let count = |sql: &'static str| {
+        let count = |sql: String| {
             let pool = self.pool.clone();
             let server = server.to_string();
-            async move { sqlx::query_scalar::<_, i64>(sql).bind(server).bind(from).bind(to).fetch_one(&pool).await }
+            async move { sqlx::query_scalar::<_, i64>(&sql).bind(server).bind(from).bind(to).fetch_one(&pool).await }
         };
-        let matches = count("SELECT COUNT(*) FROM played_matches WHERE server_id = ? AND since BETWEEN ? AND ?").await?;
-        let crashes = count("SELECT COUNT(*) FROM session_events WHERE server_id = ? AND kind = 'crash' AND at BETWEEN ? AND ?").await?;
+        let matches = count("SELECT COUNT(*) FROM played_matches WHERE server_id = ? AND since BETWEEN ? AND ?".into()).await?;
+        // Silent ends and Windows' teardown records are not crashes, as everywhere else.
+        let crashes = count(format!(
+            "SELECT COUNT(*) FROM session_events WHERE server_id = ? AND kind = 'crash' AND at BETWEEN ? AND ? AND {}",
+            crate::crashes::NOT_TEARDOWN
+        ))
+        .await?;
         let bugs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM beta_feedback WHERE programme = ? AND kind = 'bug' AND at BETWEEN ? AND ?")
             .bind(programme)
             .bind(from)
@@ -417,5 +422,25 @@ mod tests {
         assert_eq!(super::nz_time(1_795_651_200), "2026-11-26 13:00 NZDT");
         // 2026-07-01 00:00 UTC: NZST (UTC+12).
         assert_eq!(super::nz_time(1_782_864_000), "2026-07-01 12:00 NZST");
+    }
+
+    #[tokio::test]
+    async fn not_teardown_excludes_silent_ends_and_windows_teardown() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE t (detail TEXT)").execute(&pool).await.unwrap();
+        for detail in [
+            serde_json::json!({ "place": "Blacklist_DX11_game.exe+0x1234", "kind": "exception" }),
+            serde_json::json!({ "place": "Blacklist_DX11_game.exe", "kind": "silent_end" }),
+            serde_json::json!({ "place": "Blacklist_DX11_game.exe+0x125077d", "kind": "exception" }),
+            serde_json::json!({ "place": "ntdll.dll+0x38fec", "kind": "exception" }),
+            serde_json::json!({ "place": "ntdll.dll+0x4df7f", "kind": "exception" }),
+        ] {
+            sqlx::query("INSERT INTO t (detail) VALUES (?)").bind(detail.to_string()).execute(&pool).await.unwrap();
+        }
+        let kept: Vec<String> = sqlx::query_scalar(&format!("SELECT json_extract(detail, '$.place') FROM t WHERE {}", crate::crashes::NOT_TEARDOWN))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, vec!["Blacklist_DX11_game.exe+0x1234"]);
     }
 }

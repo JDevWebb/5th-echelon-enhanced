@@ -18,6 +18,7 @@
 //!   players in a day, or one marked fixed seen again from its fix's release on (crashes.rs).
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -297,6 +298,27 @@ impl Coordinator {
                 "Session events past their time live aren't being archived: the archive bucket (FE_ARCHIVE_R2_*) isn't set up or isn't taking them".into(),
             ));
         }
+        // Public matches the matchmaking server hid as letting nobody in (0.5.9, the game
+        // server's unjoinable.rs), still hidden: a host's connection half there, to look at.
+        for (id, rooms) in self.unjoinable_now(now).await? {
+            let n = names.get(&id).cloned().unwrap_or_else(|| safe(&id, 64));
+            let mut list = rooms.iter().take(8).map(i64::to_string).collect::<Vec<_>>().join(", ");
+            if rooms.len() > 8 {
+                list.push_str(", …");
+            }
+            let room_word = if rooms.len() == 1 { "room" } else { "rooms" };
+            found.push((
+                "unjoinable".into(),
+                id,
+                "warn",
+                format!(
+                    "{} public match{} on {n} let nobody in and {} left out of searches ({room_word} {list}): see the host on the Sessions page",
+                    rooms.len(),
+                    if rooms.len() == 1 { "" } else { "es" },
+                    if rooms.len() == 1 { "is" } else { "are" }
+                ),
+            ));
+        }
         // Players' crashes (crashes.rs): a new one hitting several players, or a fixed one back.
         found.extend(self.crash_conditions().await?);
         // A beta's build pulled automatically (0.5.7's BP17).
@@ -388,6 +410,30 @@ impl Coordinator {
                 tracing::warn!("alert webhook: {e}");
             }
         });
+    }
+}
+
+impl Coordinator {
+    /// The rooms each server hid as letting nobody in (`unjoinable` events) that are hidden
+    /// still at `now`: within the time the event gave, and not back since.
+    pub(crate) async fn unjoinable_now(&self, now: i64) -> sqlx::Result<BTreeMap<String, BTreeSet<i64>>> {
+        let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT server_id, at, CAST(json_extract(detail, '$.room') AS INTEGER), CAST(COALESCE(json_extract(detail, '$.for'), 600) AS INTEGER)
+               FROM session_events e
+              WHERE kind = 'unjoinable' AND json_extract(detail, '$.hidden') = 1 AND at >= ?1 - 3600
+                AND NOT EXISTS (SELECT 1 FROM session_events b WHERE b.kind = 'unjoinable' AND b.server_id = e.server_id AND b.at >= e.at
+                                   AND json_extract(b.detail, '$.hidden') = 0 AND json_extract(b.detail, '$.room') = json_extract(e.detail, '$.room'))",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+        for (server, at, room, hidden_for) in rows {
+            if at + hidden_for.clamp(0, 3600) > now {
+                out.entry(server).or_default().insert(room);
+            }
+        }
+        Ok(out)
     }
 }
 

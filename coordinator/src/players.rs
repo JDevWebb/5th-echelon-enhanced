@@ -873,7 +873,7 @@ impl Coordinator {
             .map(|(at, last_at, kind, detail, count)| {
                 let detail = serde_json::from_str::<Value>(&detail).unwrap_or(Value::Null);
                 // A fair-play report that isn't evidence (0.5.8's weapon and health noise): not a warning.
-                let noise = if kind == "fair_play" { crate::fair_play::noise(&detail) } else { None };
+                let noise = if kind == "fair_play" { crate::fair_play::noise_at(&detail, at) } else { None };
                 json!({ "at": at, "last_at": last_at, "kind": kind, "count": count, "detail": detail, "noise": noise })
             })
             .collect();
@@ -1204,15 +1204,12 @@ fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>, shared: &[(i64, i64)]) -> 
                 }
             }
             None => {
-                if lines.len() == FAIR_PLAY_SHOWN {
-                    continue;
-                }
                 at_line.insert((check.clone(), finding.clone()), lines.len());
                 lines.push(json!({
                     "check": check, "detail": finding, "value": d["value"], "wine": d["wine"] == true,
                     "times": count.max(1), "first": at, "last": last_at, "with_others": shared_here,
                     // Not evidence (0.5.8's weapon and health noise): shown, not counted.
-                    "noise": crate::fair_play::noise(&d),
+                    "noise": crate::fair_play::noise_at(&d, at),
                 }));
             }
         }
@@ -1220,6 +1217,7 @@ fn fold_fair_play(rows: Vec<(i64, i64, String, i64)>, shared: &[(i64, i64)]) -> 
     // Lines that count first, then those with reports from matches with others, newest first
     // within each.
     lines.sort_by_key(|l| std::cmp::Reverse((l["noise"].is_null(), l["with_others"].as_i64().unwrap_or(0) > 0, l["last"].as_i64().unwrap_or(0))));
+    lines.truncate(FAIR_PLAY_SHOWN);
     json!(lines)
 }
 

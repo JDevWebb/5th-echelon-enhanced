@@ -43,6 +43,37 @@
       </section>
     </div>
     <div v-else class="panel empty">No servers have joined yet. Install one with install-server.sh and the join token.</div>
+    <section v-if="linkRows.rows.length" class="panel">
+      <header><h2>Between the servers</h2><span class="small muted">Round trip on the link from each server (row) to each other (column): the median of its last 10 minutes</span></header>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>From \ to</th><th v-for="id in linkRows.to" :key="id" class="r">{{ nameOf(id) }}</th></tr></thead>
+          <tbody>
+            <tr v-for="row in linkRows.rows" :key="row.sv.id">
+              <td>{{ serverName(row.sv) }}</td>
+              <td v-for="cell in row.cells" :key="cell.id" class="r" :title="linkTitle(cell.link)">{{ cell.id === row.sv.id ? '·' : fmt.ms(cell.link?.ms) }}<span v-if="cell.link?.lost" class="muted small"> ({{ cell.link.lost }} lost)</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section v-if="checks.length" class="panel">
+      <header><h2>Player addresses: relay against matchmaking</h2><span class="small muted">Where a relay saw each player, against where they signed in to the matchmaking server, since it started {{ fmt.dur(mm?.metrics?.uptime_secs) }} ago</span></header>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Relay</th><th class="r">Checks</th><th class="r">Same address</th><th class="r">Same /24 (taken)</th><th class="r">Further (not taken)</th></tr></thead>
+          <tbody>
+            <tr v-for="c in checks" :key="c.relay">
+              <td>{{ nameOf(c.relay) }}</td>
+              <td class="r">{{ fmt.n(c.checks) }}</td>
+              <td class="r">{{ fmt.n(c.same) }}</td>
+              <td class="r">{{ fmt.n(c.near) }} <span class="muted small">{{ share(c.near, c.checks) }}</span></td>
+              <td class="r">{{ fmt.n(c.far) }} <span class="muted small">{{ share(c.far, c.checks) }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </template>
   <div v-else class="empty">Loading…</div>
 </template>
@@ -78,6 +109,23 @@ const ordered = computed(() => {
   const rank = sv => ({ mm: 0, game: 1, relay: 2 })[role(sv).key];
   return [...o.value.servers].sort((a, b) => rank(a) - rank(b) || (b.listing?.relayed || 0) - (a.listing?.relayed || 0) || serverName(a).localeCompare(serverName(b)));
 });
+// The links between the network's servers (0.5.9): each relay and the matchmaking server time
+// their links to the others and report the median with their metrics (link_rtt).
+const nameOf = id => { const sv = o.value.servers.find(s => s.id === id); return sv ? serverName(sv) : id; };
+const linkTo = (sv, id) => (sv.metrics?.link_rtt || []).find(l => l.to === id);
+const linkTitle = l => (l ? `quickest ${fmt.ms(l.min_ms)} · ${l.answered} answered, ${l.lost} lost in 10 minutes` : '');
+const linkRows = computed(() => {
+  const from = ordered.value.filter(sv => sv.online && sv.metrics?.link_rtt?.length);
+  const ids = new Set(from.map(sv => sv.id));
+  for (const sv of from) for (const l of sv.metrics.link_rtt) ids.add(l.to);
+  const rank = new Map(ordered.value.map((sv, i) => [sv.id, i]));
+  const to = [...ids].sort((a, b) => (rank.get(a) ?? Infinity) - (rank.get(b) ?? Infinity) || a.localeCompare(b));
+  return { to, rows: from.map(sv => ({ sv, cells: to.map(id => ({ id, link: linkTo(sv, id) })) })) };
+});
+// The matchmaking server's checks of where a relay saw a player against where they signed in.
+const mm = computed(() => o.value.servers.find(sv => sv.online && sv.metrics?.relay_address_checks?.length));
+const checks = computed(() => mm.value?.metrics?.relay_address_checks || []);
+const share = (n, all) => all ? `${Math.round(100 * n / all)}%` : '';
 const { data: hour } = useLoad(() => api('GET', '/series?range=3600'));
 const last = id => (hour.value?.points?.[id] || []).at(-1) || {};
 </script>

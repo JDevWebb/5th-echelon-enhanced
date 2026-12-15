@@ -384,7 +384,10 @@ const problems = computed(() => {
   const found = (act5.value?.problems || []).filter(x => x.player === id.value);
   const crashes = (act5.value?.players || []).filter(x => x.player === id.value).flatMap(x => x.marks)
     .filter(m => m.kind === 'crash')
-    .map(m => ({ at: m.at, level: m.level || 'bad', title: /froze/.test(m.text) ? 'Their game froze' : 'Their game crashed', text: m.text }));
+    .map(m => ({
+      at: m.at, level: m.level || 'bad', text: m.text,
+      title: /froze/.test(m.text) ? 'Their game froze' : /ended silently|log just stopped/.test(m.text) ? 'Their game stopped' : 'Their game crashed',
+    }));
   return [...found, ...crashes].sort((a, b) => b.at - a.at);
 });
 const days = computed(() => {

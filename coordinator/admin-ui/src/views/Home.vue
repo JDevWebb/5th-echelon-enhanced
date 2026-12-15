@@ -6,7 +6,7 @@
       <Stat :value="today ? hours(today.minutes) : '–'" label="Play time today" :sub="yesterday ? `${hours(yesterday.minutes)} yesterday` : ''" />
       <Stat :value="today ? fmt.n(today.new_players) : '–'" label="New players" :sub="versus('new_players')" />
       <RouterLink class="tile-link" to="/health"><Stat :value="joinRate(today)" label="Joins that worked" :sub="yesterday ? `${joinRate(yesterday)} yesterday` : ''" :tone="joinTone" /></RouterLink>
-      <RouterLink class="tile-link" to="/crashes"><Stat :value="today ? fmt.n(today.crashes) : '–'" label="Crashes today" :sub="today ? `${fmt.n(today.crash_players)} players · ${fmt.n(yesterday?.crashes)} yesterday` : ''" /></RouterLink>
+      <RouterLink class="tile-link" to="/crashes"><Stat :value="fmt.n(crashCount(today))" label="Crashes today" :sub="today ? `${fmt.n(today.crash_players)} players · ${fmt.n(crashCount(yesterday))} yesterday` : ''" /></RouterLink>
       <RouterLink class="tile-link" to="/inbox"><Stat :value="fmt.n(waiting)" label="Waiting on you" :tone="waiting ? 'warn' : ''" :sub="waitingLine" /></RouterLink>
     </template>
     <span class="pill" :class="health.tone"><i class="dot" :class="health.tone"></i> {{ health.text }}</span>
@@ -146,6 +146,7 @@ const newTotal = computed(() => (h.value?.days || []).reduce((n, d) => n + d.new
 const maxSignal = computed(() => Math.max(1, ...(h.value?.fair_play || []).map(f => f.count)));
 const versus = key => (yesterday.value ? `${fmt.n(yesterday.value[key])} yesterday` : '');
 const hours = minutes => `${fmt.n(minutes / 60)} h`;
+const crashCount = d => (d ? (d.crashes || 0) + (d.exit_crashes || 0) : null);
 const joinRate = d => (d && d.joined + d.join_failed ? `${fmt.n((100 * d.joined) / (d.joined + d.join_failed), 1)}%` : '–');
 const joinTone = computed(() => {
   const d = today.value;

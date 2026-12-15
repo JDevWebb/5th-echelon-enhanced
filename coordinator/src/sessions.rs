@@ -84,6 +84,7 @@ const KINDS: &[&str] = &[
     "relay_pings",
     "address_change",
     "oversized",
+    "unjoinable",
     "round_result",
     "profile",
     "beta_switches",
@@ -1085,6 +1086,25 @@ fn describe(e: &Event) -> String {
             e.detail["winner_team"].as_i64().map_or_else(String::new, |t| format!(", team {t} won")),
             if e.detail["host"] == true { " (the host's word)" } else { "" }
         ),
+        "unjoinable" if e.detail["hidden"] == true => format!(
+            "Their match (room {}) let nobody in: {} failed joins from {} networks over {} s, none got in; left out of searches for {} min",
+            e.detail["room"].as_u64().unwrap_or(0),
+            e.detail["failures"].as_u64().unwrap_or(0),
+            e.detail["networks"].as_u64().unwrap_or(0),
+            e.detail["secs"].as_u64().unwrap_or(0),
+            e.detail["for"].as_u64().unwrap_or(600) / 60
+        ),
+        "unjoinable" => format!(
+            "Their match (room {}) is back in searches: {}",
+            e.detail["room"].as_u64().unwrap_or(0),
+            match e.str("why") {
+                "joined" => "a join into it worked",
+                "tunnel" => "their tunnel to the server opened again",
+                "new_connection" => "their game's connection to the server was replaced",
+                "relayed" => "their games go through the relay now",
+                _ => "their connection changed",
+            }
+        ),
         "oversized" => format!(
             "In a match past its mode's size: {} players in a mode made for {}",
             e.detail["players"].as_u64().unwrap_or(0),
@@ -1168,13 +1188,15 @@ fn describe(e: &Event) -> String {
             "The relay {} sees this player on another network than this server does (carrier-grade NAT?): its address for them wasn't used",
             e.detail["relay"].as_str().unwrap_or("?")
         ),
+        // Not "HTTPS": since 0.5.8 a tunnel may run over UDP on the helper's port as well as in a
+        // WebSocket, and neither server says which in the event (0.5.9's F5).
         "tunnel" => {
             if e.detail["open"] == true && e.detail["relay"] == true {
-                "Signing in through the relay, over HTTPS (their route to the matchmaking server loses its answers)".into()
+                "Signing in through the relay, in its tunnel (their route to the matchmaking server loses its answers)".into()
             } else if e.detail["open"] == true {
-                "Playing through the HTTPS tunnel (their network blocks the game's UDP)".into()
+                "Playing through the server's tunnel".into()
             } else {
-                "The HTTPS tunnel closed".into()
+                "The tunnel closed".into()
             }
         }
         "nat" => {
@@ -1273,12 +1295,19 @@ fn describe(e: &Event) -> String {
                 _ => "fair play",
             },
             e.detail["detail"].as_str().unwrap_or("?"),
-            match crate::fair_play::noise(&e.detail) {
+            match crate::fair_play::noise_at(&e.detail, e.at) {
                 Some(why) => format!(" (not counted: {why})"),
                 None if e.detail["wine"] == true => String::from(" (under Wine or Proton, whose clocks and code differ: weigh it so)"),
                 None => String::new(),
             }
         ),
+        // A silent end (0.5.9's F8): no crash or freeze line, no address; the Crashes page lists
+        // these apart. Its `code` already reads "the log just stopped, exit code …", so the log is
+        // named once: in the code when there is one, in brackets when there isn't.
+        "crash" if e.str("kind") == "silent_end" => match e.str("code") {
+            "" => String::from("Their game ended silently (its log just stopped)"),
+            code => format!("Their game ended silently: {code}"),
+        },
         "crash" => format!(
             "Their game {} at {}{}{} (sent at its next start; the Crashes page groups them)",
             if e.str("kind") == "freeze" { "froze" } else { "crashed" },
@@ -1532,6 +1561,10 @@ fn mark_level(e: &Event) -> Option<&'static str> {
         "address_change" if e.str("outcome") == "refused" => Some("warn"),
         "address_change" => Some("info"),
         "oversized" => Some("warn"),
+        "unjoinable" if e.detail["hidden"] == true => Some("warn"),
+        "unjoinable" => Some("info"),
+        // A silent end is always `fatal` (the game went), but not a proven crash: a warning.
+        "crash" if e.str("kind") == "silent_end" => Some("warn"),
         "crash" if e.detail["fatal"] == true => Some("bad"),
         "crash" => Some("warn"),
         "crash_fixes" if e.detail["missing"].as_array().is_some_and(|m| !m.is_empty()) => Some("warn"),
@@ -1544,7 +1577,7 @@ fn mark_level(e: &Event) -> Option<&'static str> {
         // file mods, translations.
         "fair_play" if e.detail["check"] == "mods" => None,
         // 0.5.8's weapon and health reports that aren't evidence (0.5.9): noted, not a warning.
-        "fair_play" if crate::fair_play::noise(&e.detail).is_some() => None,
+        "fair_play" if crate::fair_play::noise_at(&e.detail, e.at).is_some() => None,
         "fair_play" => Some("warn"),
         "witnessed" => Some("warn"),
         "round_settings" if e.detail["during"] == true => Some("warn"),
@@ -2110,11 +2143,45 @@ mod tests {
         );
         assert_eq!(
             d("tunnel", serde_json::json!({"at":"g2d2g5tbpz7465ol","open":true,"relay":true})),
-            "Signing in through the relay, over HTTPS (their route to the matchmaking server loses its answers)"
+            "Signing in through the relay, in its tunnel (their route to the matchmaking server loses its answers)"
+        );
+        assert_eq!(d("tunnel", serde_json::json!({"open":true,"relay":false})), "Playing through the server's tunnel");
+        // Over UDP or HTTPS alike (0.5.9's F5): the event doesn't say which, so nor does the text.
+        assert_eq!(
+            d("tunnel", serde_json::json!({"open":false,"secs":40,"in":1200,"out":900,"why":"closed"})),
+            "The tunnel closed"
+        );
+        assert_eq!(d("tunnel", serde_json::json!({"open":false,"relay":true,"at":"g2d2g5tbpz7465ol"})), "The tunnel closed");
+        // A silent end (0.5.9's F8) is not "crashed at <exe>", and not marked bad though `fatal`.
+        let silent = serde_json::json!({"kind":"silent_end","place":"Blacklist_DX11_game.exe","fatal":true,
+            "code":"the log just stopped, exit code 0xC0000409 stack buffer overrun or fail-fast"});
+        assert_eq!(
+            d("crash", silent.clone()),
+            "Their game ended silently: the log just stopped, exit code 0xC0000409 stack buffer overrun or fail-fast"
         );
         assert_eq!(
-            d("tunnel", serde_json::json!({"open":true,"relay":false})),
-            "Playing through the HTTPS tunnel (their network blocks the game's UDP)"
+            d(
+                "crash",
+                serde_json::json!({"kind":"silent_end","place":"Blacklist_DX11_game.exe","fatal":true,
+                "code":"the log just stopped, exit code not known"})
+            ),
+            "Their game ended silently: the log just stopped, exit code not known"
+        );
+        assert_eq!(
+            d("crash", serde_json::json!({"kind":"silent_end","place":"","fatal":true})),
+            "Their game ended silently (its log just stopped)"
+        );
+        assert_eq!(mark_level(&ev("mm", 0, 1, "gbox4", "crash", silent)), Some("warn"));
+        assert_eq!(
+            mark_level(&ev(
+                "mm",
+                0,
+                1,
+                "gbox4",
+                "crash",
+                serde_json::json!({"kind":"exception","place":"Blacklist_DX11_game.exe+0x1234","fatal":true})
+            )),
+            Some("bad")
         );
         assert_eq!(
             d("nat", serde_json::json!({"relayed":true,"why":"split_ports"})),
@@ -2954,5 +3021,56 @@ mod tests {
             "The server's replies weren't reaching the game: 3 of its packets given up on in 11 min"
         );
         assert_eq!(t[0]["marks"][0]["level"], "warn");
+    }
+
+    /// A match hidden as unjoinable, and its return; a fair-play report that isn't evidence is
+    /// noted, not a warning.
+    #[test]
+    fn unjoinable_and_noisy_fair_play_events_read_right() {
+        let hidden = ev(
+            "eu",
+            1000,
+            7,
+            "Host",
+            "unjoinable",
+            json!({ "room": 1783, "hidden": true, "failures": 4, "networks": 3, "secs": 161, "for": 600 }),
+        );
+        assert_eq!(
+            describe(&hidden),
+            "Their match (room 1783) let nobody in: 4 failed joins from 3 networks over 161 s, none got in; left out of searches for 10 min"
+        );
+        assert_eq!(mark_level(&hidden), Some("warn"));
+        let back = ev("eu", 1100, 7, "Host", "unjoinable", json!({ "room": 1783, "hidden": false, "why": "joined" }));
+        assert_eq!(describe(&back), "Their match (room 1783) is back in searches: a join into it worked");
+        assert_eq!(mark_level(&back), Some("info"));
+        let noisy = ev(
+            "eu",
+            1200,
+            7,
+            "Host",
+            "fair_play",
+            json!({
+                "check": "weapon",
+                "detail": "live weapons with a cheat switch on: m_bUnlimitedAmmo on 1 weapon (ADV_Merc_LMG_U100)",
+                "value": 1.0,
+                "wine": false,
+            }),
+        );
+        assert!(describe(&noisy).contains("not counted:"), "{}", describe(&noisy));
+        assert_eq!(mark_level(&noisy), None);
+        let real = ev(
+            "eu",
+            1300,
+            7,
+            "Host",
+            "fair_play",
+            json!({
+                "check": "weapon",
+                "detail": "own weapon with a cheat switch on: m_bNoReloadNecessary (ADV_Spy_SMG_UMP45)",
+                "value": 1.0,
+                "wine": false,
+            }),
+        );
+        assert_eq!(mark_level(&real), Some("warn"));
     }
 }

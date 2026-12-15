@@ -85,20 +85,24 @@ function say(e, me) {
       return s ? { title: s[0], detail: '', tone: s[1] } : null;
     }
     case 'round_result': return { title: `Round ${d.round ?? ''} result`.replace('  ', ' '), detail: [d.winner_player ? `${d.winner_player} won` : d.winner_team != null ? `team ${d.winner_team} won` : '', d.score ? `score ${typeof d.score === 'object' ? JSON.stringify(d.score) : d.score}` : ''].filter(Boolean).join(' · '), tone: '' };
-    case 'crash': return { title: d.kind === 'freeze' ? 'Game froze' : 'Game crashed', detail: [d.place, d.doing].filter(Boolean).join(' · '), tone: 'bad', link: d.place ? { to: { path: '/crashes', query: { place: d.place } }, text: 'Open the crash →' } : null };
+    case 'crash': if (d.kind === 'silent_end') return { title: d.code ? 'Game ended silently' : 'Game ended silently (its log just stopped)', detail: [d.place, d.code, d.doing].filter(Boolean).join(' · '), tone: 'warn' };
+      return { title: d.kind === 'freeze' ? 'Game froze' : 'Game crashed', detail: [d.place, d.doing].filter(Boolean).join(' · '), tone: 'bad', link: d.place ? { to: { path: '/crashes', query: { place: d.place } }, text: 'Open the crash →' } : null };
     case 'relay_drop': return { title: 'The relay lost their traffic', detail: [d.direction, d.player_quiet ? 'their own connection stalled' : ''].filter(Boolean).join(' · '), tone: 'warn' };
-    case 'tunnel': return { title: d.open ? 'Came through the HTTPS tunnel' : 'Tunnel closed', detail: d.at ? relay(d.at) : '', tone: '' };
+    case 'tunnel': return { title: d.open ? 'Came through the tunnel' : 'Tunnel closed', detail: d.at ? relay(d.at) : '', tone: '' };
     case 'address_change': return { title: 'Their address changed', detail: [d.net, d.outcome].filter(Boolean).join(' · '), tone: 'warn' };
     case 'unreachable': return { title: `Couldn't reach ${d.peer || 'another player'}`, detail: d.relayed ? 'relayed' : '', tone: 'warn' };
     case 'nat_missing': return { title: 'Online without a connection check', detail: d.after_secs ? `after ${d.after_secs} s` : '', tone: 'warn' };
     case 'login_stalled': return { title: 'Sign-in stalled', detail: 'the game never answered the server', tone: 'warn' };
     case 'oversized': return { title: 'In a match over its size', detail: `${d.players} players in a ${d.size}-player mode`, tone: 'warn' };
+    case 'unjoinable': return d.hidden
+      ? { title: 'Their match let nobody in', detail: `room ${d.room} · ${d.failures} failed joins from ${d.networks} networks over ${d.secs} s · out of searches for ${Math.round((d.for ?? 600) / 60)} min`, tone: 'warn' }
+      : { title: 'Their match is back in searches', detail: [`room ${d.room}`, d.why].filter(Boolean).join(' · '), tone: '' };
     case 'invite': return { title: `Invited ${d.to || 'someone'}`, detail: '', tone: '' };
     case 'invite_delivered': return { title: `${d.requested ? 'Asked to join' : 'Got an invite from'} ${d.from || 'someone'}`, detail: '', tone: '' };
     case 'join-request': return { title: `Asked to join ${d.host || 'a host'}`, detail: d.via || '', tone: '' };
     case 'queue': return { title: 'Waiting for a full match', detail: [d.place != null ? `place ${d.place}` : '', d.told, d.refused, d.left ? 'left the line' : ''].filter(Boolean).join(' · '), tone: '' };
     // e.noise: not evidence (0.5.8's weapon and health checks), so not a warning.
-    case 'fair_play': return { title: `Fair play: ${d.check || 'a check'}${e.noise ? ' (not counted)' : ''}`, detail: d.detail || '', tone: e.noise ? '' : 'warn' };
+    case 'fair_play': return { title: `Fair play: ${d.check || 'a check'}${e.noise ? ' (not counted)' : ''}`, detail: d.detail || '', tone: e.noise || d.check === 'mods' ? '' : 'warn' };
     case 'player_report': return { title: 'Reported a player', detail: d.reported ? `${d.reported}${d.reason ? `: ${d.reason}` : ''}` : '', tone: 'warn' };
     case 'log_sent': return { title: 'Sent their game\'s log', detail: '', tone: '', link: d.report ? { to: `/reports/${d.report}`, text: 'Open the report →' } : null };
     case 'recording': return {

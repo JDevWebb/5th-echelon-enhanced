@@ -13,8 +13,8 @@
   <template v-else>
     <div class="grid cols-2">
       <section class="panel">
-        <header><h2>Crashes per day</h2><span class="small muted">from games with diagnostics on · UTC days</span></header>
-        <DayBars :days="h.days" field="crashes" :label="d => `${fmt.n(d.crashes)} crashes, ${fmt.n(d.crash_players)} players`" />
+        <header><h2>Crashes per day</h2><span class="small muted">from games with diagnostics on, and crash exit codes with no record · UTC days</span></header>
+        <DayBars :days="crashDays" field="all" :label="d => `${fmt.n(d.all)} crashes${d.exit_crashes ? ` (${fmt.n(d.exit_crashes)} by exit code only)` : ''}, ${fmt.n(d.crash_players)} players`" />
       </section>
       <section class="panel">
         <header><h2>Joins into matches that worked</h2><span class="small muted">% a day · host migrations left out</span></header>
@@ -69,11 +69,14 @@ import { fmt } from '../lib/fmt.js';
 const CHECK = { weapon: 'Weapon switches', pawn: 'Own character state', code: 'Outside code changes', rules: 'Rules unlike the host\'s', name: 'Shown name', self: 'Add-on changed', witness: 'Witness reports' };
 const { data: h, error } = useLoad(() => api('GET', '/home?days=14'));
 const sum = list => ({
-  crashes: list.reduce((n, d) => n + d.crashes, 0),
+  crashes: list.reduce((n, d) => n + d.crashes + (d.exit_crashes || 0), 0),
   crashPlayers: Math.max(0, ...list.map(d => d.crash_players)),
   joined: list.reduce((n, d) => n + d.joined, 0),
   failed: list.reduce((n, d) => n + d.join_failed, 0),
 });
+// A crash record's count and the games that ended with a crash's exit code and left none
+// (0.5.9: exit code only), together.
+const crashDays = computed(() => (h.value?.days || []).map(d => ({ ...d, all: d.crashes + (d.exit_crashes || 0) })));
 const week = computed(() => sum((h.value?.days || []).slice(-7)));
 const before = computed(() => sum((h.value?.days || []).slice(0, -7)));
 const rate = w => (w.joined + w.failed ? `${fmt.n((100 * w.joined) / (w.joined + w.failed), 1)}%` : '–');

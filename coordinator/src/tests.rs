@@ -1402,6 +1402,28 @@ async fn live_updates_want_the_admin_site_and_a_session() {
     t.c.publish(admin::live::Event::Metrics);
 }
 
+/// What 0.5.9's servers add to their metrics for the Servers page reaches the admin UI's
+/// overview as sent: the matchmaking server's address checks by relay, and each member's
+/// round trips on its links to the others.
+#[tokio::test]
+async fn link_round_trips_and_address_checks_reach_the_overview() {
+    let t = start("link-rtt").await;
+    let mm = t.join("mm-a").await;
+    let relay = t.join("relay-b").await;
+    let checks = json!([{ "relay": "relay-b", "checks": 10, "same": 7, "near": 2, "far": 1 }]);
+    let rtt = json!([{ "to": "mm-a", "ms": 41.5, "min_ms": 40.0, "answered": 38, "lost": 1 }]);
+    let post = |secret: String, metrics: Value| {
+        let t = &t;
+        async move { t.call("POST", "/v1/metrics", Some(&secret), Some(json!({ "metrics": metrics, "update": {} }))).await.0 }
+    };
+    assert_eq!(post(mm, json!({ "uptime_secs": 60, "relay_address_checks": checks })).await, StatusCode::OK);
+    assert_eq!(post(relay, json!({ "uptime_secs": 60, "link_rtt": rtt })).await, StatusCode::OK);
+    let o = t.c.admin_overview().await.unwrap();
+    let server = |id: &str| o["servers"].as_array().unwrap().iter().find(|s| s["id"] == id).cloned().unwrap();
+    assert_eq!(server("mm-a")["metrics"]["relay_address_checks"], checks);
+    assert_eq!(server("relay-b")["metrics"]["link_rtt"], rtt);
+}
+
 /// A member's words reach the alerts (and the webhook's channel) only as plain text: its name,
 /// and its update status, which is kept only as the fields its updater writes, each of its kind.
 #[tokio::test]
@@ -7926,4 +7948,287 @@ async fn a_bug_report_takes_only_its_own_matchs_recording() {
     let own = json!({ "events": [rec(2, at + 300, at - 500)] });
     assert_eq!(t.call("POST", "/v1/events", Some(&a), Some(own)).await.0, StatusCode::OK);
     assert_eq!(t.c.beta_report_recording("server-a", 11, at).await.unwrap().as_deref(), Some("0000000000000002"));
+}
+
+/// A game that ended with a crash's exit code and left no crash record (0.5.9): a crash of kind
+/// `exit_code` on the Crashes page and in Home's day, not once more for a run whose record came.
+#[tokio::test]
+async fn a_crash_exit_code_with_no_record_is_a_crash_of_its_own() {
+    let t = start("exit-code-crash").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    let report = |id: &'static str, player: i64, at: i64, triggers: &'static str, code: &'static str| {
+        let pool = t.c.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log, status)
+                 VALUES (?1, 'server-a', ?2, ?2, ?3, 'Someone', '[]', ?4, ?5, '{}', '', '', 'auto')",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(player)
+            .bind(triggers)
+            .bind(json!({ "launcher": "0.5.8", "exit_code": code }).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    // The beta log and the player's answer from one close.
+    report("x1", 7, now - 600, r#"["auto","beta"]"#, "0xC0000409").await;
+    report("x2", 7, now - 595, r#"["exit_code"]"#, "0xC0000409").await;
+    // A report from Settings, long after: its exit may be any run's.
+    report("x3", 7, now - 100, r#"["manual"]"#, "0xC0000005").await;
+    // A run whose game sent its crash record: counted once, there.
+    report("x4", 8, now - 300, r#"["exit_code"]"#, "0xC0000005").await;
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 901, ?1, ?1, 8, 'Other', 'crash', ?2)")
+        .bind(now - 60)
+        .bind(json!({ "at": now - 320, "place": "Blacklist_DX11_game.exe+0x1234", "kind": "exception", "fatal": true, "release": "0.5.8" }).to_string())
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    // A silent end for player 7 is not a crash record and doesn't account for their exit code.
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 902, ?1, ?1, 7, 'Someone', 'crash', ?2)")
+        .bind(now - 400)
+        .bind(
+            json!({ "at": now - 500, "place": "Blacklist_DX11_game.exe", "kind": "silent_end", "fatal": true,
+            "code": "the log just stopped, exit code not known", "doing": "ran 299 s", "release": "0.5.9" })
+            .to_string(),
+        )
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let exits = t.c.exit_crashes(now - 86_400).await.unwrap();
+    assert_eq!(exits.len(), 1, "the silent end doesn't suppress the exit code report: {exits:?}");
+    let v = t.c.crashes_view(7).await.unwrap();
+    assert_eq!((v["crashes"].as_i64(), v["exit_only"].as_i64(), v["players"].as_u64()), (Some(2), Some(1), Some(2)), "{v}");
+    assert_eq!(v["silent_ends"]["count"].as_i64(), Some(1), "{v}");
+    let g = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["signature"] == "exit code 0xC0000409")
+        .expect("its own group");
+    assert_eq!((g["kind"].as_str(), g["count"].as_i64(), g["fatal"].as_i64()), (Some("exit_code"), Some(1), Some(1)));
+    assert_eq!(g["latest"]["code"], "0xC0000409 stack buffer overrun or fail-fast");
+    let home = t.c.home(1, now).await.unwrap();
+    assert_eq!(home["days"][0]["exit_crashes"].as_u64(), Some(1), "{home}");
+    assert_eq!(home["days"][0]["crash_players"].as_u64(), Some(2), "the exit-code crash's player counts too: {home}");
+}
+
+/// A silent end (0.5.9's F8: the log just stopped) next to a crash: the Crashes page lists it on
+/// its own, never as a group named after the game's executable, and Home's crash count and the
+/// admin search's crash places leave it out.
+#[tokio::test]
+async fn a_silent_end_is_not_counted_as_a_crash() {
+    let t = start("silent-end").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    let event = |id: i64, player: i64, name: &'static str, detail: Value| {
+        let pool = t.c.pool.clone();
+        async move {
+            sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?1, ?2, ?2, ?3, ?4, 'crash', ?5)")
+                .bind(id)
+                .bind(now - 60)
+                .bind(player)
+                .bind(name)
+                .bind(detail.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    event(
+        901,
+        8,
+        "Other",
+        json!({ "at": now - 320, "place": "Blacklist_DX11_game.exe+0x1234", "kind": "exception", "fatal": true, "release": "0.5.9" }),
+    )
+    .await;
+    event(
+        902,
+        7,
+        "shimo",
+        json!({ "at": now - 300, "place": "Blacklist_DX11_game.exe", "kind": "silent_end", "fatal": true,
+            "code": "the log just stopped, exit code not known", "doing": "ran 299 s", "release": "0.5.9" }),
+    )
+    .await;
+    let v = t.c.crashes_view(7).await.unwrap();
+    assert_eq!(v["crashes"].as_i64(), Some(1), "{v}");
+    let groups = v["groups"].as_array().unwrap();
+    assert!(
+        !groups.iter().any(|g| g["signature"].as_str().is_some_and(|s| s.to_ascii_lowercase().ends_with(".exe"))),
+        "{v}"
+    );
+    assert_eq!(v["silent_ends"]["count"].as_i64(), Some(1), "{v}");
+    assert_eq!(v["silent_ends"]["by_place"][0]["what"], "Blacklist_DX11_game.exe");
+    let home = t.c.home(1, now).await.unwrap();
+    assert_eq!(home["days"][0]["crashes"].as_i64(), Some(1), "{home}");
+    let found = t.c.admin_search("Blacklist").await.unwrap();
+    let places: Vec<&str> = found["crashes"].as_array().unwrap().iter().filter_map(|c| c["place"].as_str()).collect();
+    assert_eq!(places, vec!["Blacklist_DX11_game.exe+0x1234"], "{found}");
+}
+
+/// A public match the matchmaking server hid as letting nobody in (0.5.9's `unjoinable`): the
+/// coordinator takes the event, and it's an alert while the room stays hidden, not after it's
+/// back or its time is up.
+#[tokio::test]
+async fn a_match_that_lets_nobody_in_is_an_alert_while_hidden() {
+    let t = start("unjoinable").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    let event = |id: i64, at: i64, detail: Value| json!({ "events": [{ "id": id, "at": at, "last_at": at, "player": 7, "name": "Host", "kind": "unjoinable", "detail": detail, "count": 1 }] });
+    let alerted = |t: &Test| {
+        let c = Arc::clone(&t.c);
+        async move { c.conditions().await.unwrap().into_iter().filter(|c| c.0 == "unjoinable").collect::<Vec<_>>() }
+    };
+    assert!(alerted(&t).await.is_empty());
+    let hidden = |room: i64| json!({ "room": room, "hidden": true, "failures": 4, "networks": 3, "secs": 161, "for": 600 });
+    assert_eq!(
+        t.c.record_events_up_to("server-a", &event(1, now - 60, hidden(1783)), 1000).await.unwrap(),
+        1,
+        "a kind the coordinator takes"
+    );
+    let found = alerted(&t).await;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].3.contains("1 public match on") && found[0].3.contains("room 1783"), "{}", found[0].3);
+    assert!(!found[0].3.contains("Host"), "no player's name in the alert");
+    // An older one whose time is up isn't.
+    t.c.record_events_up_to("server-a", &event(2, now - 700, hidden(1700)), 1000).await.unwrap();
+    let one = std::collections::BTreeSet::from([1783]);
+    assert_eq!(t.c.unjoinable_now(now).await.unwrap().get("server-a"), Some(&one));
+    // Repeated hidden events for the same server and room count once.
+    t.c.record_events_up_to("server-a", &event(4, now - 30, hidden(1783)), 1000).await.unwrap();
+    assert_eq!(t.c.unjoinable_now(now).await.unwrap().get("server-a"), Some(&one));
+    let found = alerted(&t).await;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].3.contains("1 public match on") && found[0].3.contains("room 1783"), "{}", found[0].3);
+    // Back in searches: no alert.
+    t.c.record_events_up_to("server-a", &event(3, now - 10, json!({ "room": 1783, "hidden": false, "why": "joined" })), 1000)
+        .await
+        .unwrap();
+    assert!(alerted(&t).await.is_empty());
+}
+
+/// An exit-code crash after the game said it was closing is at exit: listed apart (not in the
+/// groups, exit_only or Home's crash counts).
+#[tokio::test]
+async fn an_exit_code_crash_after_closing_is_at_exit() {
+    let t = start("exit-code-at-exit").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 1, ?1, ?1, 7, 'Host', 'signout', ?2)")
+        .bind(now - 130)
+        .bind(json!({ "how": "closing" }).to_string())
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log, status)
+         VALUES ('c1', 'server-a', ?1, ?1, 7, 'Host', '[]', '[\"exit_code\"]', ?2, '{}', '', '', 'auto')",
+    )
+    .bind(now - 100)
+    .bind(json!({ "launcher": "0.5.8", "exit_code": "0xC0000409" }).to_string())
+    .execute(&t.c.pool)
+    .await
+    .unwrap();
+    let v = t.c.crashes_view(7).await.unwrap();
+    assert_eq!(v["exit_only"].as_i64(), Some(0), "{v}");
+    assert!(
+        !v["groups"].as_array().unwrap().iter().any(|g| g["signature"] == "exit code 0xC0000409"),
+        "an at-exit crash isn't a group: {v}"
+    );
+    let at_exit = v["at_exit"].as_array().unwrap().iter().find(|x| x["place"] == "exit code 0xC0000409").expect("at_exit");
+    assert_eq!(at_exit["count"].as_i64(), Some(1), "{v}");
+    let home = t.c.home(1, now).await.unwrap();
+    assert_eq!(home["days"][0]["exit_crashes"].as_u64(), Some(0), "{home}");
+}
+
+/// Three players hitting the same exit-code-only crash in a day raise the crash alert.
+#[tokio::test]
+async fn an_exit_code_crash_hitting_three_players_alerts() {
+    let t = start("exit-code-alert").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    for i in 0..3 {
+        let id = format!("e{i}");
+        sqlx::query(
+            "INSERT INTO player_reports (id, server_id, created_at, received_at, player_id, player_name, problems, triggers, client, summary, comment, server_log, status)
+             VALUES (?1, 'server-a', ?2, ?2, ?3, ?4, '[]', '[\"exit_code\"]', ?5, '{}', '', '', 'auto')",
+        )
+        .bind(&id)
+        .bind(now - 100 - i)
+        .bind(i + 1)
+        .bind(format!("P{}", i + 1))
+        .bind(json!({ "launcher": "0.5.8", "exit_code": "0xC0000409" }).to_string())
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    }
+    let conditions = t.c.crash_conditions().await.unwrap();
+    let found = conditions
+        .iter()
+        .find(|(kind, sig, ..)| kind == "crash" && sig == "exit code 0xC0000409")
+        .unwrap_or_else(|| panic!("an alert for the exit-code crash: {conditions:?}"));
+    assert_eq!(found.2, "warn");
+    assert!(found.3.contains("3 players"), "{}", found.3);
+}
+
+/// A silent end whose event omits `place` is kept (the game isn't named), not dropped.
+#[tokio::test]
+async fn a_silent_end_without_a_place_is_kept() {
+    let t = start("silent-end-no-place").await;
+    let _a = t.join("server-a").await;
+    let now = identity::now();
+    sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', 1, ?1, ?1, 7, 'shimo', 'crash', ?2)")
+        .bind(now - 60)
+        .bind(
+            json!({ "at": now - 300, "kind": "silent_end", "fatal": true, "code": "the log just stopped, exit code not known",
+            "doing": "ran 299 s", "release": "0.5.9" })
+            .to_string(),
+        )
+        .execute(&t.c.pool)
+        .await
+        .unwrap();
+    let v = t.c.crashes_view(7).await.unwrap();
+    assert_eq!(v["silent_ends"]["count"].as_i64(), Some(1), "{v}");
+    assert_eq!(v["silent_ends"]["by_place"][0]["what"], "game not named");
+}
+
+/// The player timeline marks noise for both kinds: the permanent ones (`noise()`) and the
+/// pre-0.5.6 co-op character states (`noise_at()`).
+#[tokio::test]
+async fn a_players_timeline_marks_noise_for_both_noise_kinds() {
+    let t = start("timeline-noise").await;
+    let _a = t.join("server-a").await;
+    let threshold = 1_795_658_400;
+    let now = threshold + 3 * 86_400;
+    let old_pawn = threshold - 1;
+    let old_weapon = now - 60;
+    let real_weapon = now - 30;
+    for (id, at, check, detail) in [
+        (1, old_pawn, "pawn", "own character: m_bStateInvisible"),
+        (
+            2,
+            old_weapon,
+            "weapon",
+            "live weapons with a cheat switch on: m_bUnlimitedAmmo on 1 weapon (ADV_Merc_LMG_U100)",
+        ),
+        (3, real_weapon, "weapon", "own weapon with a cheat switch on: m_bNoReloadNecessary (ADV_Spy_SMG_U45)"),
+    ] {
+        sqlx::query("INSERT INTO session_events (server_id, id, at, last_at, player, name, kind, detail) VALUES ('server-a', ?, ?, ?, 7, 'Viper', 'fair_play', ?)")
+            .bind(id)
+            .bind(at)
+            .bind(at)
+            .bind(json!({ "check": check, "detail": detail, "value": 1.0, "wine": false }).to_string())
+            .execute(&t.c.pool)
+            .await
+            .unwrap();
+    }
+    let v = t.c.player_timeline("server-a", 7, 7, now).await.unwrap();
+    let events = v["events"].as_array().unwrap();
+    let noise_of = |at: i64| events.iter().find(|e| e["at"].as_i64() == Some(at)).unwrap_or_else(|| panic!("no event at {at}: {v}"))["noise"].clone();
+    assert!(noise_of(old_pawn).as_str().is_some_and(|s| s.contains("co-op's own states")), "{v}");
+    assert!(noise_of(old_weapon).as_str().is_some_and(|s| s.contains("another character's gun")), "{v}");
+    assert!(noise_of(real_weapon).is_null(), "{v}");
 }

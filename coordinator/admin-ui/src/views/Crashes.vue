@@ -1,7 +1,7 @@
 <template>
-  <PageTop title="Crashes" sub="Players' crashes and freezes, sent by their game when it starts again (diagnostics on) or found in the logs of a report they sent, grouped by where they happened. A new one that hits three players in a day, or a fixed one seen again, is an alert.">
+  <PageTop title="Crashes" sub="Players' crashes and freezes, sent by their game when it starts again (diagnostics on) or found in the logs of a report they sent, grouped by where they happened; a game that ended with a crash's exit code and left no record is grouped by that code (exit code only). A new one that hits three players in a day, or a fixed one seen again, is an alert.">
     <template v-if="data" #stats>
-      <Stat :value="fmt.n(data.crashes)" label="Crashes and freezes" :sub="`last ${data.days} days`" />
+      <Stat :value="fmt.n(data.crashes)" label="Crashes and freezes" :sub="`last ${data.days} days${data.exit_only ? ` · ${fmt.n(data.exit_only)} by exit code only` : ''}`" />
       <Stat :value="fmt.n(data.fatal)" label="Ended the game" :tone="data.fatal ? 'warn' : ''" />
       <Stat :value="fmt.n(data.players)" label="Players hit" />
       <Stat
@@ -37,7 +37,7 @@
             <span v-else class="pill warn">not marked</span>
             <span v-if="g.label" class="pill info">{{ g.label }}</span>
             <span v-if="g.seen_since_fix.length" class="pill bad">seen again on {{ g.seen_since_fix.join(', ') }}</span>
-            <span class="muted">{{ g.kind === 'freeze' ? 'Freeze' : g.latest.code }} · releases {{ g.releases.join(', ') || '?' }} · {{ g.servers.join(', ') }}</span>
+            <span class="muted">{{ g.kind === 'freeze' ? 'Freeze' : g.kind === 'exit_code' ? `Exit code only, no crash record: ${g.latest.code}` : g.latest.code }} · releases {{ g.releases.join(', ') || '?' }} · {{ g.servers.join(', ') }}</span>
           </div>
           <div v-if="g.mark?.note" class="small muted">{{ g.mark.note }}</div>
           <details>
@@ -63,6 +63,33 @@
             </div>
           </details>
         </div>
+      </div>
+    </section>
+    <section v-if="data.silent_ends?.count" class="panel">
+      <header>
+        <h2>Silent ends</h2>
+        <span class="small muted">{{ fmt.n(data.silent_ends.count) }} runs · {{ fmt.n(data.silent_ends.players) }} players · not in the counts above</span>
+      </header>
+      <p class="small muted">Games whose log just stopped, with no crash, freeze or closing line (Task Manager, a fail-fast, another program, power). Sent by the launcher as the game went, or by the add-on at the next start (exit code not known then).</p>
+      <div class="stack small">
+        <div><span class="muted">Game</span> {{ data.silent_ends.by_place.map(x => `${x.what} ×${x.count}`).join(', ') }}</div>
+        <div><span class="muted">Exit code</span> {{ data.silent_ends.by_exit_code.map(x => `${x.what} ×${x.count}`).join(', ') }}</div>
+        <div><span class="muted">Release</span> {{ data.silent_ends.by_release.map(x => `${x.what} ×${x.count}`).join(', ') }}</div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>When</th><th>Player</th><th>Server</th><th>Release</th><th>Exit</th><th>Doing</th></tr></thead>
+          <tbody>
+            <tr v-for="(e, i) in data.silent_ends.latest" :key="`${e.server}-${e.name}-${e.at}-${e.ended_at ?? i}`">
+              <td>{{ fmt.when(e.ended_at || e.at) }}</td>
+              <td>{{ e.name || 'someone' }}</td>
+              <td>{{ e.server }}</td>
+              <td>{{ e.release || '?' }}</td>
+              <td class="small">{{ e.code || 'not known' }}</td>
+              <td class="small muted">{{ e.doing }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
     <section class="panel">
