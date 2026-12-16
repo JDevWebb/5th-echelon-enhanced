@@ -84,6 +84,8 @@ pub struct GameView {
     brightness: u8,
     brightness_range: (u8, u8),
     disable_autoclimb: bool,
+    controller_sprint_turn: Option<bool>,
+    sprint_turn_error: Option<String>,
     holo_sight_fix: bool,
     quick_drop_emp: bool,
     in_match_chat: &'static str,
@@ -206,6 +208,7 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
     let game_view = game.map(|g| {
         let h = &g.cfg.hook_config;
         let installed = setup::game::installed_versions(&g.dir);
+        let sprint_turn = launcher::sprint_turn::current(&g.dir);
         let offer = launcher::settings::ubisoft_connect_offer(&g.dir, h.without_ubisoft_connect);
         let renderer_note = (installed.len() > 1).then(|| launcher::settings::renderer_note(&g.dir, g.cfg.default_game)).flatten();
         let wine = launcher::flow::wine_facts(&g.dir).filter(|w| w.steam);
@@ -236,6 +239,8 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             brightness: g.cfg.brightness,
             brightness_range: (setup::gamma::MIN_BRIGHTNESS, setup::gamma::MAX_BRIGHTNESS),
             disable_autoclimb: h.disable_autoclimb,
+            controller_sprint_turn: sprint_turn.as_ref().ok().copied().flatten(),
+            sprint_turn_error: sprint_turn.err(),
             holo_sight_fix: h.holo_sight_fix,
             quick_drop_emp: h.quick_drop_emp,
             in_match_chat: match h.in_match_chat {
@@ -445,6 +450,7 @@ pub fn set(app: tauri::AppHandle, state: tauri::State<Launcher>, key: String, va
             let on = b()?;
             game.update(notices, |c| c.hook_config.disable_autoclimb = on);
         }
+        "controller_sprint_turn" => launcher::sprint_turn::set(&game.dir, b()?, setup::game::game_running())?,
         "holo_sight_fix" => {
             let on = b()?;
             game.update(notices, |c| c.hook_config.holo_sight_fix = on);
