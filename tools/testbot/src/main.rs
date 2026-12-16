@@ -3778,6 +3778,7 @@ async fn relay_ping(ctx: &mut Ctx) -> Result<()> {
     let rg = testbot::bot::nat_register(&g, nat, nat_proto::probe_flags::WANT_RELAY, &guest.name, guest.nat_ticket).await?;
     ensure!(rg.relayed && !rh.relayed, "relayed: guest {}, host {}", rg.relayed, rh.relayed);
     let room = host.create_session("113 => 0;3 => 8;4 => 0;102 => 7").await?;
+    host.add_participants(room, &[host.pid], &[]).await?;
     guest.join_session(room).await?;
     // Saved every couple of seconds; the players stay until then.
     tokio::time::sleep(Duration::from_secs(3)).await;
