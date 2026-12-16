@@ -30,7 +30,8 @@ win=${4:-60}
 case $days in *[!0-9]* | '') echo "days must be a number" >&2; exit 2 ;; esac
 case $win in *[!0-9]* | '') echo "seconds must be a number" >&2; exit 2 ;; esac
 
-sql=$(cat <<SQL
+echo "# $host, the last $days days"
+cat <<SQL | ssh -o BatchMode=yes "$host" "sudo sqlite3 -readonly 'file:$db?mode=ro'"
 .headers on
 .mode column
 create temp table ev as
@@ -116,6 +117,3 @@ where e.at >= strftime('%s','now','-$days days')
   and exists (select 1 from session_events a where a.kind='address_change' and a.name=e.name and e.at between a.at-60 and a.last_at+60)
 group by 1 order by 2 desc;
 SQL
-)
-echo "# $host, the last $days days"
-ssh -o BatchMode=yes "$host" "sudo sqlite3 -readonly 'file:$db?mode=ro'" <<<"$sql"
