@@ -1498,10 +1498,11 @@ fn advanced(v: &Value, r: &mut Rows) {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsPage;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
+
+    use super::SettingsPage;
 
     /// Switching servers while the first server's relays are being measured must not record the
     /// new server as asked: once the probe finishes, the new one is measured.

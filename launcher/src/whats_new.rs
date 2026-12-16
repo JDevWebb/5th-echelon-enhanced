@@ -95,6 +95,10 @@ pub const RELEASES: &[Release] = &[
                 lead: "When your network changes mid-game",
                 rest: " (Wi-Fi to a hotspot, a VPN), the overlay tells you the match you were in was lost, so you can host or join again.",
             },
+            Fix {
+                lead: "The match queue keeps your place:",
+                rest: " if the server can't let you in yet when a seat opens, you stay in line and the launcher tries again.",
+            },
         ],
     },
     Release {
