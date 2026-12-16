@@ -568,7 +568,7 @@ export component MatchesScreen inherits Rectangle {
                             border-color: Theme.control-line;
                             opacity: joining ? 0.7 : 1;
                             accessible-role: button;
-                            accessible-label: selected.joinable ? "Join this match" : selected.under-way ? "Under way" : "Full";
+                            accessible-label: selected.joinable ? "Join this match" : selected.under-way ? "Under way" : selected.full ? "Full" : "No seat yet";
                             accessible-enabled: selected.joinable && !joining;
                             accessible-action-default => { if selected.joinable && !joining { root.join(selected.room); } }
                             forward-focus: jfs;
@@ -589,7 +589,7 @@ export component MatchesScreen inherits Rectangle {
                                 spacing: 10px;
                                 if joining: Spinner { size: 16px; y: (parent.height - self.height) / 2; }
                                 Text {
-                                    text: selected.joinable ? "JOIN THIS MATCH" : (selected.under-way ? "UNDER WAY" + (selected.full ? " · FULL" : "") : "FULL");
+                                    text: selected.joinable ? "JOIN THIS MATCH" : (selected.under-way ? "UNDER WAY" + (selected.full ? " · FULL" : "") : selected.full ? "FULL" : "NO SEAT YET");
                                     font-family: Type.cond;
                                     font-weight: 700;
                                     font-size: 18px;

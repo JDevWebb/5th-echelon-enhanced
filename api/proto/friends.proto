@@ -387,6 +387,11 @@ message Lobby {
     // not waiting).
     uint32 waiting = 15;
     uint32 queue_place = 16;
+    // Of its free seats, how many are held for other players who lost their connection in it
+    // (Misc.Rejoin), and whether its host's game has been turning joiners away lately: JoinRoom
+    // answers QUEUED or STARTED for these, so the launcher waits rather than ask.
+    uint32 held = 17;
+    bool refusing = 18;
 }
 
 message LobbyPlayer {

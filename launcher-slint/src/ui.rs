@@ -48,6 +48,8 @@ struct Seen {
     /// full or under way. Off: a server without one, where only a match under way is joined
     /// by itself.
     server_queue: bool,
+    /// The server is being asked to let the player in from the queue: one ask at a time.
+    joining_queued: bool,
     seat_open: Option<(u32, String)>,
     started: Option<Instant>,
 }
@@ -120,17 +122,26 @@ impl Ui {
 
     /// Runs `f` on a worker thread, unless the look called `name` is running already.
     fn spawn(self: &Arc<Self>, name: &'static str, f: impl FnOnce(&Arc<Ui>) + Send + 'static) {
+        self.try_spawn(name, f);
+    }
+
+    /// As `spawn`, and whether `f` runs.
+    fn try_spawn(self: &Arc<Self>, name: &'static str, f: impl FnOnce(&Arc<Ui>) + Send + 'static) -> bool {
         if !self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name) {
-            return;
+            return false;
         }
         let ui = self.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 f(&ui);
                 ui.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
             })
-            .ok();
+            .is_ok();
+        if !started {
+            self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+        }
+        started
     }
 
     /// Runs `f` on a worker thread; asked for again while it runs, it runs once more after.
@@ -793,6 +804,8 @@ impl Ui {
 
     /// A watched match with a seat now: the line with Join, and the window asks for attention.
     /// A match queued for: joined at once, as soon as it can be (since 0.5.5's JIP, mid-round).
+    /// The place is let go only once the server has let the player in (or they can't join at
+    /// all): told "not yet", they wait on, and the next refresh tries again.
     fn check_watched(self: &Arc<Self>) {
         let mut seen = self.seen();
         let Some((room, label)) = seen.watching.clone() else { return };
@@ -808,24 +821,40 @@ impl Ui {
                     self.show(|w| w.set_watching_room(-1));
                 }
             }
+            Some(_) if seen.joining_queued => {}
             Some(l) if l.joinable && queued => {
-                seen.watching = None;
-                seen.queued = false;
-                seen.server_queue = false;
+                seen.joining_queued = true;
                 drop(seen);
-                self.core.lock().notices.info(format!("{label}: a seat is yours, joining it now."));
-                self.core.changed(core::Changed::Activity);
-                self.show(|w| {
-                    w.set_watching_room(-1);
-                    use slint::winit_030::WinitWindowAccessor as _;
-                    w.window()
-                        .with_winit_window(|win| win.request_user_attention(Some(slint::winit_030::winit::window::UserAttentionType::Informational)));
-                });
-                self.spawn("join", move |ui| {
-                    core::join_match(&ui.core, room);
+                let started = self.try_spawn("join", move |ui| {
+                    let over = core::join_queued(&ui.core, room, &label);
+                    let mut seen = ui.seen();
+                    seen.joining_queued = false;
+                    if !over {
+                        return;
+                    }
+                    // Unless they picked another match's queue meanwhile.
+                    let this_one = seen.watching.as_ref().is_some_and(|(r, _)| *r == room);
+                    if this_one {
+                        seen.watching = None;
+                        seen.queued = false;
+                        seen.server_queue = false;
+                    }
+                    drop(seen);
+                    ui.show(move |w| {
+                        if this_one {
+                            w.set_watching_room(-1);
+                        }
+                        use slint::winit_030::WinitWindowAccessor as _;
+                        w.window()
+                            .with_winit_window(|win| win.request_user_attention(Some(slint::winit_030::winit::window::UserAttentionType::Informational)));
+                    });
                     ui.check_dialogs(false);
                     ui.load_info();
                 });
+                // The player is joining something by hand just now: the next refresh asks again.
+                if !started {
+                    self.seen().joining_queued = false;
+                }
             }
             Some(l) if l.joinable => {
                 seen.watching = None;

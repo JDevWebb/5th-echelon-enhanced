@@ -3419,6 +3419,65 @@ async fn match_queue(ctx: &mut Ctx) -> Result<()> {
     host.disconnect().await
 }
 
+/// The one open seat is held for a player who lost their connection (rejoin.rs): the list says
+/// so, the first in line is told to wait and keeps their place, and is let in once the seat is
+/// given up, asking as the launcher does.
+async fn match_queue_held(ctx: &mut Ctx) -> Result<()> {
+    use server_api::friends::queue_room_response::Status as QueueStatus;
+    let attrs = format!("113 => 0;103 => 1;3 => 2;4 => 0;102 => 8;101 => {}", 935_000 + ctx.run);
+    let mut host = ctx.player("Host").await?;
+    host.register_urls(&["prudp:/address=127.0.0.1;port=3295;sid=15;type=3"]).await?;
+    let room = host.create_session(&attrs).await?;
+    host.add_participants(room, &[host.pid], &[]).await?;
+    let mut lost = ctx.player("Guest").await?;
+    lost.add_participants(room, &[lost.pid], &[]).await?;
+    let waiter = ctx.player("Guest").await?;
+    let late = ctx.player("Guest").await?;
+    let r = waiter.queue_room(room, true).await?;
+    ensure!(r.status() == QueueStatus::Ok && r.place == 1, "no place in a full match's line: {r:?}");
+    // The member's game goes quiet, and the host's drops it.
+    for _ in 0..7 {
+        host.update_session(room, &attrs).await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    host.remove_participants(room, &[lost.pid]).await?;
+    let listed = waiter.lobbies().await?;
+    let seen = listed.lobbies.iter().find(|l| l.room == room).ok_or_else(|| eyre!("the match isn't listed"))?;
+    ensure!(
+        (seen.players.len(), seen.held, seen.refusing, seen.queue_place) == (1, 1, false, 1),
+        "the list doesn't say the open seat is held: {seen:?}"
+    );
+    let r = waiter.join_room(room).await?;
+    ensure!(r.status() == JoinStatus::Queued, "let into a held seat: {:?}", r.status());
+    // With nobody in line, the held seat alone makes it a match to wait for.
+    let r = waiter.queue_room(room, false).await?;
+    ensure!(r.status() == QueueStatus::Ok && r.waiting == 0, "leaving the line kept a place: {r:?}");
+    let r = waiter.queue_room(room, true).await?;
+    ensure!(r.status() == QueueStatus::Ok && (r.place, r.waiting) == (1, 1), "no line for a held seat: {r:?}");
+    let r = late.queue_room(room, true).await?;
+    ensure!(r.status() == QueueStatus::Ok && r.place == 2, "no place behind a held seat: {r:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    loop {
+        ensure!(tokio::time::Instant::now() < deadline, "the first in line was never let in");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        host.update_session(room, &attrs).await?;
+        let r = waiter.queue_room(room, true).await?;
+        ensure!(r.status() == QueueStatus::Ok && r.place == 1, "the place was lost while waiting: {r:?}");
+        let listed = waiter.lobbies().await?;
+        let held = listed.lobbies.iter().find(|l| l.room == room).map(|l| l.held);
+        let r = waiter.join_room(room).await?;
+        ensure!(
+            (held == Some(0)) == (r.status() == JoinStatus::Ok),
+            "the list says {held:?} held, JoinRoom {:?}",
+            r.status()
+        );
+        if r.status() == JoinStatus::Ok {
+            break;
+        }
+    }
+    host.disconnect().await
+}
+
 /// Witness reports (F9, every player): a guest in the host's match reports seeing the host too
 /// fast and a player they never played with (left out quietly); a second report at once is
 /// refused.
@@ -4996,6 +5055,7 @@ const SCENARIOS: &[&str] = &[
     "choose-match",
     "lobbies",
     "match-queue",
+    "match-queue-held",
     "relay-pass",
     "nat-key",
     "match-state",
@@ -5197,6 +5257,9 @@ async fn run() -> Result<()> {
             // A member's connection going quiet, which the server gives up on after about a
             // minute (R12's seat), and the 10 s the rest takes.
             "game-ux-calls" => 150,
+            // A held seat given up: a minute from the removal, and another from when the server
+            // itself gives up on the quiet connection.
+            "match-queue-held" => 200,
             // Escorted parties into private matches: 23 s of the 30 alone on the homelab, and
             // over it once in a full run (25 Nov).
             "party-escort" => 60,
@@ -5227,6 +5290,7 @@ async fn run() -> Result<()> {
                 "choose-match" => choose_match(&mut ctx).await,
                 "lobbies" => lobbies(&mut ctx).await,
                 "match-queue" => match_queue(&mut ctx).await,
+                "match-queue-held" => match_queue_held(&mut ctx).await,
                 "relay-pass" => relay_pass(&mut ctx).await,
                 "nat-key" => nat_key(&mut ctx).await,
                 "match-state" => match_state(&mut ctx).await,

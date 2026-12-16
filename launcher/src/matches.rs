@@ -94,23 +94,49 @@ fn plural(n: u32, one: &'static str, many: &'static str) -> &'static str {
     }
 }
 
+/// Why a match wasn't joined, in words for the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotJoined {
+    /// Not now: its seats are promised or held, its host's game is turning joiners away, or the
+    /// server didn't answer. Someone in its queue keeps waiting.
+    NotYet(String),
+    /// Waiting won't help.
+    Never(String),
+}
+
+impl NotJoined {
+    pub fn into_line(self) -> String {
+        match self {
+            Self::NotYet(line) | Self::Never(line) => line,
+        }
+    }
+}
+
+/// What JoinRoom's answer means for the player: nothing when they're let in.
+fn refusal(status: server_api::friends::join_now_response::Status, detail: &str) -> Option<NotJoined> {
+    use server_api::friends::join_now_response::Status as JoinStatus;
+    let said = |line: &str| if detail.is_empty() { line.to_string() } else { hooks_config::text::clip(detail, 200) };
+    Some(match status {
+        JoinStatus::Ok => return None,
+        JoinStatus::Started => NotJoined::NotYet(said("That match isn't taking players now - pick another, or start a new one.")),
+        JoinStatus::Queued => NotJoined::NotYet(said("Players are waiting for this match: join its queue.")),
+        JoinStatus::NotFriends => NotJoined::Never(said("You've blocked that match's host.")),
+        _ => NotJoined::Never(said("That match isn't open any more.")),
+    })
+}
+
 /// Joins the public match in `room`: the game (running, or started for it) joins it by itself
 /// once it reads the join request beside it, naming the match's host (the server keeps the match
 /// for its search); an older server queues the host's invitation instead, which the game takes
 /// without a click. A line for the player either way.
-pub fn join(cfg: &Config, game_dir: &Path, room: u32) -> Result<String, String> {
+pub fn join(cfg: &Config, game_dir: &Path, room: u32) -> Result<String, NotJoined> {
     use server_api::friends::join_now_response::Status as JoinStatus;
     if !cfg.current_profile().is_some_and(|p| !p.server.is_empty() && p.has_account()) {
-        return Err("Set up an account on a server first.".into());
+        return Err(NotJoined::Never("Set up an account on a server first.".into()));
     }
-    let resp = crate::flow::with_api_token(cfg, |url, token| crate::services::rt().block_on(crate::network::join_room(url, &token, room)))?;
-    match JoinStatus::try_from(resp.status).unwrap_or(JoinStatus::NotFound) {
-        JoinStatus::Ok => {}
-        _ if !resp.detail.is_empty() => return Err(hooks_config::text::clip(&resp.detail, 200)),
-        JoinStatus::Started => return Err("That match isn't taking players now - pick another, or start a new one.".into()),
-        JoinStatus::NotFriends => return Err("You've blocked that match's host.".into()),
-        JoinStatus::Queued => return Err("Players are waiting for this match: join its queue.".into()),
-        _ => return Err("That match isn't open any more.".into()),
+    let resp = crate::flow::with_api_token(cfg, |url, token| crate::services::rt().block_on(crate::network::join_room(url, &token, room))).map_err(NotJoined::NotYet)?;
+    if let Some(no) = refusal(JoinStatus::try_from(resp.status).unwrap_or(JoinStatus::NotFound), &resp.detail) {
+        return Err(no);
     }
     // The game starts the join for the host the request names (`direct`), or takes the
     // invitation as the join asked for only from that host (`hooks_config::join_request`); it
@@ -122,7 +148,7 @@ pub fn join(cfg: &Config, game_dir: &Path, room: u32) -> Result<String, String> 
         tracing::warn!("couldn't write the join request for room {room} ({})", request.display());
         // Without the request a direct join never starts: no invitation comes to accept.
         if resp.direct {
-            return Err("The join request couldn't be written to the game folder.".into());
+            return Err(NotJoined::Never("The join request couldn't be written to the game folder.".into()));
         }
         return Ok("Joining the match - accept the invitation in the game.".into());
     }
@@ -463,16 +489,18 @@ pub fn from_response(resp: &server_api::friends::LobbiesResponse) -> Lobbies {
 
 /// Whether this player may join a match now: a seat free, and, with players waiting for it,
 /// theirs (they're among the first in line, as many as there are free seats) or beyond the
-/// queue's. Under way or not: a match under way takes joiners mid-round (0.5.5's JIP).
-fn joinable(_under_way: bool, full: bool, seats: u32, players: usize, waiting: u32, place: u32) -> bool {
-    if full {
+/// queue's. Seats `held` for players who lost their connection aren't free, and a host `refusing`
+/// joiners takes nobody: as the server's JoinRoom decides it. Under way or not: a match under way
+/// takes joiners mid-round (0.5.5's JIP).
+fn joinable(refusing: bool, seats: u32, players: usize, held: u32, waiting: u32, place: u32) -> bool {
+    if refusing {
         return false;
     }
     // Seats not said: the queue's place decides alone.
     let free = if seats == 0 {
         u32::MAX
     } else {
-        seats.saturating_sub(u32::try_from(players).unwrap_or(u32::MAX))
+        seats.saturating_sub(u32::try_from(players).unwrap_or(u32::MAX)).saturating_sub(held)
     };
     if place > 0 {
         place <= free
@@ -514,7 +542,7 @@ fn lobby(l: &server_api::friends::Lobby, clip: impl Fn(&str) -> String) -> Lobby
         tone: if l.under_way || full { "warn" } else { "ok" },
         under_way: l.under_way,
         full,
-        joinable: joinable(l.under_way, full, l.seats, players, l.waiting, l.queue_place),
+        joinable: joinable(l.refusing, l.seats, players, l.held, l.waiting, l.queue_place),
         waiting: l.waiting,
         queue_place: l.queue_place,
         art: art_for(l.map, l.game_mode, &l.kind),
@@ -549,20 +577,41 @@ mod art_tests {
 
 #[cfg(test)]
 mod queue_tests {
+    use server_api::friends::join_now_response::Status as JoinStatus;
+
     use super::joinable;
+    use super::refusal;
+    use super::NotJoined;
 
     #[test]
     fn the_queue_goes_first_for_the_free_seats() {
         // 8 seats, 6 players: 2 free.
-        assert!(joinable(false, false, 8, 6, 0, 0), "nobody waiting: anyone");
-        assert!(!joinable(false, false, 8, 6, 2, 0), "two waiting take both seats");
-        assert!(joinable(false, false, 8, 6, 1, 0), "one waiting leaves a seat");
-        assert!(joinable(false, false, 8, 6, 3, 2), "second in line, two seats: in");
-        assert!(!joinable(false, false, 8, 6, 3, 3), "third in line waits");
-        assert!(joinable(true, false, 8, 2, 0, 0), "under way: joinable mid-round (JIP)");
-        assert!(joinable(true, false, 8, 2, 0, 1), "and the first in line too");
-        assert!(!joinable(false, true, 8, 8, 0, 1), "full: nobody");
-        assert!(joinable(false, false, 0, 3, 2, 1), "seats not said: the place decides");
+        assert!(joinable(false, 8, 6, 0, 0, 0), "nobody waiting: anyone");
+        assert!(!joinable(false, 8, 6, 0, 2, 0), "two waiting take both seats");
+        assert!(joinable(false, 8, 6, 0, 1, 0), "one waiting leaves a seat");
+        assert!(joinable(false, 8, 6, 0, 3, 2), "second in line, two seats: in");
+        assert!(!joinable(false, 8, 6, 0, 3, 3), "third in line waits");
+        assert!(!joinable(false, 8, 8, 0, 1, 1), "full: nobody");
+        assert!(joinable(false, 0, 3, 0, 2, 1), "seats not said: the place decides");
+    }
+
+    /// What JoinRoom turns away isn't offered: the first in line was sent into a refusal.
+    #[test]
+    fn a_held_seat_or_a_refusing_host_isnt_joinable() {
+        assert!(!joinable(false, 8, 7, 1, 1, 1), "the one free seat is held for someone else");
+        assert!(joinable(false, 8, 6, 1, 1, 1), "a second one is the first in line's");
+        assert!(!joinable(true, 8, 6, 0, 1, 1), "the host is turning joiners away");
+    }
+
+    #[test]
+    fn only_a_passing_refusal_keeps_the_place() {
+        assert_eq!(refusal(JoinStatus::Ok, ""), None);
+        for status in [JoinStatus::Queued, JoinStatus::Started] {
+            assert_eq!(refusal(status, "later"), Some(NotJoined::NotYet("later".into())));
+        }
+        for status in [JoinStatus::NotFound, JoinStatus::NotFriends] {
+            assert!(matches!(refusal(status, ""), Some(NotJoined::Never(line)) if !line.is_empty()));
+        }
     }
 }
 

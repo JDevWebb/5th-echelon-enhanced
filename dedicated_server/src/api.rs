@@ -389,14 +389,9 @@ impl MyFriends {
 }
 
 impl MyFriends {
-    /// A match's free seats: its public and private seats (attributes 3 and 4) less its players.
-    async fn free_seats(&self, room: u32) -> Result<usize, Status> {
-        self.free_seats_for(room, None).await
-    }
-
-    /// [`Self::free_seats`] for `me`: less the seats held in it for players who lost their
-    /// connection (rejoin.rs), who aren't theirs.
-    async fn free_seats_for(&self, room: u32, me: Option<u32>) -> Result<usize, Status> {
+    /// A match's free seats for `me`: its public and private seats (attributes 3 and 4) less its
+    /// players, and less the seats held in it for others who lost their connection (rejoin.rs).
+    async fn free_seats_for(&self, room: u32, me: u32) -> Result<usize, Status> {
         let sessions = self.storage.live_sessions_async().await.map_err(internal)?;
         Ok(sessions.iter().find(|s| s.id == room).map_or(0, |s| {
             crate::match_queue::seated(room, &s.player_ids);
@@ -405,10 +400,7 @@ impl MyFriends {
                 .map(|a| crate::game_session::attribute_value(&s.attributes, a).unwrap_or(0))
                 .fold(0u32, u32::saturating_add);
             let free = (seats as usize).saturating_sub(s.player_ids.len());
-            match me {
-                Some(me) => free.saturating_sub(crate::rejoin::held_for_others(room, me, std::time::Instant::now(), &s.player_ids)),
-                None => free,
-            }
+            free.saturating_sub(crate::rejoin::held_for_others(room, me, std::time::Instant::now(), &s.player_ids))
         }))
     }
 
@@ -773,7 +765,7 @@ impl Friends for MyFriends {
         // it has free seats, and anyone beyond them.
         let now = std::time::Instant::now();
         // Seats held for players who lost their connection in it are theirs (rejoin.rs).
-        let free = self.free_seats_for(room, Some(me)).await?;
+        let free = self.free_seats_for(room, me).await?;
         let (waiting, place) = crate::match_queue::of(room, me, now);
         if !crate::match_queue::let_in(room, me, free, now) {
             queue_event(
@@ -856,13 +848,14 @@ impl Friends for MyFriends {
             crate::match_queue::leave(room, me);
             return reply(QueueStatus::NotFound, 0, 0, GONE);
         }
-        // A new place only where the match can't take them now: under way, full, or its free
-        // seats promised to the players already waiting. A line for a match anyone can join
-        // would let a player hold its seats back from everyone else.
+        // A new place only where the match can't take them now, as JoinRoom counts it: its host
+        // turning joiners away, full, or its free seats held for players who lost their
+        // connection in it or promised to the players already waiting. A line for a match
+        // anyone can join would let a player hold its seats back from everyone else.
         let (waiting, place) = crate::match_queue::of(room, me, now);
         let mut why = None;
         if place == 0 {
-            let free = self.free_seats(room).await?;
+            let free = self.free_seats_for(room, me).await?;
             let refusing = crate::match_started::refusing(room);
             if !refusing && free > waiting {
                 return reply(QueueStatus::NotFound, 0, waiting, "That match can be joined now.");
@@ -908,11 +901,14 @@ impl Friends for MyFriends {
         let moved_on = |room: u32| crate::game_session::host_migrated_to(room).is_some() || crate::unjoinable::hidden(room);
         let now = std::time::Instant::now();
         let queue = |room: u32| crate::match_queue::of(room, me, now);
+        let held = |room: u32, members: &[u32]| crate::rejoin::held_for_others(room, me, now, members);
         let live = crate::lobbies::Live {
             under_way: &under_way,
             ping: &ping,
             moved_on: &moved_on,
             queue: &queue,
+            held: &held,
+            refusing: &crate::match_started::refusing,
         };
         let mut list = crate::lobbies::list(me, &sessions, &relations, &live, identity::now());
         list.online = online;
