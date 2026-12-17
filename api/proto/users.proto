@@ -133,6 +133,9 @@ message LoginResponse {
   // name (4 bytes of day, 64 of Ed25519 signature; nat_proto's TicketPresent), for a ticket
   // of their own. Empty elsewhere.
   bytes relay_pass = 5;
+  // The server has seen this game's reliable sign-in replies go unacknowledged recently.
+  // The add-on records that finding, so the launcher signs in through the relay next time.
+  bool sign_in_stalled = 6;
 }
 
 message RegisterRequest {

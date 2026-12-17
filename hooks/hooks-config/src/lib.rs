@@ -1044,7 +1044,8 @@ pub struct ViaRelayFound {
     /// What happened, in a few words.
     pub why: String,
     /// Which of the game's calls lost their answers, each with how many: "api" (the API, gRPC),
-    /// "http" (the server's HTTP: its /api/info, news). Empty from add-ons before it was kept.
+    /// "http" (the server's HTTP: its /api/info, news), "quazal" (the server's reliable sign-in
+    /// replies). Empty from add-ons before it was kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
     /// The network the game found it on, by every name it has (`portmap::network_ids`: "mac …"

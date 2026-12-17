@@ -57,11 +57,19 @@ pub struct ServerSaw {
 pub use server_api::notices::mismatch_line;
 pub use server_api::notices::search_mismatch_line;
 
-/// Whether a game's exit code means it crashed: Windows' exception codes (0xC0000005 and
-/// the like). A plain exit, 0 or otherwise, isn't taken for one.
+/// Whether a game's exit code means it crashed: the same strict list of Windows exception
+/// codes the add-on and coordinator use (`hooks_config::crash_log::crash_exit_code`). A plain
+/// exit, a missing DLL or a Windows integrity block isn't taken for one.
+#[allow(clippy::cast_sign_loss)]
 pub fn crashed(code: Option<i32>) -> bool {
-    #[allow(clippy::cast_sign_loss)]
-    code.is_some_and(|c| (c as u32) >= 0xC000_0000)
+    code.is_some_and(|c| hooks_config::crash_log::crash_exit_code(c as u32).is_some())
+}
+
+/// Whether a report's exit line deserves a warning even when it isn't a crash: Windows or
+/// antivirus stopped the game before it could start.
+#[allow(clippy::cast_sign_loss)]
+fn exit_is_a_problem(code: Option<i32>) -> bool {
+    crashed(code) || code.is_some_and(|c| matches!(c as u32, 0xC000_0135 | 0xC000_0142 | 0xC000_0906 | 0xC0E9_0002 | 0xCFFF_FFFF))
 }
 
 /// How the game ended, as far as the launcher knows: what a report says of it, so the admins
@@ -118,6 +126,11 @@ impl GameExit {
                 // Windows closing it (shutting down, signing out) or a console's Ctrl+C.
                 0xC000_013A => "closed by Windows or Ctrl+C",
                 0x4001_0004 => "ended by a debugger or Windows shutting down",
+                0xC000_0135 => "Windows couldn't find a DLL it needs: not a crash",
+                0xC000_0142 => "a DLL couldn't start: not a crash",
+                0xC000_0906 => "antivirus software blocked the game: not a crash",
+                0xC0E9_0002 => "Windows blocked the game (Code Integrity or Smart App Control): not a crash",
+                0xCFFF_FFFF => "the game ended without a Windows exception: not a crash",
                 _ if crashed(Some(c)) => "a Windows exception: a crash",
                 _ => "the game's own exit code",
             },
@@ -128,7 +141,7 @@ impl GameExit {
 
     /// The line for the report's `checklist.txt`, in its form (status, title, detail).
     pub fn checklist_line(self) -> String {
-        let status = if crashed(self.code()) { "Warn" } else { "Ok" };
+        let status = if exit_is_a_problem(self.code()) { "Warn" } else { "Ok" };
         format!("{status}\tGame exit code {}\t{}", self.value(), self.meaning())
     }
 }
@@ -498,7 +511,14 @@ mod tests {
         #[allow(clippy::cast_possible_wrap)]
         let access_violation = 0xC000_0005_u32 as i32;
         assert_eq!(triggers(online, None, Some(access_violation), false), ["exit_code"]);
+        #[allow(clippy::cast_possible_wrap)]
+        let guard_page = 0x8000_0001_u32 as i32;
+        assert_eq!(triggers(online, None, Some(guard_page), false), ["exit_code"]);
+        #[allow(clippy::cast_possible_wrap)]
+        let blocked = 0xC0E9_0002_u32 as i32;
+        assert_eq!(triggers(online, None, Some(blocked), false), Vec::<&str>::new());
         assert!(!crashed(Some(1)) && !crashed(None));
+        assert!(crashed(Some(guard_page)) && !crashed(Some(blocked)));
 
         let day = 86_400;
         let asked = Asked { last: 0, last_routine: 0 };
@@ -536,6 +556,21 @@ mod tests {
         #[allow(clippy::cast_possible_wrap)]
         let other_exception = GameExit::Code(0xC000_0096_u32 as i32);
         assert_eq!(other_exception.meaning(), "a Windows exception: a crash");
+        #[allow(clippy::cast_possible_wrap)]
+        let guard_page = GameExit::Code(0x8000_0001_u32 as i32);
+        assert_eq!(guard_page.meaning(), "a Windows exception: a crash");
+        assert_eq!(guard_page.checklist_line(), "Warn\tGame exit code 0x80000001\ta Windows exception: a crash");
+        #[allow(clippy::cast_possible_wrap)]
+        let blocked = GameExit::Code(0xC0E9_0002_u32 as i32);
+        assert_eq!(blocked.meaning(), "Windows blocked the game (Code Integrity or Smart App Control): not a crash");
+        assert_eq!(
+            blocked.checklist_line(),
+            "Warn\tGame exit code 0xC0E90002\tWindows blocked the game (Code Integrity or Smart App Control): not a crash"
+        );
+        #[allow(clippy::cast_possible_wrap)]
+        let missing_dll = GameExit::Code(0xC000_0135_u32 as i32);
+        assert_eq!(missing_dll.meaning(), "Windows couldn't find a DLL it needs: not a crash");
+        assert_eq!(missing_dll.checklist_line().split('\t').next(), Some("Warn"));
         assert_eq!(GameExit::closed(None), GameExit::Unknown);
         assert_eq!(GameExit::Unknown.value(), "unknown");
         assert_eq!(GameExit::Running.value(), "running");

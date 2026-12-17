@@ -20,6 +20,9 @@ pub const BEAT_EVERY_AT_LEAST: Duration = Duration::from_secs(30);
 pub struct Beats {
     /// Per player: the last heartbeat, its count, and whether the gap since was noted.
     last: HashMap<u32, (Instant, u64, bool)>,
+    /// Per player: the previous MatchState call. A gap here means the server wasn't hearing the
+    /// game at all, so a stale heartbeat must not be taken for checks switched off.
+    said: HashMap<u32, Instant>,
 }
 
 impl Beats {
@@ -30,6 +33,7 @@ impl Beats {
         }
         if self.last.len() >= 100_000 {
             self.last.retain(|_, (at, ..)| now.duration_since(*at) < SILENT_FOR * 10);
+            self.said.retain(|_, at| now.duration_since(*at) < SILENT_FOR * 10);
         }
         self.last.insert(user, (now, count, false));
         true
@@ -38,6 +42,14 @@ impl Beats {
     /// `user`'s game said whether its match is under way: how long its heartbeats have been
     /// silent, the first time a gap reaches [`SILENT_FOR`] in a match under way.
     pub fn match_said(&mut self, user: u32, under_way: bool, now: Instant) -> Option<Duration> {
+        let previous = self.said.insert(user, now);
+        if previous.is_some_and(|at| now.duration_since(at) > SILENT_FOR) {
+            // The server did not hear any MatchState call for too long to hold the heartbeat
+            // against the game (a connection outage, a paused process, or sleep). Start a new
+            // watch window; the next heartbeat turns it on again.
+            self.last.remove(&user);
+            return None;
+        }
         // Between rounds (or out of a match) no beats are due: the watch starts again with the
         // next round's first beat. A beat from an earlier match never counts against this one
         // (the gamebox, 14 Nov: copies flagged 13 s into a new match).
@@ -57,6 +69,7 @@ impl Beats {
     /// `user` signed out: a new session starts unwatched.
     pub fn signed_out(&mut self, user: u32) {
         self.last.remove(&user);
+        self.said.remove(&user);
     }
 }
 
@@ -97,5 +110,20 @@ mod tests {
         assert_eq!(b.match_said(7, true, t + SILENT_FOR * 2), None, "a new round, no beat yet: not silent");
         assert!(b.beat(7, 2, t + SILENT_FOR * 2));
         assert_eq!(b.match_said(7, true, t + SILENT_FOR * 3), Some(SILENT_FOR));
+    }
+
+    /// A connection gap makes the server hear no MatchState calls. The first call afterwards
+    /// must start a new window instead of counting the missing heartbeats against the game.
+    #[test]
+    fn a_gap_between_match_states_starts_a_new_watch() {
+        let mut b = Beats::default();
+        let t = Instant::now();
+        assert!(b.beat(9, 1, t));
+        assert_eq!(b.match_said(9, true, t + Duration::from_secs(30)), None);
+        let after_gap = t + Duration::from_secs(30) + SILENT_FOR + Duration::from_secs(1);
+        assert_eq!(b.match_said(9, true, after_gap), None, "the first call after the gap resets");
+        assert_eq!(b.match_said(9, true, after_gap + Duration::from_secs(30)), None, "old heartbeats no longer count");
+        assert!(b.beat(9, 2, after_gap + Duration::from_secs(30)));
+        assert_eq!(b.match_said(9, true, after_gap + Duration::from_secs(30) + SILENT_FOR), Some(SILENT_FOR));
     }
 }

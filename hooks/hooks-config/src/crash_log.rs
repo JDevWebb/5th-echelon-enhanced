@@ -513,6 +513,8 @@ pub fn crash_exit_code(code: u32) -> Option<&'static str> {
         0xC000_0094 => "integer divide by zero",
         0xC000_0095 => "integer overflow",
         0xC000_0096 => "privileged instruction",
+        0xC000_0017 => "out of memory",
+        0xC000_009A => "insufficient system resources",
         0xC000_00FD => "stack overflow",
         0xC000_0374 => "heap corruption",
         0xC000_0409 => "stack buffer overrun or fail-fast",
@@ -544,6 +546,8 @@ mod exit_code_tests {
         let named = |t: &str| parse_exit_code(t).and_then(crash_exit_code);
         assert_eq!(named("0xC0000005"), Some("access violation"));
         assert_eq!(named("0xC0000409"), Some("stack buffer overrun or fail-fast"));
+        assert_eq!(named("0xC0000017"), Some("out of memory"));
+        assert_eq!(named("0xC000009A"), Some("insufficient system resources"));
         assert_eq!(named("0xC00000FD"), Some("stack overflow"));
         assert_eq!(named("0xC0000374"), Some("heap corruption"));
         assert_eq!(named("0x80000003"), Some("breakpoint"));

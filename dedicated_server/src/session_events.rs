@@ -143,6 +143,10 @@ const SAME_JOIN: Duration = Duration::from_secs(600);
 /// ends after this long without one.
 const STALL_NOTE_EVERY: Duration = Duration::from_secs(600);
 const STALL_RUN_GAP: Duration = Duration::from_secs(600);
+/// A run of lost sign-in acknowledgements this long means the direct route needs the relay.
+const SIGN_IN_STALL_TELL_AFTER: u64 = 4;
+/// How long the next API sign-in is told about that run.
+const SIGN_IN_STALL_TELL_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// Who an event is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +165,8 @@ struct Queue {
     dropped: u64,
     joins: HashMap<(u32, u32), Instant>,
     stalls: HashMap<u32, Stall>,
+    /// Players whose game lost enough sign-in acknowledgements to try the relay next time.
+    sign_in_stalled: HashMap<u32, Instant>,
 }
 
 /// A player's run of reliable packets their game never acknowledged (see [`login_stalled`]).
@@ -351,13 +357,32 @@ pub fn room_ended(room: u32) {
 /// game can't finish signing in. At most once per player in [`STALL_NOTE_EVERY`], with the
 /// run's total so far.
 pub fn login_stalled(user: u32, packets: usize) {
+    let at = Instant::now();
     let detail = {
         let mut q = queue().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        stalled(&mut q.stalls, user, packets, Instant::now(), now())
+        let detail = stalled(&mut q.stalls, user, packets, at, now());
+        if enough_to_tell(&q.stalls, user) {
+            q.sign_in_stalled.retain(|_, at| at.elapsed() < SIGN_IN_STALL_TELL_FOR);
+            q.sign_in_stalled.insert(user, at);
+        }
+        detail
     };
     if let Some(detail) = detail {
         note(Who::Id(user), "login_stalled", detail);
     }
+}
+
+/// Whether this run of lost acknowledgements is enough to tell the add-on to use the relay.
+fn enough_to_tell(stalls: &HashMap<u32, Stall>, user: u32) -> bool {
+    stalls.get(&user).is_some_and(|s| s.packets >= SIGN_IN_STALL_TELL_AFTER)
+}
+
+/// Whether `user`'s game lost enough sign-in acknowledgements recently for its next API
+/// sign-in to tell the add-on: it records that so the launcher signs in through the relay.
+pub fn sign_in_stalled_recently(user: u32) -> bool {
+    let mut q = queue().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    q.sign_in_stalled.retain(|_, at| at.elapsed() < SIGN_IN_STALL_TELL_FOR);
+    q.sign_in_stalled.contains_key(&user)
 }
 
 /// Adds `packets` to `user`'s run of lost packets, and gives the event's detail when it's
@@ -527,5 +552,26 @@ mod tests {
         let later = super::stalled(&mut stalls, 1009, 1, at(1500), 2500).unwrap();
         assert_eq!(later, serde_json::json!({ "packets": 1, "since": 2500 }));
         assert!(!stalls.contains_key(&2000), "old runs are forgotten");
+    }
+
+    #[test]
+    fn a_run_of_lost_sign_in_replies_must_be_long_enough_to_tell_the_addon() {
+        use std::time::Duration;
+        let mut stalls = std::collections::HashMap::new();
+        let t = std::time::Instant::now();
+        super::stalled(&mut stalls, 1009, 1, t, 1000);
+        assert!(!super::enough_to_tell(&stalls, 1009));
+        assert!(!super::enough_to_tell(&stalls, 2000), "another player's own");
+        super::stalled(&mut stalls, 1009, 3, t + Duration::from_secs(1), 1001);
+        assert!(super::enough_to_tell(&stalls, 1009));
+    }
+
+    #[test]
+    fn a_stalled_sign_in_is_kept_for_the_next_login() {
+        let user = 4_000_000_001;
+        assert!(!super::sign_in_stalled_recently(user));
+        super::queue().lock().unwrap().sign_in_stalled.insert(user, std::time::Instant::now());
+        assert!(super::sign_in_stalled_recently(user));
+        super::queue().lock().unwrap().sign_in_stalled.remove(&user);
     }
 }

@@ -431,11 +431,29 @@ fn own_weapons() -> Vec<usize> {
 
 /// Whether the game itself gives a weapon called `name` unlimited ammo: in Spies vs Mercs both
 /// factions have unlimited sidearm ammunition, and Rookie's `PlayerWeaponSettings` has
-/// unlimited pistol magazines. Such a switch isn't evidence of a cheat; the weapon's other
-/// switches still are.
-fn unlimited_ammo_is_game_rule(name: &str) -> bool {
+/// unlimited pistol magazines. Some weapon archetypes also set their own `m_bUnlimitedAmmo`
+/// (the `ADV_Merc_*` LMGs and Honey Badger in `weaponconfiguration.ini`); `archetype` says that.
+/// Such a switch isn't evidence of a cheat; the weapon's other switches still are.
+fn unlimited_ammo_is_game_rule(name: &str, archetype: bool) -> bool {
+    if archetype {
+        return true;
+    }
     let name = name.to_ascii_lowercase();
     name.contains("pistol") || name.contains("crossbow")
+}
+
+/// Whether `weapon`'s own `EWeaponArchetype.m_bUnlimitedAmmo` is set: the game's weapon data
+/// can give the weapon unlimited ammo itself, independently of the active game mode.
+fn archetype_says_unlimited(f: &Found, weapon: usize) -> bool {
+    let Some(archetype) = archetype_of(f, weapon) else { return false };
+    let Some((_, offset, mask)) = f.offsets.iter().find(|(name, _, _)| *name == "m_bUnlimitedAmmo") else {
+        return false;
+    };
+    let Some(word) = read::<u32>(archetype + usize::from(*offset)) else { return false };
+    match *mask {
+        Some(mask) => word & mask != 0,
+        None => word != 0,
+    }
 }
 
 /// W2: the switches on the firing components of the own character's weapons: (weapon, its
@@ -460,7 +478,7 @@ fn switches_on(f: &Found) -> Vec<(usize, String, Vec<&'static str>)> {
         }
         let name = crate::round_state::kind_name(weapon).unwrap_or_else(|| String::from("?"));
         let mut on = on;
-        if unlimited_ammo_is_game_rule(&name) {
+        if unlimited_ammo_is_game_rule(&name, archetype_says_unlimited(f, weapon)) {
             on.retain(|switch| *switch != "m_bUnlimitedAmmo");
         }
         out.push((weapon, name, on));
@@ -613,10 +631,14 @@ mod tests {
 
     #[test]
     fn the_games_unlimited_ammo_rule_covers_sidearms() {
-        assert!(unlimited_ammo_is_game_rule("Pistol_Proto"));
-        assert!(unlimited_ammo_is_game_rule("Crossbow_1H"));
-        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_LMG_HKMG4"));
-        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_Assault_HoneyBadger"));
+        assert!(unlimited_ammo_is_game_rule("Pistol_Proto", false));
+        assert!(unlimited_ammo_is_game_rule("Crossbow_1H", false));
+        // The game's own EWeaponArchetype says unlimited for these three in weaponconfiguration.ini.
+        assert!(unlimited_ammo_is_game_rule("ADV_Merc_LMG_HKMG4", true));
+        assert!(unlimited_ammo_is_game_rule("ADV_Merc_Assault_HoneyBadger", true));
+        assert!(unlimited_ammo_is_game_rule("ADV_Merc_LMG_U100", true));
+        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_LMG_HKMG4", false));
+        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_Assault_HoneyBadger", false));
     }
 
     #[test]

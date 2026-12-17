@@ -6,8 +6,12 @@
 //! launcher signs this network in through the nearest relay. Already through one, nothing is
 //! written. The API's calls (gRPC) and the server's HTTP (the add-on's /api/info and news) both
 //! count, and the finding says which lost their answers ([`Kind`]): the night reports show
-//! whether players who need the relay lose plain HTTP too (the relay carries both).
+//! whether players who need the relay lose plain HTTP too (the relay carries both). The server
+//! also tells the add-on when the game's reliable Quazal sign-in replies weren't acknowledged
+//! (the Login response's `sign_in_stalled`): that writes the same finding ([`sign_in_stalled`]).
 
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -139,6 +143,10 @@ fn write(at: i64, failed: Vec<String>) {
         // the PC moves before it reads this, or its own ARP lookup gives the other form.
         networks: portmap::network_ids(),
     };
+    save(found);
+}
+
+fn save(found: hooks_config::ViaRelayFound) {
     let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) else {
         return;
     };
@@ -147,6 +155,30 @@ fn write(at: i64, failed: Vec<String>) {
         Ok(Err(e)) => warn!("Connection: couldn't keep what was found for the launcher: {e}"),
         Err(e) => warn!("Connection: couldn't keep what was found for the launcher: {e}"),
     }
+}
+
+/// The server saw this game lose enough reliable sign-in acknowledgements to need the relay.
+/// Record the same finding as for lost API calls: the launcher signs in through the relay on
+/// this network from its next start.
+pub fn sign_in_stalled() {
+    if hooks_config::get().is_some_and(|c| c.networking.api_via.is_some()) {
+        return;
+    }
+    static NOTED: AtomicBool = AtomicBool::new(false);
+    if NOTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or_default());
+    std::thread::spawn(move || {
+        save(hooks_config::ViaRelayFound {
+            at,
+            why: "the server's sign-in replies were not acknowledged; the game couldn't finish signing in".into(),
+            failed: vec!["quazal".into()],
+            networks: portmap::network_ids(),
+        });
+    });
 }
 
 #[cfg(test)]

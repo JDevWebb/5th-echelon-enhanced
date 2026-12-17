@@ -125,6 +125,15 @@ fn check(path: &Path) -> bool {
     );
     report("held-item-fix", null_guards::held_item(&img).map(|g| format!("getter {g:#010x}")));
     report(
+        "extraction-row-fix",
+        null_guards::extraction_row(&img).map(|r| {
+            format!(
+                "sites {:#010x} / {:#010x}, zero {:#010x}, second continues {:#010x} / {:#010x}",
+                r.site, r.second, r.zero, r.second_cont, r.skip
+            )
+        }),
+    );
+    report(
         "group-fix",
         ai_guards::group_member(&img).map(|g| format!("member test {:#010x}, next member {:#010x}", g.site, g.fail)),
     );

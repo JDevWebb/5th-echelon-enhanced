@@ -840,6 +840,11 @@ async fn login_async(username: &str, password: &str) -> Result<(), Error> {
         crate::hooks::set_nat_ticket(&response.nat_ticket);
         // At a relay other than the server's own, this pass gets a ticket of its own.
         crate::hooks::set_relay_pass(&response.relay_pass);
+        // The server saw our reliable sign-in replies go unacknowledged: the launcher can
+        // sign this network in through the relay next time.
+        if response.sign_in_stalled {
+            crate::route_check::sign_in_stalled();
+        }
         // The game copies it into a 64-byte buffer: only a short, plain id is taken.
         match response.user.map(|u| u.id).filter(|id| !id.is_empty()) {
             Some(id) if is_plain_id(&id) => *ACCOUNT_ID.lock().unwrap_or_else(PoisonError::into_inner) = Some(id),

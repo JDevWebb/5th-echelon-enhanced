@@ -1,4 +1,4 @@
-//! Three crashes in the game's own code, each a read through a pointer that's null, guarded onto
+//! Four crashes in the game's own code, each a read through a pointer that's null, guarded onto
 //! a path the game already takes (the crash review of 1 Dec 2026, November's crashes):
 //!
 //! - **hit-fix**, `Blacklist_DX11_game.exe+0x9ee589` reading `0x60` (5 players, all fatal,
@@ -17,6 +17,12 @@
 //!   hold none; the same cause as disruption-fix's `+0xa72c73`, from a caller that fix doesn't
 //!   cover. The getter answers 0 for no item (its callers store it as "none"). It has ~60
 //!   callers: every one that passed no item would have crashed, so nothing else changes.
+//! - **extraction-row-fix**, `+0x7e6198` reading `0x28` (FinePleasure, 0.5.9, co-op Extraction):
+//!   an extraction result row's getter is called three times. The first result is null-checked;
+//!   the second (`+0x7e6193` -> `+0x7e6198`) and third (`+0x7e61de` -> `+0x7e61e3`) are read as
+//!   `[eax+0x28]` with no check. When eax is null the second site takes the function's existing
+//!   no-value branch; the third sets `edi = -1` and joins the same path. The same code is in
+//!   the DX9 build (`+0xa7cb78`, `+0xa7cbc3`).
 //!
 //! Each is matched by a signature unique in both executables (`hooks-addresses`'
 //! `crash_fixes::null_guards`, in `check_crash_fixes`), with the place it goes to checked;
@@ -27,6 +33,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use hooks_addresses::crash_fixes::null_guards;
+use hooks_addresses::crash_fixes::null_guards::EXTRACTION_ROW_FIRST_LEN;
+use hooks_addresses::crash_fixes::null_guards::EXTRACTION_ROW_SECOND_LEN;
 use hooks_addresses::crash_fixes::null_guards::GETTER_LEN;
 use hooks_addresses::crash_fixes::null_guards::HIT_LEN;
 use hooks_addresses::crash_fixes::null_guards::STIMULUS_LEN;
@@ -36,6 +44,7 @@ use tracing::warn;
 static HITS: AtomicU32 = AtomicU32::new(0);
 static STIMULI: AtomicU32 = AtomicU32::new(0);
 static HELD_ITEMS: AtomicU32 = AtomicU32::new(0);
+static EXTRACTION_ROWS: AtomicU32 = AtomicU32::new(0);
 
 #[allow(clippy::cast_possible_truncation)]
 fn rel(stub: u32, code: &[u8], target: u32) -> [u8; 4] {
@@ -100,6 +109,38 @@ fn assemble_getter(counter: u32) -> Vec<u8> {
     code
 }
 
+/// The extraction row's first getter test: null goes to the function's existing zero-value
+/// branch; otherwise the game's cmp/je and back to the instruction after the replaced bytes.
+fn assemble_extraction_first(stub: u32, cont: u32, zero: u32, counter: u32) -> Vec<u8> {
+    let mut code = Vec::with_capacity(32);
+    code.extend_from_slice(&[0x85, 0xC0]); // test eax,eax
+    code.extend_from_slice(&[0x74, 0x0B]); // jz null
+    code.extend_from_slice(&[0x83, 0x78, 0x28, 0x00]); // cmp dword [eax+0x28],0
+    code.extend_from_slice(&[0x74, 0x0C]); // je zero
+    jmp(&mut code, stub, cont);
+    // null:
+    count(&mut code, counter);
+    // zero:
+    jmp(&mut code, stub, zero);
+    code
+}
+
+/// The extraction row's second getter test: null sets `edi = -1` and goes on to the cleanup at
+/// `skip`; otherwise the game's load and push, then its `push edi` at `cont`.
+fn assemble_extraction_second(stub: u32, cont: u32, skip: u32, counter: u32) -> Vec<u8> {
+    let mut code = Vec::with_capacity(32);
+    code.extend_from_slice(&[0x85, 0xC0]); // test eax,eax
+    code.extend_from_slice(&[0x74, 0x0A]); // jz null
+    code.extend_from_slice(&[0x8B, 0x48, 0x28]); // mov ecx,[eax+0x28]
+    code.extend_from_slice(&[0x6A, 0xFF]); // push -1
+    jmp(&mut code, stub, cont);
+    // null:
+    count(&mut code, counter);
+    code.extend_from_slice(&[0x83, 0xCF, 0xFF]); // or edi,-1
+    jmp(&mut code, stub, skip);
+    code
+}
+
 /// Writes `body` to newly allocated code memory kept for the game's life, and the jump to it over
 /// `len` bytes at `site`. The stub's address, if the jump went in.
 unsafe fn install_stub(site: u32, len: usize, body: impl FnOnce(u32) -> Vec<u8>) -> Option<u32> {
@@ -119,7 +160,7 @@ unsafe fn install_stub(site: u32, len: usize, body: impl FnOnce(u32) -> Vec<u8>)
 #[allow(clippy::cast_possible_truncation)]
 pub unsafe fn guard_nulls() {
     let Some(image) = crate::game_image() else {
-        warn!("hit-fix, stimulus-fix, held-item-fix: the game's sections weren't found -> skipped");
+        warn!("hit-fix, stimulus-fix, held-item-fix, extraction-row-fix: the game's sections weren't found -> skipped");
         return;
     };
     match null_guards::hit(&image) {
@@ -156,16 +197,48 @@ pub unsafe fn guard_nulls() {
         },
         Err(what) => warn!("held-item-fix: {what} -> skipped (unknown build?)"),
     }
+    match null_guards::extraction_row(&image) {
+        Ok(row) => {
+            let mut installed = false;
+            match install_stub(row.site as u32, EXTRACTION_ROW_FIRST_LEN, |stub| {
+                assemble_extraction_first(stub, row.cont as u32, row.zero as u32, std::ptr::addr_of!(EXTRACTION_ROWS) as u32)
+            }) {
+                Some(stub) => {
+                    installed = true;
+                    info!("extraction-row-fix: the first getter test @ {:#010x} skips a null row (stub {stub:#010x})", row.site);
+                }
+                None => warn!("extraction-row-fix: the first site's jump didn't go in"),
+            }
+            match install_stub(row.second as u32, EXTRACTION_ROW_SECOND_LEN, |stub| {
+                assemble_extraction_second(stub, row.second_cont as u32, row.skip as u32, std::ptr::addr_of!(EXTRACTION_ROWS) as u32)
+            }) {
+                Some(stub) => {
+                    installed = true;
+                    info!("extraction-row-fix: the second getter use @ {:#010x} skips a null row (stub {stub:#010x})", row.second);
+                }
+                None => warn!("extraction-row-fix: the second site's jump didn't go in"),
+            }
+            if installed {
+                crate::fix_stats::installed("extraction-row-fix", &[&EXTRACTION_ROWS]);
+            }
+        }
+        Err(what) => warn!("extraction-row-fix: {what} -> skipped (unknown build?)"),
+    }
 
     let spawned = std::thread::Builder::new().name("fe-null-guards".into()).spawn(|| {
-        let mut logged = (0, 0, 0);
+        let mut logged = (0, 0, 0, 0);
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            let now = (HITS.load(Ordering::Relaxed), STIMULI.load(Ordering::Relaxed), HELD_ITEMS.load(Ordering::Relaxed));
+            let now = (
+                HITS.load(Ordering::Relaxed),
+                STIMULI.load(Ordering::Relaxed),
+                HELD_ITEMS.load(Ordering::Relaxed),
+                EXTRACTION_ROWS.load(Ordering::Relaxed),
+            );
             if now != logged {
                 info!(
-                    "null guards: a hit with no actor {} times, a noise to a character with no Controller {} times, asked about no item {} times: the game would have crashed",
-                    now.0, now.1, now.2
+                    "null guards: a hit with no actor {} times, a noise to a character with no Controller {} times, asked about no item {} times, asked an extraction row for no row {} times: the game would have crashed",
+                    now.0, now.1, now.2, now.3
                 );
                 logged = now;
             }
@@ -223,5 +296,38 @@ mod tests {
         assert_eq!(&code[4..11], &[0x8B, 0x81, 0x10, 0x03, 0x00, 0x00, 0xC3], "the game's getter");
         assert_eq!(&code[11..14], &[0xF0, 0xFF, 0x05]);
         assert_eq!(&code[18..], &[0x33, 0xC0, 0xC3]);
+    }
+
+    #[test]
+    fn an_extraction_row_with_no_getter_result_goes_to_its_zero_branch() {
+        let (stub, cont, zero, counter) = (0x1000_0000, 0xbe619e, 0xbe6200, 0x2000_0000);
+        let code = assemble_extraction_first(stub, cont, zero, counter);
+        assert_eq!(&code[..2], &[0x85, 0xC0], "test eax,eax");
+        assert_eq!(&code[2..4], &[0x74, 0x0B], "jz to the null count");
+        assert_eq!(&code[4..10], &[0x83, 0x78, 0x28, 0x00, 0x74, 0x0C], "the game's cmp / je");
+        assert_eq!(code[10], 0xE9);
+        assert_eq!(target(&code, stub, 11), cont);
+        assert_eq!(&code[15..18], &[0xF0, 0xFF, 0x05]);
+        assert_eq!(4 + 2 + 0x0B, 15, "jz lands on the count");
+        assert_eq!(10 + 0x0C, 22, "je lands on the jump to zero");
+        assert_eq!(code[22], 0xE9);
+        assert_eq!(target(&code, stub, 23), zero);
+        assert_eq!(code.len(), 27);
+    }
+
+    #[test]
+    fn an_extraction_row_with_no_second_getter_result_uses_minus_one() {
+        let (stub, cont, skip, counter) = (0x1000_0000, 0xbe61e8, 0xbe61f1, 0x2000_0000);
+        let code = assemble_extraction_second(stub, cont, skip, counter);
+        assert_eq!(&code[..2], &[0x85, 0xC0], "test eax,eax");
+        assert_eq!(&code[2..4], &[0x74, 0x0A], "jz to the null count");
+        assert_eq!(&code[4..9], &[0x8B, 0x48, 0x28, 0x6A, 0xFF], "the game's load and push");
+        assert_eq!(code[9], 0xE9);
+        assert_eq!(target(&code, stub, 10), cont);
+        assert_eq!(&code[14..17], &[0xF0, 0xFF, 0x05]);
+        assert_eq!(&code[21..24], &[0x83, 0xCF, 0xFF], "or edi,-1");
+        assert_eq!(code[24], 0xE9);
+        assert_eq!(target(&code, stub, 25), skip);
+        assert_eq!(code.len(), 29);
     }
 }

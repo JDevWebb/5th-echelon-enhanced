@@ -839,6 +839,7 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
             "hit-fix",
             "stimulus-fix",
             "held-item-fix",
+            "extraction-row-fix",
             "group-fix",
             "slot-fix",
             "zone-fix",

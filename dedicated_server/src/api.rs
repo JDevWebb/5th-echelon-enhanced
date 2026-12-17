@@ -1826,6 +1826,7 @@ impl MyUsers {
         Ok(Response::new(users::LoginResponse {
             nat_ticket,
             relay_pass,
+            sign_in_stalled: crate::session_events::sign_in_stalled_recently(user_id),
             error: String::new(),
             token: issue_token(&self.key, user_id, epoch),
             user: person.map(|p| User {

@@ -1,8 +1,9 @@
-//! Three places in the game's code that read through a pointer that can be null, each guarded
+//! Four places in the game's code that read through a pointer that can be null, each guarded
 //! onto a path the game already has (the hooks' `null_guards` has the story of each):
 //! - [`hit`]: a character's hit handler, when the hit's actor didn't resolve;
 //! - [`stimulus`]: a noise reaching a non-player character with no Controller;
-//! - [`held_item`]: the getter of an item's `+0x310`, asked about no item.
+//! - [`held_item`]: the getter of an item's `+0x310`, asked about no item;
+//! - [`extraction_row`]: two unguarded calls of an extraction result row's getter.
 
 use super::parse;
 use super::Image;
@@ -39,6 +40,22 @@ const GETTER: [u8; 7] = [0x8B, 0x81, 0x10, 0x03, 0x00, 0x00, 0xC3];
 /// The bytes the jump replaces (all of the `mov`'s bytes the jump covers).
 pub const GETTER_LEN: usize = 5;
 
+/// The extraction result row's update (DX11 `0xbe6090`, DX9 `0xe7ca20`): after a getter call,
+/// **`cmp dword [eax+0x28],0` / `je`** reads the row's `+0x28` without checking that the getter
+/// returned one (FinePleasure, 0.5.9, `+0x7e6198` / DX9 `+0xa7cb78`: `eax=0`).
+const EXTRACTION_ROW_FIRST: &str = "8B CE 83 CF FF E8 ?? ?? ?? ?? 83 78 28 00 74 62";
+const EXTRACTION_ROW_FIRST_AT: usize = 10;
+/// The bytes replaced: the `cmp` and its `je` (the guard reproduces the test).
+pub const EXTRACTION_ROW_FIRST_LEN: usize = 6;
+
+/// The same function, after its first Scaleform call and one more getter call: **`mov
+/// ecx,[eax+0x28]` / `push -1` / `push edi` / `call`** (`+0x7e61e3` / DX9 `+0xa7cbc3`), with no
+/// null check. The guard replaces the load and the first push; `push edi` stays.
+const EXTRACTION_ROW_SECOND: &str = "C7 45 FC 00 00 00 00 8B CE E8 ?? ?? ?? ?? 8B 48 28 6A FF 57 E8";
+const EXTRACTION_ROW_SECOND_AT: usize = 14;
+/// The bytes replaced: the `mov ecx,[eax+0x28]` and `push -1`.
+pub const EXTRACTION_ROW_SECOND_LEN: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit {
     pub site: usize,
@@ -51,6 +68,20 @@ pub struct Stimulus {
     pub site: usize,
     pub cont: usize,
     pub next_character: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractionRow {
+    /// The first null dereference (`cmp dword [eax+0x28],0`); `cont` is its `je`'s fall-through
+    /// and `zero` is where the game goes when the row has no value.
+    pub site: usize,
+    pub cont: usize,
+    pub zero: usize,
+    /// The second dereference (`mov ecx,[eax+0x28]`): `cont` is the `push edi` the guard returns
+    /// to; `skip` is after the Scaleform call, where it sets the result to -1 and cleans up.
+    pub second: usize,
+    pub second_cont: usize,
+    pub skip: usize,
 }
 
 pub fn hit(img: &Image) -> Result<Hit, String> {
@@ -84,6 +115,39 @@ pub fn held_item(img: &Image) -> Result<usize, String> {
         return Err(format!("the held item's getter at {getter:#010x} isn't `mov eax,[ecx+0x310]; ret`"));
     }
     Ok(getter)
+}
+
+/// Both unguarded dereferences of the extraction row's getter, with the places their guarded
+/// branches go to.
+pub fn extraction_row(img: &Image) -> Result<ExtractionRow, String> {
+    let first_at = img
+        .find(&parse(EXTRACTION_ROW_FIRST))
+        .map_err(|n| format!("the extraction row's first getter test matched {n} times"))?;
+    let site = first_at + EXTRACTION_ROW_FIRST_AT;
+    let cont = site + EXTRACTION_ROW_FIRST_LEN;
+    // The short `je` at site+4 has displacement +0x62 in both builds.
+    let zero = cont + 0x62;
+    if img.bytes(site + 4, 2) != Some(&[0x74, 0x62]) || img.bytes(zero, 1) != Some(&[0x57]) {
+        return Err(format!("the extraction row's zero branch at {zero:#010x} is not `push edi`"));
+    }
+
+    let second_at = img
+        .find(&parse(EXTRACTION_ROW_SECOND))
+        .map_err(|n| format!("the extraction row's second getter test matched {n} times"))?;
+    let second = second_at + EXTRACTION_ROW_SECOND_AT;
+    let second_cont = second + EXTRACTION_ROW_SECOND_LEN;
+    let skip = second + 0x0e;
+    if img.bytes(second_cont, 1) != Some(&[0x57]) || img.bytes(skip, 7) != Some(&[0xC7, 0x45, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF]) {
+        return Err(format!("the extraction row's second site doesn't join at {second_cont:#010x} / {skip:#010x}"));
+    }
+    Ok(ExtractionRow {
+        site,
+        cont,
+        zero,
+        second,
+        second_cont,
+        skip,
+    })
 }
 
 #[cfg(test)]
@@ -160,5 +224,50 @@ mod tests {
         text[0x10] = 0x8A;
         let img = crate::crash_fixes::tests::image(&text, 0x40_1000, &[], 0x60_0000);
         assert!(held_item(&img).unwrap_err().contains("isn't"));
+    }
+
+    #[test]
+    fn finds_both_extraction_row_sites_and_their_guarded_destinations() {
+        let mut text = vec![0xCC; 0x10];
+        text.extend(fill(EXTRACTION_ROW_FIRST));
+        // Its je at +4 goes +0x62 from after its six bytes (the signature carries the 0x62).
+        let zero = 0x10 + EXTRACTION_ROW_FIRST_AT + EXTRACTION_ROW_FIRST_LEN + 0x62;
+        text.resize(zero + 1, 0x90);
+        text[zero] = 0x57;
+
+        let second = 0x200;
+        text.resize(second, 0x90);
+        text.extend(fill(EXTRACTION_ROW_SECOND));
+        let second_site = second + EXTRACTION_ROW_SECOND_AT;
+        text[second_site + EXTRACTION_ROW_SECOND_LEN] = 0x57;
+        let skip = second_site + 0x0e;
+        text.resize(skip + 7, 0x90);
+        text[skip..skip + 7].copy_from_slice(&[0xC7, 0x45, 0xFC, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let img = crate::crash_fixes::tests::image(&text, 0x40_1000, &[], 0x60_0000);
+
+        let row = extraction_row(&img).unwrap();
+        assert_eq!(
+            row,
+            ExtractionRow {
+                site: 0x40_1010 + EXTRACTION_ROW_FIRST_AT,
+                cont: 0x40_1010 + EXTRACTION_ROW_FIRST_AT + EXTRACTION_ROW_FIRST_LEN,
+                zero: 0x40_1000 + zero,
+                second: 0x40_1000 + second_site,
+                second_cont: 0x40_1000 + second_site + EXTRACTION_ROW_SECOND_LEN,
+                skip: 0x40_1000 + skip,
+            }
+        );
+        assert_eq!(
+            &fill(EXTRACTION_ROW_FIRST)[EXTRACTION_ROW_FIRST_AT..EXTRACTION_ROW_FIRST_AT + EXTRACTION_ROW_FIRST_LEN],
+            &[0x83, 0x78, 0x28, 0x00, 0x74, 0x62]
+        );
+        assert_eq!(
+            &fill(EXTRACTION_ROW_SECOND)[EXTRACTION_ROW_SECOND_AT..EXTRACTION_ROW_SECOND_AT + EXTRACTION_ROW_SECOND_LEN],
+            &[0x8B, 0x48, 0x28, 0x6A, 0xFF]
+        );
+
+        text[zero] = 0x90;
+        let img = crate::crash_fixes::tests::image(&text, 0x40_1000, &[], 0x60_0000);
+        assert!(extraction_row(&img).unwrap_err().contains("zero branch"));
     }
 }
