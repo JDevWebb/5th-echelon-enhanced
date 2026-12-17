@@ -36,7 +36,7 @@ pub struct Release {
 pub const RELEASES: &[Release] = &[
     Release {
         version: "0.5.10",
-        thanks: &[],
+        thanks: &["Shimo"],
         new: &[
             Item {
                 title: "Three game options come out of Beta",
