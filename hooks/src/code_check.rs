@@ -15,6 +15,12 @@
 //! add-on first): so the next injected DLL is named by its hash, which crash reports (names
 //! only) couldn't (0.5.8).
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -243,6 +249,75 @@ fn foreign(text: usize, before: &[u8], now: &[u8], original: Option<&[u8]>, mine
         .collect()
 }
 
+/// A look fingerprints the game's code in pieces this size instead of copying all of it.
+/// 4 KiB matches a page: a changed piece alone is kept for next time's comparison.
+const BLOCK: usize = 4096;
+
+fn block_hash(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hash);
+    out
+}
+
+fn block_hashes(bytes: &[u8]) -> Vec<[u8; 32]> {
+    bytes.chunks(BLOCK).map(block_hash).collect()
+}
+
+fn block_range(block: usize, size: usize) -> (usize, usize) {
+    let at = block * BLOCK;
+    (at, (at + BLOCK).min(size))
+}
+
+/// The loaded game's `.text` mapping.
+///
+/// SAFETY: `text` is its start and `size` its length, from [`text_of`].
+unsafe fn text_bytes<'a>(text: usize, size: usize) -> &'a [u8] {
+    std::slice::from_raw_parts(text as *const u8, size)
+}
+
+/// The game's executable as it is on disk: its `.text` fingerprints and, when a block's
+/// fingerprint says it changed, the bytes of that block. Nothing here is another copy of the
+/// whole section in memory (a 32-bit game can be too close to its address-space limit for one).
+struct OriginalCode {
+    file: File,
+    raw_at: usize,
+    len: usize,
+    hashes: Vec<[u8; 32]>,
+}
+
+impl OriginalCode {
+    fn open(path: &Path, raw_at: usize, len: usize) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(raw_at as u64)).ok()?;
+        let mut hashes = Vec::with_capacity((len + BLOCK - 1) / BLOCK);
+        let mut buf = vec![0u8; BLOCK];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(BLOCK);
+            file.read_exact(&mut buf[..n]).ok()?;
+            hashes.push(block_hash(&buf[..n]));
+            left -= n;
+        }
+        Some(Self { file, raw_at, len, hashes })
+    }
+
+    /// The file bytes of block `block` of `.text`, if the file has that block.
+    fn block(&mut self, block: usize) -> Option<Vec<u8>> {
+        let start = block.checked_mul(BLOCK)?;
+        let left = self.len.checked_sub(start)?;
+        if left == 0 {
+            return None;
+        }
+        let n = left.min(BLOCK);
+        self.file.seek(SeekFrom::Start((self.raw_at + start) as u64)).ok()?;
+        let mut bytes = vec![0u8; n];
+        self.file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+}
+
 pub fn start() {
     let wine = hooks_config::running_under_wine();
     // What was loaded as the add-on started: a module after it came later (an injected one).
@@ -255,30 +330,62 @@ pub fn start() {
             return;
         };
         let mine = module_at(start as usize).map_or((0, 0), |(base, size, _)| (base, size));
+        let exe = std::env::current_exe().ok();
+        let original_len = raw_size.min(size);
         // Known cheats' sites, found in the executable as shipped (on disk: a tool may already
-        // have patched the code in memory), wherever it was loaded.
-        let sites = std::env::current_exe()
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|d| d.get(raw_at..raw_at + raw_size.min(size)).map(crate::cheat_catalogue::sites))
+        // have patched the code in memory), wherever it was loaded. Read it in pieces: a whole
+        // executable is another allocation this 32-bit process may not have the address space for.
+        let sites = exe
+            .as_ref()
+            .and_then(|p| crate::cheat_catalogue::sites_in_file(p, raw_at, original_len).ok())
             .unwrap_or_default();
         info!("Code check: {} known cheats' sites found in the game's code", sites.len());
-        let snapshot = || unsafe { std::slice::from_raw_parts(text as *const u8, size) }.to_vec();
-        let mut before = snapshot();
         // First against the file, where it was loaded at its own base (no relocations moved it).
-        let original: Option<Vec<u8>> = if game == preferred {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|d| d.get(raw_at..raw_at + raw_size.min(size)).map(<[u8]>::to_vec))
+        let mut original = if game == preferred {
+            exe.as_ref().and_then(|p| OriginalCode::open(p, raw_at, original_len))
         } else {
             info!("Code check: the game was loaded away from its base; comparing as it runs only");
             None
         };
-        if let Some(file) = &original {
-            let found = crate::cheat_catalogue::without_harmless(foreign(text, file, &before[..file.len()], None, mine), &sites);
+        let mut before = block_hashes(unsafe { text_bytes(text, size) });
+        // Blocks whose bytes differ from the file (usually this add-on's own hooks): their current
+        // bytes, because the file is not their "before" for the next comparison.
+        let mut modified: HashMap<usize, Vec<u8>> = HashMap::new();
+        if let Some(orig) = original.as_mut() {
+            let bytes = unsafe { text_bytes(text, size) };
+            let mut found = Vec::new();
+            for block in 0..before.len() {
+                if orig.hashes.get(block) == Some(&before[block]) {
+                    continue;
+                }
+                let (start, end) = block_range(block, size);
+                let now = &bytes[start..end];
+                match orig.block(block) {
+                    Some(file) => {
+                        if file != now {
+                            for (off, who) in foreign(text + start, &file, now, None, mine) {
+                                found.push((start + off, who));
+                            }
+                            modified.insert(block, now.to_vec());
+                        }
+                    }
+                    // The file's `.text` can be a byte shorter than its memory size; or the file
+                    // couldn't be read. Keep this look's bytes as the block's "before".
+                    None => {
+                        modified.insert(block, now.to_vec());
+                    }
+                }
+            }
+            let found = crate::cheat_catalogue::without_harmless(found, &sites);
             tell(&found, When::Start, wine);
             tell_trainer(&found, &sites, &first, wine);
+        } else {
+            // No file comparison: keep this look's bytes for the blocks, to compare later looks.
+            let bytes = unsafe { text_bytes(text, size) };
+            for block in 0..before.len() {
+                let (start, end) = block_range(block, size);
+                modified.insert(block, bytes[start..end].to_vec());
+            }
         }
         info!("Code check: watching {} KB of the game's code", size / 1024);
         let mut in_match = crate::round_state::current().1;
@@ -295,13 +402,40 @@ pub fn start() {
                     break;
                 }
             }
+            let bytes = unsafe { text_bytes(text, size) };
             #[cfg(feature = "test-commands")]
-            test_poke(text, &before, &sites);
-            let now = snapshot();
-            let found = crate::cheat_catalogue::without_harmless(foreign(text, &before, &now, original.as_deref(), mine), &sites);
+            test_poke(text, bytes, &sites);
+            let now_hashes = block_hashes(bytes);
+            let mut found = Vec::new();
+            for block in 0..before.len() {
+                if before[block] == now_hashes[block] {
+                    continue;
+                }
+                let (start, end) = block_range(block, size);
+                let now = &bytes[start..end];
+                // The bytes of the block as it was last looked at: our saved copy if the block
+                // differed from the file then, otherwise the file's own bytes.
+                let original_block = original.as_mut().and_then(|o| o.block(block));
+                let previous = modified.get(&block).cloned().or_else(|| original_block.clone());
+                let Some(previous) = previous else {
+                    // No earlier bytes to compare with (an I/O failure): remember this look.
+                    modified.insert(block, now.to_vec());
+                    before[block] = now_hashes[block];
+                    continue;
+                };
+                for (off, who) in foreign(text + start, &previous, now, original_block.as_deref(), mine) {
+                    found.push((start + off, who));
+                }
+                if original_block.as_deref() == Some(now) {
+                    modified.remove(&block);
+                } else {
+                    modified.insert(block, now.to_vec());
+                }
+                before[block] = now_hashes[block];
+            }
+            let found = crate::cheat_catalogue::without_harmless(found, &sites);
             tell(&found, When::Running, wine);
             tell_trainer(&found, &sites, &first, wine);
-            before = now;
         }
     });
     if let Err(e) = spawned {
@@ -470,5 +604,19 @@ mod tests {
         now[500] = 2;
         assert_eq!(changed_runs(&before, &now), vec![(10, 11), (500, 1)]);
         assert!(changed_runs(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn a_look_fingerprints_the_code_in_blocks() {
+        let mut bytes = vec![0u8; BLOCK * 2 + 17];
+        bytes[BLOCK] = 1;
+        let hashes = block_hashes(&bytes);
+        assert_eq!(hashes.len(), 3);
+        assert_eq!(hashes[0], block_hash(&bytes[..BLOCK]));
+        assert_eq!(hashes[1], block_hash(&bytes[BLOCK..BLOCK * 2]));
+        assert_eq!(hashes[2], block_hash(&bytes[BLOCK * 2..]));
+        assert_ne!(hashes[0], hashes[1]);
+        assert_eq!(block_range(0, bytes.len()), (0, BLOCK));
+        assert_eq!(block_range(2, bytes.len()), (BLOCK * 2, bytes.len()));
     }
 }

@@ -23,6 +23,14 @@
 //! that patch them are DX11-only). WeMod has no trainer for this game; Cheat Happens' and
 //! XMODhub's weren't to hand.
 
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::path::Path;
+
+/// How much of the executable's `.text` the file scan reads at once, besides the widest pattern.
+const SCAN_PIECE: usize = 1 << 20;
+
 /// A known cheat's patch site.
 pub struct Known {
     /// What it does, in the admins' words.
@@ -295,6 +303,35 @@ pub fn sites(text: &[u8]) -> Vec<Site> {
     out
 }
 
+/// Every known site in the file's `.text` at `raw_at`, `len` bytes long, read in 1 MiB pieces:
+/// the caller needn't hold the executable (or its 39 MB `.text`) in a buffer of its own.
+pub fn sites_in_file(path: &Path, raw_at: usize, len: usize) -> std::io::Result<Vec<Site>> {
+    let mut file = std::fs::File::open(path)?;
+    let widest = KNOWN.iter().map(|k| k.pattern.split_whitespace().count()).max().unwrap_or(0);
+    if widest == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; SCAN_PIECE + widest - 1];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let take = (len - at).min(SCAN_PIECE);
+        let read = (len - at).min(SCAN_PIECE + widest - 1);
+        file.seek(SeekFrom::Start((raw_at + at) as u64))?;
+        file.read_exact(&mut buf[..read])?;
+        // A match beginning within `take` belongs here; one beginning in the lookahead is found
+        // by the next piece, whose own start it is.
+        for mut site in sites(&buf[..read]) {
+            if site.at < take {
+                site.at += at;
+                out.push(site);
+            }
+        }
+        at += take;
+    }
+    Ok(out)
+}
+
 /// `found` (changes: offset, whose) without those at harmless sites (content unlockers).
 pub fn without_harmless(found: Vec<(usize, String)>, sites: &[Site]) -> Vec<(usize, String)> {
     found.into_iter().filter(|(off, _)| !site_of(sites, *off).is_some_and(|s| s.known.harmless)).collect()
@@ -352,5 +389,22 @@ mod tests {
         assert!(found.iter().all(|s| s.known.harmless));
         let changes = vec![(0x40, String::from("bytes changed")), (0xa0, String::from("bytes changed"))];
         assert_eq!(without_harmless(changes, &found), [(0xa0, String::from("bytes changed"))]);
+    }
+
+    #[test]
+    fn a_site_spanning_two_file_pieces_is_found_once() {
+        let recoil = [0xF3, 0x0F, 0x11, 0x86, 0x6C, 0x15, 0x00, 0x00, 0x5E, 0x8B, 0xE5, 0x5D, 0xC2];
+        let at = SCAN_PIECE - 5;
+        let mut text = vec![0xccu8; SCAN_PIECE + 0x100];
+        text[at..at + recoil.len()].copy_from_slice(&recoil);
+        let prefix = vec![0xaa; 37];
+        let path = std::env::temp_dir().join(format!("fes-cheat-catalogue-{}.bin", std::process::id()));
+        let mut file = prefix.clone();
+        file.extend_from_slice(&text);
+        std::fs::write(&path, &file).unwrap();
+        let found = sites_in_file(&path, prefix.len(), text.len()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].at, found[0].known.what), (at, "no recoil"));
     }
 }
