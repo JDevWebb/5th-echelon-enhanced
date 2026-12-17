@@ -723,6 +723,22 @@ impl SettingsPage {
                 .sub("A spy in Spies vs Mercs Classic drops their EMP with one press of the whistle key, as well as the game's double tap. The Blacklist rules' EMP grenade isn't changed. Your key bindings stay as they are. Takes effect the next time the game starts."),
         );
         r.add_if(running, || note("Close the game to change the sight and EMP options."));
+        r.add(
+            switch("mouse_turn_per_second", "Mouse turning the same at any frame rate", bo(g, "mouse_turn_per_second"))
+                .enabled(!running)
+                .sub("Above 60 fps the game turns less for the same mouse movement, so turning feels slow and players cap their frame rate. This scales the mouse's turn by the frame rate, so it turns as it does at 60 fps. Only the mouse: controllers are left as they are. Takes effect the next time the game starts."),
+        );
+        r.add(
+            switch("no_camera_shake", "No camera shake", bo(g, "no_camera_shake"))
+                .enabled(!running)
+                .sub("The camera no longer shakes from explosions, hits and the like. Only your view: nothing changes for the other players. Takes effect the next time the game starts."),
+        );
+        r.add(
+            switch("wider_field_of_view", "Wider field of view", bo(g, "wider_field_of_view"))
+                .enabled(!running)
+                .sub("You see 10 degrees more to each side than the game's own view. Only your view: nothing changes for the other players. Takes effect the next time the game starts."),
+        );
+        r.add_if(running, || note("Close the game to change the mouse turn and camera options."));
         let chat: Vec<(String, String)> = [("all", "Everyone"), ("team", "Team only"), ("off", "Off")]
             .iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -737,25 +753,28 @@ impl SettingsPage {
                 .placeholder("Unreal Engine options")
                 .button(super::b("save-command-line", "Save").enabled(self.command_line.is_some())),
         );
-        r.card("Beta features");
-        r.add(warn(
-            "Experimental: these may feel wrong, stutter, or crash the game. Turn one off if it gives you trouble.",
-        ));
-        r.add(note("While any of them is on, the launcher sends the game's full log (names, folders and addresses on your PC hidden) to your server's admins each time the game closes, so they can see how it went. Each takes effect the next time the game starts."));
-        let mut any = false;
-        for f in arr(g, "beta_features") {
-            let (Some(k), Some(l), Some(hover), Some(on)) = (
-                f.get(0).and_then(Value::as_str),
-                f.get(1).and_then(Value::as_str),
-                f.get(2).and_then(Value::as_str),
-                f.get(3).and_then(Value::as_bool),
-            ) else {
-                continue;
-            };
-            any |= on;
-            r.add(switch(k, l, on).sub(hover));
+        let betas = arr(g, "beta_features");
+        if !betas.is_empty() {
+            r.card("Beta features");
+            r.add(warn(
+                "Experimental: these may feel wrong, stutter, or crash the game. Turn one off if it gives you trouble.",
+            ));
+            r.add(note("While any of them is on, the launcher sends the game's full log (names, folders and addresses on your PC hidden) to your server's admins each time the game closes, so they can see how it went. Each takes effect the next time the game starts."));
+            let mut any = false;
+            for f in betas {
+                let (Some(k), Some(l), Some(hover), Some(on)) = (
+                    f.get(0).and_then(Value::as_str),
+                    f.get(1).and_then(Value::as_str),
+                    f.get(2).and_then(Value::as_str),
+                    f.get(3).and_then(Value::as_bool),
+                ) else {
+                    continue;
+                };
+                any |= on;
+                r.add(switch(k, l, on).sub(hover));
+            }
+            r.add_if(any, || accent("Beta on: your game's log is sent after each game."));
         }
-        r.add_if(any, || accent("Beta on: your game's log is sent after each game."));
         let _ = app;
     }
 

@@ -44,8 +44,8 @@ use crate::Coordinator;
 
 /// What a group can be marked.
 pub const STATUSES: &[&str] = &["fixed", "known", "watching"];
-/// The longest the page looks back (events are kept 30 days).
-const LONGEST_DAYS: i64 = 30;
+/// The longest the page looks back: the live session-events window (older events are archived).
+const LONGEST_DAYS: i64 = crate::archive::LIVE_FOR / 86_400;
 /// A new crash this many players hit in a day is an alert.
 pub(crate) const ALERT_PLAYERS: usize = 3;
 /// A report sent this long after a crash by the same player is linked to it.
@@ -753,8 +753,8 @@ impl Coordinator {
         logs
     }
 
-    /// Once: the crashes in the reports already here (the last 30 days'), for the first start
-    /// with CT.
+    /// Once: the crashes in the reports already here (within the live window), for the first
+    /// start with CT.
     pub async fn crashes_from_stored_reports(&self) -> sqlx::Result<()> {
         let done: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
             .bind(FROM_REPORTS_DONE)

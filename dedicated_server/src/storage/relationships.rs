@@ -402,6 +402,13 @@ impl Storage {
             .bind(me)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM game_session_invites WHERE (sender = ? AND receiver = ?) OR (sender = ? AND receiver = ?)")
+            .bind(me)
+            .bind(other)
+            .bind(other)
+            .bind(me)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM friend_events WHERE (user_id = ? AND other_id = ?) OR (user_id = ? AND other_id = ?)")
             .bind(me)
             .bind(other)

@@ -288,7 +288,7 @@ impl Coordinator {
         .bind(i64::try_from(FOUND).unwrap_or(5))
         .fetch_all(&self.pool)
         .await?;
-        // Crash places of the last 30 days whose place or player matches (silent ends left out:
+        // Crash places of the last 14 days whose place or player matches (silent ends left out:
         // not crashes, and their place is only the game's executable).
         let crashes: Vec<(String, i64, i64, i64)> = sqlx::query_as(
             "SELECT COALESCE(json_extract(detail, '$.place'), '?') AS p, COALESCE(SUM(count), 0), COUNT(DISTINCT name), MAX(at)
@@ -299,7 +299,7 @@ impl Coordinator {
               GROUP BY p ORDER BY 4 DESC LIMIT ?3",
         )
         .bind(&pattern)
-        .bind(identity::now() - 30 * 86_400)
+        .bind(identity::now() - crate::archive::LIVE_FOR)
         .bind(i64::try_from(FOUND).unwrap_or(5))
         .fetch_all(&self.pool)
         .await?;

@@ -86,6 +86,9 @@ pub struct GameView {
     disable_autoclimb: bool,
     holo_sight_fix: bool,
     quick_drop_emp: bool,
+    mouse_turn_per_second: bool,
+    no_camera_shake: bool,
+    wider_field_of_view: bool,
     in_match_chat: &'static str,
     log_level: &'static str,
     log_levels: Vec<&'static str>,
@@ -238,6 +241,9 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             disable_autoclimb: h.disable_autoclimb,
             holo_sight_fix: h.holo_sight_fix,
             quick_drop_emp: h.quick_drop_emp,
+            mouse_turn_per_second: h.mouse_turn_per_second_on(),
+            no_camera_shake: h.no_camera_shake_on(),
+            wider_field_of_view: h.wider_field_of_view_on(),
             in_match_chat: match h.in_match_chat {
                 hooks_config::InMatchChat::All => "all",
                 hooks_config::InMatchChat::Team => "team",
@@ -493,15 +499,24 @@ pub fn set(app: tauri::AppHandle, state: tauri::State<Launcher>, key: String, va
         }
         "mouse_turn_per_second" => {
             let on = b()?;
-            game.update(notices, |c| c.hook_config.beta.mouse_turn_per_second = on);
+            game.update(notices, |c| {
+                c.hook_config.mouse_turn_per_second = on;
+                c.hook_config.beta.mouse_turn_per_second = false;
+            });
         }
         "no_camera_shake" => {
             let on = b()?;
-            game.update(notices, |c| c.hook_config.beta.no_camera_shake = on);
+            game.update(notices, |c| {
+                c.hook_config.no_camera_shake = on;
+                c.hook_config.beta.no_camera_shake = false;
+            });
         }
         "wider_field_of_view" => {
             let on = b()?;
-            game.update(notices, |c| c.hook_config.beta.wider_field_of_view = on);
+            game.update(notices, |c| {
+                c.hook_config.wider_field_of_view = on;
+                c.hook_config.beta.wider_field_of_view = false;
+            });
         }
         "nat" => {
             let mode = match s()?.as_str() {

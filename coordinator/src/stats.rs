@@ -321,41 +321,76 @@ impl Coordinator {
     /// percentile gain, worst first. Nothing is hidden or changed: the admins decide.
     pub async fn stat_flags(&self) -> sqlx::Result<Value> {
         let now = identity::now();
-        let rows: Vec<(i64, i64, String, String, u32, u32, u32, f64, i64)> =
-            sqlx::query_as("SELECT id, at, server_id, global_id, board, context, stat, gain, played FROM stat_gains WHERE at >= ? AND played IS NOT NULL")
-                .bind(now - GAINS_FOR)
-                .fetch_all(&self.pool)
-                .await?;
+        // The 154k rows this once loaded are percentiled in SQLite instead: only one summary
+        // per stat and the flags (at most MAX_FLAGS) cross into Rust.
+        let summaries: Vec<(u32, u32, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> = sqlx::query_as(
+            "WITH rates AS (
+                 SELECT board, stat, gain, gain / (MAX(played, 60) / 60.0) AS rate
+                   FROM stat_gains WHERE at >= ?1 AND played IS NOT NULL
+             ), ranked AS (
+                 SELECT board, stat, rate, gain,
+                        ROW_NUMBER() OVER (PARTITION BY board, stat ORDER BY rate) AS rn,
+                        ROW_NUMBER() OVER (PARTITION BY board, stat ORDER BY gain) AS gn,
+                        COUNT(*) OVER (PARTITION BY board, stat) AS n
+                   FROM rates
+             )
+             SELECT board, stat, n,
+                    MAX(CASE WHEN rn = CAST(ROUND((n - 1) * 0.5) AS INTEGER) + 1 THEN rate END),
+                    MAX(CASE WHEN rn = CAST(ROUND((n - 1) * 0.99) AS INTEGER) + 1 THEN rate END),
+                    MAX(rate),
+                    MAX(CASE WHEN gn = CAST(ROUND((n - 1) * 0.99) AS INTEGER) + 1 THEN gain END)
+               FROM ranked GROUP BY board, stat ORDER BY board, stat",
+        )
+        .bind(now - GAINS_FOR)
+        .fetch_all(&self.pool)
+        .await?;
         let per_minute = |gain: f64, played: i64| gain / (played.max(60) as f64 / 60.0);
-        let mut by_stat: BTreeMap<(u32, u32), (Vec<f64>, Vec<f64>)> = BTreeMap::new();
-        for r in &rows {
-            let e = by_stat.entry((r.4, r.6)).or_default();
-            e.0.push(per_minute(r.7, r.8));
-            e.1.push(r.7);
-        }
         let mut stats = Vec::new();
         let mut limits: HashMap<(u32, u32), (f64, f64)> = HashMap::new();
-        for ((board, stat), (rates, gains)) in &mut by_stat {
-            rates.sort_by(f64::total_cmp);
-            gains.sort_by(f64::total_cmp);
-            let (p50, p99, max) = (quantile(rates, 0.5), quantile(rates, 0.99), rates[rates.len() - 1]);
-            if rates.len() >= FLAG_SAMPLES {
-                limits.insert((*board, *stat), (p99, quantile(gains, 0.99)));
+        for (board, stat, samples, p50, p99, max, p99_gain) in &summaries {
+            let (p50, p99, max) = (p50.unwrap_or(0.0), p99.unwrap_or(0.0), max.unwrap_or(0.0));
+            if *samples >= FLAG_SAMPLES as i64 {
+                if let Some(gain) = p99_gain {
+                    limits.insert((*board, *stat), (p99, *gain));
+                }
             }
-            stats.push(json!({ "board": board, "stat": stat, "samples": rates.len(), "per_minute": { "p50": p50, "p99": p99, "max": max } }));
+            stats.push(json!({ "board": board, "stat": stat, "samples": samples, "per_minute": { "p50": p50, "p99": p99, "max": max } }));
         }
-        let mut flags: Vec<(f64, &(i64, i64, String, String, u32, u32, u32, f64, i64))> = rows
-            .iter()
-            .filter_map(|r| {
-                let (p99_rate, p99_gain) = *limits.get(&(r.4, r.6))?;
-                let times = per_minute(r.7, r.8) / p99_rate.max(f64::MIN_POSITIVE);
-                (times > FLAG_TIMES && r.7 > p99_gain).then_some((times, r))
-            })
-            .collect();
-        flags.sort_by(|a, b| b.0.total_cmp(&a.0));
-        flags.truncate(MAX_FLAGS);
+        let flags: Vec<(i64, i64, String, String, u32, u32, u32, f64, i64, f64)> = if limits.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "WITH rates AS (
+                     SELECT id, at, server_id, global_id, board, context, stat, gain, played,
+                            gain / (MAX(played, 60) / 60.0) AS rate
+                       FROM stat_gains WHERE at >= ?1 AND played IS NOT NULL
+                 ), ranked AS (
+                     SELECT *,
+                            ROW_NUMBER() OVER (PARTITION BY board, stat ORDER BY rate) AS rn,
+                            ROW_NUMBER() OVER (PARTITION BY board, stat ORDER BY gain) AS gn,
+                            COUNT(*) OVER (PARTITION BY board, stat) AS n
+                       FROM rates
+                 ), limits AS (
+                     SELECT board, stat,
+                            MAX(CASE WHEN rn = CAST(ROUND((n - 1) * 0.99) AS INTEGER) + 1 THEN rate END) AS p99_rate,
+                            MAX(CASE WHEN gn = CAST(ROUND((n - 1) * 0.99) AS INTEGER) + 1 THEN gain END) AS p99_gain
+                       FROM ranked GROUP BY board, stat HAVING n >= ?2
+                 )
+                 SELECT r.id, r.at, r.server_id, r.global_id, r.board, r.context, r.stat, r.gain, r.played,
+                        r.rate / MAX(l.p99_rate, 1e-300) AS times_normal
+                   FROM ranked r JOIN limits l ON l.board = r.board AND l.stat = r.stat
+                  WHERE r.rate > ?3 * l.p99_rate AND r.gain > l.p99_gain
+                  ORDER BY times_normal DESC, r.id LIMIT ?4",
+            )
+            .bind(now - GAINS_FOR)
+            .bind(FLAG_SAMPLES as i64)
+            .bind(FLAG_TIMES)
+            .bind(MAX_FLAGS as i64)
+            .fetch_all(&self.pool)
+            .await?
+        };
         let mut names: HashMap<String, Option<String>> = HashMap::new();
-        for (_, r) in &flags {
+        for r in &flags {
             if !names.contains_key(&r.3) {
                 let name: Option<String> = sqlx::query_scalar("SELECT name FROM global_names WHERE global_id = ?")
                     .bind(&r.3)
@@ -366,11 +401,11 @@ impl Coordinator {
         }
         let flags: Vec<Value> = flags
             .into_iter()
-            .map(|(times, r)| {
+            .map(|r| {
                 json!({
                     "id": r.0, "at": r.1, "server": r.2, "global_id": r.3, "name": names.get(&r.3).cloned().flatten(),
                     "board": r.4, "context": r.5, "stat": r.6, "gain": r.7, "played": r.8,
-                    "per_minute": per_minute(r.7, r.8), "times_normal": times,
+                    "per_minute": per_minute(r.7, r.8), "times_normal": r.9,
                     "labels": labels(r.4, r.6, r.5),
                 })
             })

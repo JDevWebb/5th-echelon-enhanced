@@ -383,6 +383,10 @@ pub fn own_team() -> Option<i32> {
 static OWN_PEER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// The other players' names by their numbers, as the server answered (api::match_state).
 static PEER_NAMES: std::sync::Mutex<Vec<(u8, String)>> = std::sync::Mutex::new(Vec::new());
+/// Players' names seen in this match, including ones who have left during it. Their characters
+/// can still be sampled for a moment, so [`another_players`] must keep knowing their names until
+/// the match ends.
+static PEER_NAMES_SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether the last characters sampled had one with a number but no name (round_state then
 /// asks the server again sooner).
@@ -408,8 +412,25 @@ pub fn set_peer_names(peers: Vec<(u32, String)>) {
     let mut known = PEER_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if *known != peers {
         info!("Characters: the server names the players by number: {peers:?}");
-        *known = peers;
+        *known = peers.clone();
     }
+    drop(known);
+    let mut seen = PEER_NAMES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, name) in &peers {
+        let name = name.trim();
+        if !name.is_empty() && !seen.iter().any(|old| old.trim().eq_ignore_ascii_case(name)) {
+            seen.push(name.to_string());
+        }
+    }
+}
+
+/// No match now: forget the room's names, including those only seen before a player left it.
+pub fn match_left() {
+    PEER_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    PEER_NAMES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    OWN_PEER.store(0, std::sync::atomic::Ordering::Relaxed);
+    OWN_TEAM.store(-1, std::sync::atomic::Ordering::Relaxed);
+    crate::weapons::own_peer_changed();
 }
 
 pub(crate) fn peer_name(peer: u8) -> Option<String> {
@@ -436,11 +457,24 @@ fn another_players(name: &str) -> bool {
     if crate::api::username().is_some_and(|me| me.trim().eq_ignore_ascii_case(name)) {
         return false;
     }
-    PEER_NAMES
+    {
+        let known = PEER_NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.iter().any(|(_, n)| n.trim().eq_ignore_ascii_case(name)) {
+            return true;
+        }
+    }
+    PEER_NAMES_SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .any(|(_, n)| n.trim().eq_ignore_ascii_case(name))
+        .any(|n| n.trim().eq_ignore_ascii_case(name))
+}
+
+/// Whether a character with `peer` can be the own one: once the session's own player number is
+/// readable, another player's number rules it out. A character without a number can still be
+/// the own one (DX9's), and before the own number is known the name check has to stand.
+fn peer_could_be_own(peer: Option<u8>, own: Option<u8>) -> bool {
+    own.is_none_or(|own| peer.is_none() || peer == Some(own))
 }
 
 /// Whether `shown` isn't the account name `account` (case and spaces at the ends aside).
@@ -523,11 +557,13 @@ fn sample(t: &Tables, object: usize, class: &'static str) -> Option<Sample> {
     // game gave it one (0.5.6's name notes came in pairs, each naming the other: JAYZ and
     // Pissmaster_Perry, Z and Gbane, 26-28 Nov): not taken as the own number, team or name.
     let anothers = control.as_ref().and_then(|c| c.name.as_deref()).is_some_and(another_players);
-    if control.as_ref().is_some_and(|c| c.name.is_some()) && !anothers {
+    let own_character = control.as_ref().is_some_and(|c| c.name.is_some()) && !anothers && peer_could_be_own(peer, crate::net_names::own_peer());
+    if own_character {
         // The own character (DX9's carries no number: own_peer() then asks the session's list).
         if let Some(p) = peer {
             if OWN_PEER.swap(p, std::sync::atomic::Ordering::Relaxed) != p {
                 info!("Characters: this player's number in the session is {p}");
+                crate::weapons::own_peer_changed();
             }
         }
         if let Some(team) = control.as_ref().and_then(|c| c.team) {
@@ -759,11 +795,25 @@ mod tests {
     /// notes); one nobody in the room has is.
     #[test]
     fn another_room_members_nickname_isnt_ours() {
+        super::match_left();
         super::set_peer_names(vec![(1, "Tea_bag".into()), (2, "JAYZ".into())]);
         assert!(super::another_players("tea_bag "));
         assert!(super::another_players("JAYZ"));
         assert!(!super::another_players("Totally_Renamed"));
-        super::set_peer_names(Vec::new());
+        // A peer who left the server's list is still an other player for this match.
+        super::set_peer_names(vec![(2, "JAYZ".into())]);
+        assert!(super::another_players("Tea_bag"), "a departed peer's pawn can still be sampled");
+        super::match_left();
+        assert!(!super::another_players("Tea_bag"), "a new match forgets the old room's names");
+        assert!(!super::another_players("JAYZ"));
+    }
+
+    #[test]
+    fn another_number_isnt_the_own_character() {
+        assert!(super::peer_could_be_own(Some(2), Some(2)));
+        assert!(!super::peer_could_be_own(Some(1), Some(2)));
+        assert!(super::peer_could_be_own(None, Some(2)), "DX9's own character carries no number");
+        assert!(super::peer_could_be_own(Some(1), None), "the own number isn't known yet");
     }
 
     use super::by_elimination;

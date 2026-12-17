@@ -46,6 +46,7 @@ mod chat_relay;
 mod cheat_catalogue;
 #[cfg(feature = "test-commands")]
 mod cheat_test;
+mod closing;
 mod code_cave;
 mod code_check;
 mod community;
@@ -561,17 +562,25 @@ fn append_log_line(text: &str) {
     }
 }
 
-/// The game's log's last line, as the DLL unloads: `exiting`, the game closing normally
-/// (`ExitProcess`, which runs DLL detach; a crash or Task Manager ending the game don't), else
-/// the DLL unloaded from a running game. So a log that ends without it ended in a crash or a
-/// kill. Written straight to the file, as tracing can't be used here (see [`deinit`]); under
-/// the loader lock.
+/// The last line the game's log gets as the DLL unloads: a normal exit (`ExitProcess(0)` or
+/// no code seen), an abnormal one (`ExitProcess` with a non-zero code, from the hooked
+/// `closing::exit_code`), else the DLL unloaded from a running game. A log that ends without
+/// one of these ended in a crash or a kill.
+fn closing_line(exiting: bool, exit_code: Option<u32>) -> String {
+    if !exiting {
+        return "  INFO hooks: Unloaded from a running game".to_string();
+    }
+    match exit_code {
+        Some(code) if code != 0 => format!("  INFO hooks: Process exited with code 0x{code:08X} (abnormal exit)"),
+        _ => "  INFO hooks: The game is closing (a normal exit)".to_string(),
+    }
+}
+
+/// The game's log's last line, as the DLL unloads. Written straight to the file, as tracing
+/// can't be used here (see [`deinit`]); under the loader lock.
 fn log_closing(exiting: bool) {
-    append_log_line(if exiting {
-        "  INFO hooks: The game is closing (a normal exit)"
-    } else {
-        "  INFO hooks: Unloaded from a running game"
-    });
+    let exit_code = if exiting { closing::exit_code() } else { None };
+    append_log_line(&closing_line(exiting, exit_code));
 }
 
 fn deinit(hmodule: Option<HMODULE>, exiting: bool) {
@@ -747,6 +756,35 @@ type ReconfigurableLogger = tracing_subscriber::reload::Handle<
 /// The game's log, for the server asking for it when something went wrong (diagnostics.rs).
 pub(crate) static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+thread_local! {
+    /// The current thread is inside [`catch_panic`]: a panic there returns to that call, not to
+    /// the panic hook's message box and trap.
+    static CATCHING_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with its panic caught and returned as the panic's message, instead of the panic
+/// hook showing its message box and ending the game. For a transient state a later frame can
+/// try again from.
+pub(crate) fn catch_panic<R>(f: impl FnOnce() -> R) -> std::result::Result<R, String> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CATCHING_PANIC.with(|catching| catching.set(self.0));
+        }
+    }
+    let previous = CATCHING_PANIC.with(|catching| catching.replace(true));
+    let _restore = Restore(previous);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "non-string panic payload".to_string()
+        }
+    })
+}
+
 fn init_log(target_dir: &Path) -> ReconfigurableLogger {
     let path = target_dir.join("bl-tracing.log");
     let _ = LOG_PATH.set(path.clone());
@@ -779,6 +817,9 @@ fn init_log(target_dir: &Path) -> ReconfigurableLogger {
     tracing::info!("{}{}", hooks_config::crash_log::RELEASE_LINE, env!("FE_RELEASE"));
 
     std::panic::set_hook(Box::new(|panic_info| {
+        if CATCHING_PANIC.try_with(|catching| catching.get()).unwrap_or(false) {
+            return;
+        }
         let mut expl = String::new();
 
         let message = match (panic_info.payload().downcast_ref::<&str>(), panic_info.payload().downcast_ref::<String>()) {
@@ -847,5 +888,23 @@ mod tests {
         assert_eq!(offline_switch(r#""C:\offline\game.exe" -uplay_steam_mode"#), None, "a folder named offline");
         assert_eq!(offline_switch("game.exe -offlinex"), None);
         assert_eq!(offline_switch("game.exe"), None);
+    }
+
+    #[test]
+    fn a_caught_panic_returns_its_message_and_leaves_the_thread_catching() {
+        assert_eq!(catch_panic(|| 42).unwrap(), 42);
+        assert_eq!(catch_panic(|| panic!("boom")).unwrap_err(), "boom");
+        assert!(!CATCHING_PANIC.with(|catching| catching.get()), "the flag is restored after the panic");
+        assert_eq!(catch_panic(|| panic!("{}", 7)).unwrap_err(), "7");
+    }
+
+    #[test]
+    fn only_a_non_zero_exit_code_gets_the_abnormal_exit_line() {
+        assert_eq!(closing_line(true, Some(0)), "  INFO hooks: The game is closing (a normal exit)");
+        assert_eq!(closing_line(true, None), "  INFO hooks: The game is closing (a normal exit)");
+        assert_eq!(closing_line(true, Some(1)), "  INFO hooks: Process exited with code 0x00000001 (abnormal exit)");
+        assert_eq!(closing_line(true, Some(0xC000_0409)), "  INFO hooks: Process exited with code 0xC0000409 (abnormal exit)");
+        assert_eq!(closing_line(false, None), "  INFO hooks: Unloaded from a running game");
+        assert_eq!(closing_line(false, Some(0xC000_0409)), "  INFO hooks: Unloaded from a running game");
     }
 }

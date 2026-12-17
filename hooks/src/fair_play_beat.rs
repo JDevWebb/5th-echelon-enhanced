@@ -37,13 +37,16 @@ pub fn start() {
         loop {
             std::thread::sleep(EVERY);
             if let (Some(region), Some(first)) = (own, &original) {
-                if !said_self && copy(region) != *first {
-                    said_self = true;
-                    let changed = copy(region).iter().zip(first.iter()).filter(|(a, b)| a != b).count();
-                    let detail = format!("{changed} bytes of the add-on's own code changed while the game ran");
-                    warn!("Fair play: {detail}");
-                    #[allow(clippy::cast_precision_loss)]
-                    crate::api::fair_play_check("self", &detail, changed as f64, wine);
+                if !said_self {
+                    let current = copy(region);
+                    let changed = current.iter().zip(first.iter()).filter(|(a, b)| a != b).count();
+                    if changed > 0 {
+                        said_self = true;
+                        let detail = format!("{changed} bytes of the add-on's own code changed while the game ran");
+                        warn!("Fair play: {detail}");
+                        #[allow(clippy::cast_precision_loss)]
+                        crate::api::fair_play_check("self", &detail, changed as f64, wine);
+                    }
                 }
             }
             if crate::round_state::current().1 {

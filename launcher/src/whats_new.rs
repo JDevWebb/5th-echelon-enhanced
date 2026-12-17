@@ -35,6 +35,35 @@ pub struct Release {
 /// Newest first. A release with nothing a player would notice has no entry.
 pub const RELEASES: &[Release] = &[
     Release {
+        version: "0.5.10",
+        thanks: &[],
+        new: &[
+            Item {
+                title: "Three game options come out of Beta",
+                text: "Mouse turning the same at any frame rate, no camera shake, and a 10-degree wider field of view are now standard game options in Settings › Game. The update asks about them once; mouse turning is recommended, and the other two stay off unless you choose them. Each takes effect the next time the game starts.",
+                community: false,
+            },
+        ],
+        fixed: &[
+            Fix {
+                lead: "Inviting a non-friend into a private Co-op room",
+                rest: " on a server open to everyone no longer leaves the guest on \"Trying to join game\": the host can now add the player it was allowed to invite. Blocked players are still refused.",
+            },
+            Fix {
+                lead: "Quitting normally",
+                rest: " now tells the server, so it records a normal close and the game's own shutdown is no longer mistaken for a crash.",
+            },
+            Fix {
+                lead: "Fair play's check of its own code",
+                rest: " no longer reports \"0 bytes changed\"; another player's character is no longer reported as showing your name, and unlimited ammo on pistols and crossbows (which the game itself gives) is no longer reported.",
+            },
+            Fix {
+                lead: "The overlay",
+                rest: " no longer ends the game if its window has gone or a frame panics: it skips the rest of that frame and tries again on the next one.",
+            },
+        ],
+    },
+    Release {
         version: "0.5.9",
         thanks: &["Cloud"],
         new: &[

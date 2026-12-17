@@ -13,7 +13,8 @@
 #   4. waits for the release workflow to build the draft;
 #   5. runs sign-release.sh, which checks the downloads and asks once before
 #      signing with the key, then publishes;
-#   6. moves main on to 0.4.2-dev and pushes it.
+#   6. moves main on to 0.4.2-dev and pushes it (scripts/next-dev.sh; run that
+#      by hand when the workflow failed and sign-release.sh was run later).
 #
 # A pre-release (0.5.0-rc.1) stops after step 5: it isn't followed by a -dev.
 # Release notes go in docs/releases/v<version>.md, which the workflow puts
@@ -32,7 +33,7 @@ die() { echo "error: $*" >&2; exit 1; }
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 ask() { printf '%s [y/N] ' "$1"; read -r a; [ "$a" = y ] || [ "$a" = Y ]; }
 
-printf '%s' "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' || die "$VERSION isn't a version like 0.4.1"
+grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' <<<"$VERSION" || die "$VERSION isn't a version like 0.4.1"
 case "$VERSION" in *-dev*) die "a release can't be a -dev version" ;; esac
 prerelease=0; case "$VERSION" in *-*) prerelease=1 ;; esac
 
@@ -90,12 +91,7 @@ say "Signing"
 PUBLISH=yes scripts/sign-release.sh "$TAG"
 
 if [ "$prerelease" -eq 0 ]; then
-  IFS=. read -r major minor patch <<<"$VERSION"
-  next="$major.$minor.$((patch + 1))-dev"
-  say "Moving main on to $next"
-  sed -i.bak "s/^version = \".*\"$/version = \"$next\"/" release.toml && rm -f release.toml.bak
-  git commit -q -m "Version $next" release.toml
-  git push "$PUSH_URL" HEAD:refs/heads/main
+  scripts/next-dev.sh
 fi
 git fetch -q origin 2>/dev/null || true
 say "Released $TAG: https://github.com/$REPO/releases/tag/$TAG"

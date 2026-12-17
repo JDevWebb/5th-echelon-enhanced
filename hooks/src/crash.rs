@@ -180,8 +180,10 @@ fn check_filter() {
                 Some(f) => unsafe { place(&mut line, f as usize) },
                 None => line.push("none (Windows' own)"),
             }
-            tracing::warn!(
-                "Crash details: our last-chance exception filter was replaced after the game started, by {}: a crash nothing handles ends the game without its line",
+            // Blacklist installing its own filter after Direct3D's start is normal (57 times
+            // across 18 players in 16 h of 0.5.9 production telemetry): info, not a warning.
+            tracing::info!(
+                "Crash details: our last-chance exception filter was replaced after the game started, by {}: the game's filter is put back for now; a crash nothing handles can still end the game without our line",
                 String::from_utf8_lossy(line.bytes()).trim_end()
             );
         }

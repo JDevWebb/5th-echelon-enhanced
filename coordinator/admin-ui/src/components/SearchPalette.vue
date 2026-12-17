@@ -108,7 +108,7 @@ const groups = computed(() => {
     ] });
   }
   if (want('crashes') && f.crashes?.length) {
-    out.push({ title: 'CRASHES, 30 DAYS', items: f.crashes.map(c => ({
+    out.push({ title: 'CRASHES, 14 DAYS', items: f.crashes.map(c => ({
       kind: 'CR', tone: 'bad', to: { path: '/crashes', query: { place: c.place } }, title: c.place,
       sub: `${c.count} crashes · ${c.players} players · last ${fmt.ago(c.last)}`, meta: '',
     })) });

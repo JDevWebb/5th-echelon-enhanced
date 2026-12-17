@@ -1024,17 +1024,85 @@ impl GameSessionProtocolServerImpl {
                 .is_ok_and(|rooms| rooms.iter().any(|a| attribute_value(a, PROPERTY_ROOM_KIND) == Some(ROOM_KIND_ANTEROOM)))
     }
 
-    /// Whether the host of a private match would have its guest's company: friends, neither
-    /// blocking the other. The host chose who plays, and friends are who they'd have invited
-    /// anyway.
+    /// Whether the host of a private match would have its guest's company: who the host may
+    /// invite (friends only in "mutual" mode, anyone unblocked in "everyone" mode). The host
+    /// chose who plays, and these are who they'd have invited anyway.
     fn host_takes(&self, host: u32, member: u32) -> bool {
-        crate::friends_policy::friends_blocking(&self.storage, host, member) && !crate::friends_policy::blocked_blocking(&self.storage, host, member)
+        self.host_takes_in(crate::friends_policy::mode(), host, member)
     }
 
-    /// The leader `member` may follow into private match `room` (`escorts`), if it still may:
-    /// the leader is in the match, `member` is still in the party the leader hosts, and the
-    /// match's host takes `member` ([`Self::host_takes`]). Anyone else in the party needs the
-    /// host's own invitation.
+    /// [`Self::host_takes`] under an explicit friends mode.
+    fn host_takes_in(&self, mode: crate::config::FriendsMode, host: u32, member: u32) -> bool {
+        host != member && crate::friends_policy::may_invite_blocking(mode, &self.storage, host, member)
+    }
+
+    /// Whether `user_id` may add `other` to `session_id`: someone in their party, someone they
+    /// may invite in `mode`, or (when they host `session_id`) a member of a leader's party they
+    /// admit as an escort. Never across a block, whatever those other paths say.
+    fn may_add_participant(&self, mode: crate::config::FriendsMode, session_id: u32, user_id: u32, other: u32, hosts_it: bool) -> bool {
+        if user_id == other {
+            return false;
+        }
+        if crate::friends_policy::blocked_blocking(&self.storage, user_id, other) {
+            return false;
+        }
+        self.in_party_of(other, user_id)
+            || crate::friends_policy::may_invite_blocking(mode, &self.storage, user_id, other)
+            || (hosts_it && self.escort_admitted(session_id, other).is_some())
+    }
+
+    /// `accept_invitation` under an explicit friends mode: the invitation must still exist and
+    /// hold for `mode` (its sender still in the room, no block with the sender or host, and
+    /// still friends in "mutual" mode) before the player joins.
+    fn accept_invitation_in_mode<CI>(
+        &self,
+        mode: crate::config::FriendsMode,
+        logger: &Logger,
+        _ctx: &Context,
+        ci: &mut ClientInfo<CI>,
+        request: AcceptInvitationRequest,
+        _client_registry: &ClientRegistry<CI>,
+        _socket: &std::net::UdpSocket,
+    ) -> Result<AcceptInvitationResponse, Error> {
+        let user_id = login_required(&*ci)?;
+        let invitation = request.game_session_invitation;
+        info!(logger, "User {} accepts invitation: {:?}", user_id, invitation);
+        let exists = rmc_err!(
+            self.storage.game_session_invite_exists(invitation.session_key.session_id, invitation.sender_pid, user_id),
+            logger,
+            "error reading invitations"
+        )?;
+        if !exists {
+            warn!(logger, "User {user_id} accepts an invitation that doesn't exist; refused");
+            return Err(Error::AccessDenied);
+        }
+        let holds = rmc_err!(
+            self.storage
+                .game_session_invite_holds(mode, invitation.session_key.type_id, invitation.session_key.session_id, invitation.sender_pid, user_id,),
+            logger,
+            "error checking the invitation"
+        )?;
+        if !holds {
+            warn!(logger, "User {user_id} accepts an invitation that no longer holds; refused");
+            return Err(Error::AccessDenied);
+        }
+
+        rmc_err!(
+            self.storage
+                .add_participants(invitation.session_key.type_id, invitation.session_key.session_id, vec![user_id], vec![]),
+            logger,
+            "error joining session after accepting invitation"
+        )?;
+        joined([user_id], invitation.session_key.session_id);
+        rmc_err!(
+            self.storage
+                .delete_game_session_invite(invitation.session_key.type_id, invitation.session_key.session_id, invitation.sender_pid, user_id,),
+            logger,
+            "error clearing accepted invitation"
+        )?;
+        Ok(AcceptInvitationResponse)
+    }
+
     /// Whether `room` is a live private match (a match room, private seats or invite-only) that
     /// `user` mayn't join by JoinSession: not its host, not in it already, not in the party of
     /// a leader invited into it ([`crate::escorts::followed`]).
@@ -1058,6 +1126,10 @@ impl GameSessionProtocolServerImpl {
         !in_it && self.escort_admitted(room, user).is_none() && !crate::escorts::followed(room, user)
     }
 
+    /// The leader `member` may follow into private match `room` (`escorts`), if it still may:
+    /// the leader is in the match, `member` is still in the party the leader hosts, and the
+    /// match's host takes `member` ([`Self::host_takes`]). Anyone else in the party needs the
+    /// host's own invitation.
     fn escort_admitted(&self, room: u32, member: u32) -> Option<u32> {
         let leader = crate::escorts::boarded_by(room, member)?;
         let (host, participants) = self.storage.session_members(room).ok().flatten()?;
@@ -1091,7 +1163,7 @@ impl GameSessionProtocolServerImpl {
         if !party.is_empty() {
             info!(
                 logger,
-                "{leader} accepts an invitation into private match {room} of {host}; its party: {party:?}, of whom the host's friends may follow: {companions:?}"
+                "{leader} accepts an invitation into private match {room} of {host}; its party: {party:?}, of whom the host takes: {companions:?}"
             );
         }
         crate::escorts::board(leader, room, &companions, &party);
@@ -1525,18 +1597,13 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         }
         // Adding someone else puts them into a session, and a private match nudges them in
         // (below). Only a host taking their own party along may (friends or not, as anyone
-        // in their anteroom), or a friend, or the match's host adding a member of a leader's
-        // party it admits (`escort_admitted`; the game's host adds whoever comes in) - never
-        // past a block, and never a stranger, whom a public room the two once shared made no
-        // member of anything.
+        // in their anteroom), or someone they may invite, or the match's host adding a member
+        // of a leader's party it admits (`escort_admitted`; the game's host adds whoever comes
+        // in) - never past a block, and never a stranger whom the friends mode doesn't allow,
+        // whom a public room the two once shared made no member of anything.
+        let mode = crate::friends_policy::mode();
         let hosts_it = members.as_ref().is_some_and(|(creator, _)| *creator == user_id);
-        if let Some(other) = targets.iter().find(|&&t| {
-            t != user_id
-                && (crate::friends_policy::blocked_blocking(&self.storage, user_id, t)
-                    || !(self.in_party_of(t, user_id)
-                        || crate::friends_policy::friends_blocking(&self.storage, user_id, t)
-                        || (hosts_it && self.escort_admitted(session_id, t).is_some())))
-        }) {
+        if let Some(other) = targets.iter().find(|&&t| t != user_id && !self.may_add_participant(mode, session_id, user_id, t, hosts_it)) {
             warn!(logger, "User {user_id} may not add {other} to session {session_id}; refused");
             return Err(Error::AccessDenied);
         }
@@ -2348,7 +2415,10 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
             warn!(logger, "User {user_id} invites into session {} they aren't in; refused", invitation.session_key.session_id);
             return Err(Error::AccessDenied);
         }
-        if let Some(other) = recipients.iter().find(|&&r| !crate::friends_policy::may_invite_blocking(&self.storage, user_id, r)) {
+        if let Some(other) = recipients
+            .iter()
+            .find(|&&r| !crate::friends_policy::may_invite_blocking(crate::friends_policy::mode(), &self.storage, user_id, r))
+        {
             warn!(logger, "User {user_id} may not invite {other}; refused");
             return Err(Error::AccessDenied);
         }
@@ -2503,33 +2573,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessionProtocolServerImpl {
         _client_registry: &ClientRegistry<CI>,
         _socket: &std::net::UdpSocket,
     ) -> Result<AcceptInvitationResponse, Error> {
-        let user_id = login_required(&*ci)?;
-        let invitation = request.game_session_invitation;
-        info!(logger, "User {} accepts invitation: {:?}", user_id, invitation);
-        let exists = rmc_err!(
-            self.storage.game_session_invite_exists(invitation.session_key.session_id, invitation.sender_pid, user_id),
-            logger,
-            "error reading invitations"
-        )?;
-        if !exists {
-            warn!(logger, "User {user_id} accepts an invitation that doesn't exist; refused");
-            return Err(Error::AccessDenied);
-        }
-
-        rmc_err!(
-            self.storage
-                .add_participants(invitation.session_key.type_id, invitation.session_key.session_id, vec![user_id], vec![]),
-            logger,
-            "error joining session after accepting invitation"
-        )?;
-        joined([user_id], invitation.session_key.session_id);
-        rmc_err!(
-            self.storage
-                .delete_game_session_invite(invitation.session_key.type_id, invitation.session_key.session_id, invitation.sender_pid, user_id,),
-            logger,
-            "error clearing accepted invitation"
-        )?;
-        Ok(AcceptInvitationResponse)
+        self.accept_invitation_in_mode(crate::friends_policy::mode(), logger, _ctx, ci, request, _client_registry, _socket)
     }
 
     /// Handles the `DeclineInvitation` request, dropping the invitation without joining.
@@ -3712,9 +3756,10 @@ mod tests {
     }
 
     /// A party's leader invited into someone else's private match notes its party as escorts: the
-    /// members may come into that match after it. Only the members the match's host takes (its
-    /// friends, neither blocking the other), only while the leader is in the match and they're
-    /// still in its party; not for a match that isn't private, nor for anyone outside the party.
+    /// members may come into that match after it. Only the members the match's host takes (friends
+    /// only in mutual mode, anyone unblocked in everyone mode), only while the leader is in the
+    /// match and they're still in its party; not for a match that isn't private, nor for anyone
+    /// outside the party.
     #[test]
     fn the_party_of_a_leader_invited_into_a_private_match_may_follow_it() {
         let (storage, dir) = crate::storage::tests::temp_storage("party-escorts");
@@ -3757,7 +3802,7 @@ mod tests {
             Some(leader),
             "the leader's party follows it into the private match"
         );
-        assert!(!crate::escorts::allowed(game, unknown), "not a member the host doesn't know");
+        assert!(crate::escorts::allowed(game, unknown), "an unblocked non-friend in the party comes along in everyone mode");
         assert!(!crate::escorts::allowed(game, blocker), "nor one who blocked the host");
         assert!(!crate::escorts::allowed(game, stray), "nor the host's friend outside the party");
         assert!(!crate::escorts::allowed(game, leader), "nor does the leader need to");
@@ -3768,6 +3813,286 @@ mod tests {
         assert_eq!(server.escort_admitted(game, gone), None, "not one who has left the party since");
         storage.leave_game_session(leader, game).unwrap();
         assert_eq!(server.escort_admitted(game, member), None, "nor once the leader has left the match");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Who a private match's host takes follows the server's friends mode: friends only in
+    /// mutual mode, anyone unblocked in everyone mode; a block stops it in both.
+    #[test]
+    fn who_the_host_takes_follows_the_friends_mode() {
+        let (storage, dir) = crate::storage::tests::temp_storage("host-takes-mode");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        use crate::config::FriendsMode;
+        let [host, friend, stranger, blocked] = [8_910_011, 8_910_012, 8_910_013, 8_910_014];
+        for (id, name) in [(host, "TakesHost"), (friend, "TakesFriend"), (stranger, "TakesStranger"), (blocked, "TakesBlocked")] {
+            crate::storage::tests::insert_user_with_id(&storage, id, name);
+        }
+        crate::storage::run(storage.make_friends(host, friend)).unwrap().unwrap();
+        crate::storage::run(storage.block(host, blocked)).unwrap().unwrap().unwrap();
+
+        assert!(server.host_takes_in(FriendsMode::Everyone, host, stranger), "everyone: a stranger");
+        assert!(server.host_takes_in(FriendsMode::Everyone, host, friend));
+        assert!(!server.host_takes_in(FriendsMode::Everyone, host, blocked), "everyone: blocked");
+        assert!(server.host_takes_in(FriendsMode::Mutual, host, friend), "mutual: a friend");
+        assert!(!server.host_takes_in(FriendsMode::Mutual, host, stranger), "mutual: a stranger");
+        assert!(!server.host_takes_in(FriendsMode::Mutual, host, blocked), "mutual: blocked");
+        assert!(server.host_takes(host, stranger), "the server's mode here defaults to everyone");
+        assert!(!server.host_takes_in(FriendsMode::Everyone, host, host), "a host doesn't take itself");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// On a server where everyone may invite, the host may add an unblocked non-friend to
+    /// their private Co-op room; a block still refuses, and mutual mode still wants a friend.
+    /// The private-room checks the widened policy must not loosen still hold: a non-member
+    /// can't add themselves, and a guest can't bring someone in uninvited.
+    #[test]
+    fn add_participants_honors_the_friends_mode_and_blocks() {
+        use crate::protocols::game_session_service::game_session_protocol::GameSessionProtocolServerTrait;
+        let (storage, dir) = crate::storage::tests::temp_storage("add-participants-mode");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let [host, joiner, blocked, outsider] = [8_910_021, 8_910_022, 8_910_023, 8_910_024];
+        for (id, name) in [(host, "AddHost"), (joiner, "AddJoiner"), (blocked, "AddBlocked"), (outsider, "AddOutsider")] {
+            crate::storage::tests::insert_user_with_id(&storage, id, name);
+        }
+        crate::storage::run(storage.block(host, blocked)).unwrap().unwrap().unwrap();
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 0;4 => 2;102 => 3;103 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![host], vec![]).unwrap();
+
+        let ctx = quazal::Context::default();
+        let registry = quazal::prudp::ClientRegistry::<()>::default();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ci = quazal::ClientInfo::<()>::new("127.0.0.1:2".parse().unwrap());
+        let request = |player| super::AddParticipantsRequest {
+            game_session_key: super::GameSessionKey { type_id: 1, session_id: game },
+            public_participant_ids: quazal::rmc::types::QList(vec![player]),
+            private_participant_ids: quazal::rmc::types::QList(vec![]),
+        };
+
+        assert!(
+            !server.may_add_participant(crate::config::FriendsMode::Mutual, game, host, joiner, true),
+            "mutual mode: a non-friend may not be added"
+        );
+        assert!(
+            !server.may_add_participant(crate::config::FriendsMode::Everyone, game, host, host, true),
+            "a player may not add themselves this way"
+        );
+        ci.user_id = Some(outsider);
+        let refused = server.add_participants(&logger, &ctx, &mut ci, request(outsider), &registry, &socket);
+        assert!(
+            matches!(refused, Err(quazal::rmc::Error::AccessDenied)),
+            "a non-member can't add themselves to a private room"
+        );
+        ci.user_id = Some(host);
+        server
+            .add_participants(&logger, &ctx, &mut ci, request(joiner), &registry, &socket)
+            .expect("the host adds a non-friend on an everyone server");
+        assert!(storage.session_members(game).unwrap().unwrap().1.contains(&joiner));
+
+        ci.user_id = Some(joiner);
+        let refused = server.add_participants(&logger, &ctx, &mut ci, request(outsider), &registry, &socket);
+        assert!(
+            matches!(refused, Err(quazal::rmc::Error::AccessDenied)),
+            "a guest can't bring a stranger into the host's private match"
+        );
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&outsider));
+        ci.user_id = Some(host);
+        let refused = server.add_participants(&logger, &ctx, &mut ci, request(blocked), &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "a block still refuses");
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&blocked));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A block ends a game-session invitation: between the pair directly, and (through the
+    /// holds filter) when the session's host blocked the receiver. An invitation that no
+    /// longer holds neither makes its receiver "invited" into the private room nor can be
+    /// accepted. A receiver nobody blocked can still accept, and a sender who has left the
+    /// room can no longer invite into it.
+    #[test]
+    fn a_block_ends_game_session_invitations_and_what_they_allowed() {
+        use crate::config::FriendsMode;
+        use crate::protocols::game_session_service::game_session_protocol::GameSessionProtocolServerTrait;
+        let (storage, dir) = crate::storage::tests::temp_storage("game-session-invite-block");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let [host, sender, by_sender, by_receiver, by_host, allowed, left] = [8_911_001, 8_911_002, 8_911_003, 8_911_004, 8_911_005, 8_911_006, 8_911_007];
+        for (id, name) in [
+            (host, "InvHost"),
+            (sender, "InvSender"),
+            (by_sender, "InvBySender"),
+            (by_receiver, "InvByReceiver"),
+            (by_host, "InvByHost"),
+            (allowed, "InvAllowed"),
+            (left, "InvLeft"),
+        ] {
+            crate::storage::tests::insert_user_with_id(&storage, id, name);
+        }
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 0;4 => 2;102 => 3;103 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![host, sender], vec![]).unwrap();
+        storage.add_game_session_invites(1, game, sender, &[by_sender, by_receiver, by_host, allowed], "").unwrap();
+
+        let received = |user| storage.list_game_session_invites_received(user, 1, 0, 0).unwrap();
+        for user in [by_sender, by_receiver, by_host, allowed] {
+            assert_eq!(received(user).len(), 1, "{user}'s invitation");
+            assert!(storage.is_invited(user, game).unwrap());
+            assert_eq!(storage.count_game_session_invites_received(user, 1).unwrap(), 1);
+            assert!(storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, user).unwrap());
+        }
+        assert_eq!(storage.list_game_session_invites_sent(sender, 1, 0, 0).unwrap().len(), 4);
+        assert_eq!(storage.count_game_session_invites_sent(sender, 1).unwrap(), 4);
+
+        let ctx = quazal::Context::default();
+        let registry = quazal::prudp::ClientRegistry::<()>::default();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ci = quazal::ClientInfo::<()>::new("127.0.0.1:2".parse().unwrap());
+        let accept = |sender: u32| super::AcceptInvitationRequest {
+            game_session_invitation: super::GameSessionInvitationReceived {
+                session_key: super::GameSessionKey { type_id: 1, session_id: game },
+                sender_pid: sender,
+                message: String::new(),
+                creation_time: quazal::rmc::types::DateTime(0),
+            },
+        };
+        let add_self = |user: u32| super::AddParticipantsRequest {
+            game_session_key: super::GameSessionKey { type_id: 1, session_id: game },
+            public_participant_ids: quazal::rmc::types::QList(vec![user]),
+            private_participant_ids: quazal::rmc::types::QList(vec![]),
+        };
+
+        // The sender blocks the receiver: the row is gone and the receiver can't join.
+        crate::storage::run(storage.block(sender, by_sender)).unwrap().unwrap().unwrap();
+        assert!(!storage.game_session_invite_exists(game, sender, by_sender).unwrap(), "the block deleted the invitation");
+        assert!(!storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, by_sender).unwrap());
+        assert!(!storage.is_invited(by_sender, game).unwrap());
+        assert!(received(by_sender).is_empty());
+        assert_eq!(storage.count_game_session_invites_received(by_sender, 1).unwrap(), 0);
+        ci.user_id = Some(by_sender);
+        let refused = server.accept_invitation_in_mode(FriendsMode::Everyone, &logger, &ctx, &mut ci, accept(sender), &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "a blocked receiver can't accept");
+        let refused = server.add_participants(&logger, &ctx, &mut ci, add_self(by_sender), &registry, &socket);
+        assert!(
+            matches!(refused, Err(quazal::rmc::Error::AccessDenied)),
+            "a blocked receiver isn't admitted as an invited self to the private room"
+        );
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&by_sender));
+
+        // The receiver blocks the sender: the same from the other side.
+        crate::storage::run(storage.block(by_receiver, sender)).unwrap().unwrap().unwrap();
+        assert!(!storage.game_session_invite_exists(game, sender, by_receiver).unwrap());
+        assert!(!storage.is_invited(by_receiver, game).unwrap());
+        assert!(received(by_receiver).is_empty());
+        ci.user_id = Some(by_receiver);
+        let refused = server.accept_invitation_in_mode(FriendsMode::Everyone, &logger, &ctx, &mut ci, accept(sender), &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "the other side of the block does too");
+
+        // The host blocks the receiver: the invitation isn't between the pair the block
+        // deleted, but it no longer holds either.
+        crate::storage::run(storage.block(host, by_host)).unwrap().unwrap().unwrap();
+        assert!(storage.game_session_invite_exists(game, sender, by_host).unwrap());
+        assert!(!storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, by_host).unwrap());
+        assert!(!storage.is_invited(by_host, game).unwrap());
+        assert!(received(by_host).is_empty());
+        assert_eq!(storage.count_game_session_invites_received(by_host, 1).unwrap(), 0);
+        ci.user_id = Some(by_host);
+        let refused = server.accept_invitation_in_mode(FriendsMode::Everyone, &logger, &ctx, &mut ci, accept(sender), &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "the host's block refuses the invitation");
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&by_host));
+
+        // A receiver nobody blocked can still accept.
+        ci.user_id = Some(allowed);
+        server
+            .accept_invitation_in_mode(FriendsMode::Everyone, &logger, &ctx, &mut ci, accept(sender), &registry, &socket)
+            .expect("the invitation still holds");
+        assert!(storage.session_members(game).unwrap().unwrap().1.contains(&allowed));
+        assert!(received(allowed).is_empty(), "an accepted invitation is gone");
+
+        // A sender who has left the room can no longer invite into it.
+        storage.add_game_session_invites(1, game, sender, &[left], "").unwrap();
+        assert!(storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, left).unwrap());
+        storage.leave_game_session(sender, game).unwrap();
+        assert!(!storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, left).unwrap());
+        assert!(!storage.is_invited(left, game).unwrap());
+        assert!(received(left).is_empty());
+        ci.user_id = Some(left);
+        let refused = server.accept_invitation_in_mode(FriendsMode::Everyone, &logger, &ctx, &mut ci, accept(sender), &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "the sender has left the session");
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&left));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In mutual mode an invitation also needs the sender and receiver to still be friends:
+    /// unfriending makes it unusable, while the row stays until it is accepted or purged.
+    /// Becoming friends again before then makes it hold again (as documented).
+    #[test]
+    fn a_mutual_invitation_does_not_hold_after_unfriending() {
+        use crate::config::FriendsMode;
+        let (storage, dir) = crate::storage::tests::temp_storage("game-session-invite-mutual");
+        let storage = std::sync::Arc::new(storage);
+        let server = super::GameSessionProtocolServerImpl {
+            storage: std::sync::Arc::clone(&storage),
+            debug_config: std::sync::Arc::default(),
+            left: std::sync::Mutex::default(),
+            migrated: std::sync::Mutex::default(),
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let [host, sender, invitee] = [8_911_011, 8_911_012, 8_911_013];
+        for (id, name) in [(host, "MutualHost"), (sender, "MutualSender"), (invitee, "MutualInvitee")] {
+            crate::storage::tests::insert_user_with_id(&storage, id, name);
+        }
+        crate::storage::run(storage.make_friends(sender, invitee)).unwrap().unwrap();
+        let game = storage.create_game_session(host, 1, "113 => 0;3 => 0;4 => 2;102 => 3;103 => 0".into()).unwrap();
+        storage.add_participants(1, game, vec![host, sender], vec![]).unwrap();
+        storage.add_game_session_invites(1, game, sender, &[invitee], "").unwrap();
+        assert!(storage.game_session_invite_holds(FriendsMode::Mutual, 1, game, sender, invitee).unwrap());
+
+        crate::storage::run(storage.remove_friend(sender, invitee)).unwrap().unwrap();
+        assert!(storage.game_session_invite_exists(game, sender, invitee).unwrap(), "the row is still there");
+        assert!(!storage.game_session_invite_holds(FriendsMode::Mutual, 1, game, sender, invitee).unwrap());
+        assert!(
+            storage.game_session_invite_holds(FriendsMode::Everyone, 1, game, sender, invitee).unwrap(),
+            "everyone mode doesn't require the friendship"
+        );
+
+        let ctx = quazal::Context::default();
+        let registry = quazal::prudp::ClientRegistry::<()>::default();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut ci = quazal::ClientInfo::<()>::new("127.0.0.1:2".parse().unwrap());
+        ci.user_id = Some(invitee);
+        let request = super::AcceptInvitationRequest {
+            game_session_invitation: super::GameSessionInvitationReceived {
+                session_key: super::GameSessionKey { type_id: 1, session_id: game },
+                sender_pid: sender,
+                message: String::new(),
+                creation_time: quazal::rmc::types::DateTime(0),
+            },
+        };
+        let refused = server.accept_invitation_in_mode(FriendsMode::Mutual, &logger, &ctx, &mut ci, request, &registry, &socket);
+        assert!(matches!(refused, Err(quazal::rmc::Error::AccessDenied)), "mutual mode: a friend who isn't one any more");
+        assert!(!storage.session_members(game).unwrap().unwrap().1.contains(&invitee));
+        assert!(storage.game_session_invite_exists(game, sender, invitee).unwrap(), "a refusal leaves the row");
+        crate::storage::run(storage.make_friends(sender, invitee)).unwrap().unwrap();
+        assert!(
+            storage.game_session_invite_holds(FriendsMode::Mutual, 1, game, sender, invitee).unwrap(),
+            "re-friending before the invitation is answered lets it hold again"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

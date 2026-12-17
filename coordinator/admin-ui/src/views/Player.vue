@@ -196,7 +196,7 @@
             </div>
           </section>
           <section class="panel">
-            <header><h2>What their game reported</h2><span class="small muted">the add-on's own checks, the last 30 days; report only</span></header>
+            <header><h2>What their game reported</h2><span class="small muted">the add-on's own checks, the last 14 days; report only</span></header>
             <div v-if="!allReports.length" class="empty">Nothing reported.</div>
             <div v-else class="table-wrap">
               <table>

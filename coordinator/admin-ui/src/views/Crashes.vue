@@ -14,7 +14,7 @@
     </template>
     <div v-if="data?.at_exit?.length" class="small muted">Not counted: {{ fmt.n(data.at_exit.reduce((n, x) => n + x.count, 0)) }} records after a normal exit (Windows closing the game's threads): {{ data.at_exit.map(x => `${x.place} ×${x.count}`).join(', ') }}</div>
     <div class="seg" role="group" aria-label="Range">
-      <button v-for="d in [1, 7, 30]" :key="d" type="button" :aria-pressed="String(days === d)" @click="days = d">{{ d === 1 ? '24 h' : `${d} d` }}</button>
+      <button v-for="d in [1, 7, 14]" :key="d" type="button" :aria-pressed="String(days === d)" @click="days = d">{{ d === 1 ? '24 h' : `${d} d` }}</button>
     </div>
   </PageTop>
   <template v-if="data">
