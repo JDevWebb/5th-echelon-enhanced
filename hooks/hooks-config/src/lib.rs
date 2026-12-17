@@ -469,8 +469,8 @@ pub struct Config {
     /// edges is only ever manual. Off by default. See `hooks::autoclimb`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_autoclimb: bool,
-    /// Restore the local player's sprint turning above 60 FPS in the campaign, co-op and
-    /// as a Spy in Spies vs Mercs. Verified DX9 and DX11 builds only. Off by default.
+    /// Match 60 FPS steering for the local Sam or Spy while moving upright, crouching
+    /// or sprinting. Keep the original SprintTurnFix key for existing settings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sprint_turn_fix: bool,
     /// Opt-in: the Spies vs Mercs mercs' holographic sight draws the red dot's sight model and

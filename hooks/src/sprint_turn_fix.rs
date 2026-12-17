@@ -1,6 +1,6 @@
-//! Settings › Game, off by default. The two sprint springs reset their
+//! Settings › Game, off by default. The steering springs reset their
 //! velocity every update, so using the ordinary simulation step twice makes
-//! sprint steering slow down as the frame rate rises. See `motion::spring_dt`.
+//! turning slow down as the frame rate rises. See `motion::spring_dt`.
 //!
 //! This is the character's movement, independent of the mouse camera fix.
 //! Keep the engine's input curve and both spring functions. Only their time
@@ -35,7 +35,12 @@ unsafe fn active(layout: &site::Layout, movement: usize, frame: usize, dt: f32) 
     if state != 0 || matches!(special, 1 | 2 | 5) {
         return None;
     }
-    player::identify(*((movement + 0x48) as *const usize), layout)
+    let owner = player::identify(*((movement + 0x48) as *const usize), layout)?;
+    // The sprint timer can stop before the blend has finished fading.
+    if owner.gait != player::Gait::Sprint && read::<f32>(movement + 0x710)? != 0.0 {
+        return None;
+    }
+    Some(owner)
 }
 
 thread_local! {
@@ -94,9 +99,9 @@ unsafe extern "thiscall" fn velocity(ring: usize, out: *mut [f32; 3], seconds: f
     let average: Average = std::mem::transmute(layout.average);
     let result = average(ring, out, seconds);
     if result == out && seconds.to_bits() == 0.6_f32.to_bits() {
-        if let Some((sprint, dt)) = PREPARING.get().filter(|(s, _)| s.ring == ring) {
+        if let Some((owner, dt)) = PREPARING.get().filter(|(s, _)| s.ring == ring) {
             let [x, y, _] = *out;
-            if let Some([vx, vy]) = sample(sprint, dt, [x, y]) {
+            if let Some([vx, vy]) = sample(owner, dt, [x, y]) {
                 (*out)[0] = vx;
                 (*out)[1] = vy;
             }
@@ -107,8 +112,9 @@ unsafe extern "thiscall" fn velocity(ring: usize, out: *mut [f32; 3], seconds: f
 
 // The game clamps the gain to 1/dt². Leave unusual or invalid springs alone
 // if the short step and a 60 Hz simulation could use different clamps.
-fn spring_ok(movement: usize, offset: usize) -> bool {
-    read::<[f32; 3]>(movement + offset).is_some_and(|[angle, _, gain]| angle.is_finite() && gain > 0.0 && gain <= 3600.0)
+fn spring_gain(movement: usize, offset: usize) -> Option<f32> {
+    let [angle, _, gain] = read::<[f32; 3]>(movement + offset)?;
+    (angle.is_finite() && gain > 0.0 && gain <= 3600.0).then_some(gain)
 }
 
 /// Enter at the virtual call with ECX = movement and (dt, frame) on the stack.
@@ -121,28 +127,48 @@ unsafe extern "thiscall" fn steering(movement: usize, dt: f32, frame: usize) {
     let first: Spring = std::mem::transmute(layout.first);
     let second: Spring = std::mem::transmute(layout.second);
     let pawn = *((movement + 0x48) as *const usize);
-    let sprint = active(layout, movement, frame, dt);
-    let previous = PREPARING.replace(sprint.map(|s| (s, dt)));
+    let owner = active(layout, movement, frame, dt);
+    let previous = PREPARING.replace(owner.map(|s| (s, dt)));
     prepare(movement, dt, frame);
     PREPARING.set(previous);
 
     let step = motion::spring_dt(dt);
-    let ready = sprint.is_some() && active(layout, movement, frame, dt) == sprint;
+    let ready = owner.is_some() && active(layout, movement, frame, dt) == owner;
     if !ready {
         // A focus or input change can pause the native ring too. An
         // unrelated pawn's update must never reset the local player's trail.
         interrupt(pawn);
     }
-    let adjust = ready && step > dt && spring_ok(movement, 0x450) && (*((frame + 0x34) as *const f32)).is_finite();
+    let adjust = ready && step > dt && spring_gain(movement, 0x450).is_some() && (*((frame + 0x34) as *const f32)).is_finite();
     let primary = first(movement, if adjust { step } else { dt }, frame);
     *((frame + 0x38) as *mut f32) = primary;
-    let cascade = adjust
-        && primary.is_finite()
-        && (*((frame + 0x54) as *const f32)).is_finite()
-        && (*((movement + 0x100) as *const u32)) & 0x20_0000 == 0
-        && spring_ok(movement, 0x464)
-        && spring_ok(movement, 0x474);
-    *((frame + 0x58) as *mut f32) = second(movement, if cascade { step } else { dt }, frame);
+    let cascade = owner.filter(|_| adjust && primary.is_finite() && (*((frame + 0x54) as *const f32)).is_finite() && (*((movement + 0x100) as *const u32)) & 0x20_0000 == 0);
+    let timing = cascade.and_then(|owner| {
+        let inner = spring_gain(movement, 0x464)?;
+        let outer = spring_gain(movement, 0x474)?;
+        let seconds = match owner.gait {
+            player::Gait::Sprint => step,
+            player::Gait::Standing | player::Gait::Crouched => motion::cascade_dt(dt, inner, outer),
+        };
+        Some((owner.gait, seconds))
+    });
+    *((frame + 0x58) as *mut f32) = second(movement, timing.map_or(dt, |(_, seconds)| seconds), frame);
+    if let Some((gait, _)) = timing {
+        report_once(gait);
+    }
+}
+
+// Distinguish installation from an actual adjustment in each movement state.
+// Record no positions, inputs or player identifiers.
+fn report_once(gait: player::Gait) {
+    use std::sync::atomic::AtomicU8;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static SEEN: AtomicU8 = AtomicU8::new(0);
+    let mask = 1 << (gait as u8);
+    if SEEN.load(Relaxed) & mask == 0 && SEEN.fetch_or(mask, Relaxed) & mask == 0 {
+        info!("sprint-turn-fix: applied 60 Hz steering for {gait:?}");
+    }
 }
 
 fn call(at: usize, to: usize) -> [u8; 5] {
@@ -183,7 +209,7 @@ pub unsafe fn install() {
         let _ = crate::writemem(at as *mut u8, &call(at, layout.average));
         return;
     }
-    info!("sprint-turn-fix: local Spy and campaign/co-op sprint steering enabled ({})", layout.renderer);
+    info!("sprint-turn-fix: local Sam/Spy standing, crouched and sprint turns enabled ({})", layout.renderer);
 }
 
 #[cfg(test)]

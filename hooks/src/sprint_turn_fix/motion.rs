@@ -18,14 +18,28 @@ pub(super) fn spring_dt(dt: f32) -> f32 {
     }
 }
 
+/// Upright and crouched movement use both secondary stages in series. The outer
+/// stage sees the already-updated inner angle. For a steadily turning input,
+/// each stage trails its target after the update by (1/a - 1) frames, where
+/// a = gain * step². Match their total delay in seconds at 60 Hz:
+/// dt * (1/a + 1/b - 2) = STEP * (1/a60 + 1/b60 - 2).
+/// The caller validates the gains and skips direct resets.
+pub(super) fn cascade_dt(dt: f32, inner: f32, outer: f32) -> f32 {
+    if !(0.001..STEP).contains(&dt) {
+        return dt;
+    }
+    let harmonic = 2.0 * (inner / (inner + outer)) * outer;
+    (dt / (60.0 - (STEP - dt) * harmonic)).sqrt().min(STEP)
+}
+
 #[derive(Clone, Copy)]
 struct Sample {
     time: f64,
     xy: [f32; 2],
 }
 
-/// Only the local sprint's consecutive samples. Retain one point before the
-/// interpolation window. At the shortest accepted step this takes < 600 points.
+/// Consecutive samples for one player and gait. Retain one point before
+/// the interpolation window. At the shortest accepted step this takes < 600 points.
 #[derive(Default)]
 pub(super) struct History {
     points: VecDeque<Sample>,
@@ -58,7 +72,7 @@ impl History {
         }
 
         let n = self.points.len();
-        if n <= SLOTS || now - self.points[n - SLOTS].time >= WINDOW - 0.001 {
+        if dt >= STEP || n <= SLOTS || now - self.points[n - SLOTS].time >= WINDOW - 0.001 {
             return None;
         }
         // Only replace a complete, matching average. A reset or a different
@@ -104,6 +118,41 @@ mod tests {
     fn steady_low_fps_and_invalid_steps_pass_through() {
         for dt in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.0001, STEP, 1.0 / 30.0, 0.1] {
             assert_eq!(spring_dt(dt).to_bits(), dt.to_bits());
+            assert_eq!(cascade_dt(dt, 800.0, 800.0).to_bits(), dt.to_bits());
+        }
+    }
+
+    #[test]
+    fn both_steering_stages_together_preserve_the_sixty_hz_delay() {
+        for (inner, outer) in [(115.0, 115.0), (800.0, 800.0), (450.0, 800.0), (3600.0, 3600.0)] {
+            let delay = |dt: f32, step: f32| dt * (1.0 / (inner * step * step) + 1.0 / (outer * step * step) - 2.0);
+            for fps in [61_u16, 90, 120, 144, 266, 268, 500, 1000] {
+                let dt = 1.0 / f32::from(fps);
+                let step = cascade_dt(dt, inner, outer);
+                assert!((dt..=STEP).contains(&step));
+                assert!((delay(dt, step) - delay(STEP, STEP)).abs() < 0.000001);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_target_tracks_sixty_hz_in_both_directions() {
+        // The outer spring follows the inner spring's new angle on each tick.
+        let heading = |fps: u16, rate: f32| {
+            let dt = 1.0 / f32::from(fps);
+            let advance = 800.0 * cascade_dt(dt, 800.0, 800.0).powi(2);
+            let (mut inner, mut outer) = (0.0, 0.0);
+            for frame in 1..=fps * 2 {
+                let target = rate * f32::from(frame) * dt;
+                inner += (target - inner) * advance;
+                outer += (inner - outer) * advance;
+            }
+            outer
+        };
+        for rate in [-400.0, -90.0, 90.0, 400.0] {
+            for fps in [120, 266, 268, 500] {
+                assert!((heading(fps, rate) - heading(60, rate)).abs() < 0.002);
+            }
         }
     }
 
@@ -148,7 +197,8 @@ mod tests {
         }
         assert_eq!(feed(36, 0.180, [0.0; 2]), None);
         assert_eq!(feed(37, 0.185, xy), Some(xy));
-        assert_eq!(feed(39, 0.19, xy), None);
+        assert_eq!(feed(38, 0.185 + STEP, xy), None);
+        assert_eq!(feed(40, 0.190 + STEP, xy), None);
         assert_eq!(feed(40, 0.9, xy), None);
         assert_eq!(h.points.len(), 1);
         assert_eq!(h.update(0.005, 2, 1.0, [f32::NAN, 0.0], xy), None);

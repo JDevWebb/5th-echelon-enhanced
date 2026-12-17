@@ -716,7 +716,7 @@ impl SettingsPage {
                 .enabled(!running)
                 .sub(format!("{} Takes effect the next time the game starts.", launcher::new_options::SPRINT_TURN_TEXT)),
         );
-        r.add_if(running, || note("Close the game to change automatic climbing or sprint turning."));
+        r.add_if(running, || note("Close the game to change automatic climbing or Spy turning."));
         r.add(
             switch("holo_sight_fix", "Holographic sight fix (Spies vs Mercs mercs)", bo(g, "holo_sight_fix"))
                 .enabled(!running)

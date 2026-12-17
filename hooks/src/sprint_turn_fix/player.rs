@@ -1,4 +1,4 @@
-//! Read-only sprint and ownership checks for the verified DX9 and DX11 executables.
+//! Read-only movement and ownership checks for the verified DX9 and DX11 executables.
 //! A host can simulate several player pawns. Require the pawn actually possessed by
 //! the controller attached to this PC's viewport, even when all the roles look local.
 
@@ -12,6 +12,14 @@ use crate::dataversion::copy;
 // 0x004c4db3 packs the table index into 18 bits with the suffix at bit 19.
 const NAME_INDEX: u32 = 0x3_ffff;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gait {
+    Standing,
+    Crouched,
+    Sprint,
+}
+
+/// A change of stance, sprint state or player starts a new velocity history.
 /// Include the instance name and level so a respawn reusing an address starts fresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
@@ -22,6 +30,7 @@ pub(super) struct Owner {
     level: usize,
     mode: u8,
     memory: usize,
+    pub(super) gait: Gait,
 }
 
 pub(super) fn identify(pawn: usize, layout: &Layout) -> Option<Owner> {
@@ -66,11 +75,14 @@ fn resolve(pawn: usize, layout: &Layout, read: impl Fn(usize, &mut [u8]) -> bool
         return None;
     }
     let speed = float(&buffer, 0x6b4)?;
-    let transition = float(&buffer, 0x1740)?;
+    let posture = word(&buffer, 0xb24)?;
     let elapsed = float(&buffer, 0x1744)?;
-    if !(speed > 200.0 && speed < 3000.0 && elapsed.is_finite() && elapsed > 0.0 && transition == 0.0 && float(&buffer, 0x17a0)? <= 0.0) {
+    if !(speed > 0.0 && speed < 3000.0 && elapsed.is_finite() && elapsed >= 0.0) {
         return None;
     }
+    // The speed threshold and cooldown belong to the sprint path. Even
+    // slight analog movement can steer a walking or crouching Spy.
+    let sprint_ready = speed > 200.0 && elapsed > 0.0 && float(&buffer, 0x1740)? == 0.0 && float(&buffer, 0x17a0)? <= 0.0;
 
     // 0x008c4ed0 checks the player-controller bit and rejects role 2. Allow
     // only the known offline and locally controlled roles on both objects.
@@ -113,13 +125,15 @@ fn resolve(pawn: usize, layout: &Layout, read: impl Fn(usize, &mut [u8]) -> bool
     }
 
     // Neither the sprint memory nor the history may still belong to an old pawn.
-    if !block(memory, &mut buffer[..0x4c]) || word(&buffer, 0x28)? as usize != pawn || word(&buffer, 0x48)? >> 31 == 0 {
+    if !block(memory, &mut buffer[..0x4c]) || word(&buffer, 0x28)? as usize != pawn {
         return None;
     }
+    let sprinting = word(&buffer, 0x48)? >> 31 != 0;
     if !block(store, &mut buffer[..0x2c]) || word(&buffer, 0x28)? as usize != pawn {
         return None;
     }
-    // Include offline and online modes. No session is needed for solo co-op.
+    // All three gaits share the same local Sam/Spy checks in every known
+    // EGameMode (campaign, Paladin, co-op and SvM). Solo play has no session.
     if !block(level.checked_add(0x6d0)?, &mut buffer[..4]) {
         return None;
     }
@@ -127,14 +141,29 @@ fn resolve(pawn: usize, layout: &Layout, read: impl Fn(usize, &mut [u8]) -> bool
     if !address(info) || !block(info.checked_add(0x37c)?, &mut buffer[..1]) || buffer[0] > 10 {
         return None;
     }
+    let mode = buffer[0];
+    let gait = if sprinting && sprint_ready {
+        Gait::Sprint
+    } else if !sprinting && elapsed == 0.0 {
+        // The game's PlayerIsInCrouch predicate tests this word against 1.
+        // Keep other movement states (including stance transitions) native.
+        match posture {
+            0 => Gait::Standing,
+            1 => Gait::Crouched,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
     Some(Owner {
         pawn,
         ring: store.checked_add(0x4b8)?,
         controller,
         instance,
         level,
-        mode: buffer[0],
+        mode,
         memory,
+        gait,
     })
 }
 
@@ -167,6 +196,10 @@ mod tests {
     }
 
     fn fixture_for(game: &Layout, layout: &Layout, name: u32, role: u8, change: Option<(usize, usize, u32)>) -> Option<Owner> {
+        fixture_with(game, layout, name, role, change.as_slice())
+    }
+
+    fn fixture_with(game: &Layout, layout: &Layout, name: u32, role: u8, changes: &[(usize, usize, u32)]) -> Option<Owner> {
         resolve(PAWN as usize, layout, |at, bytes| {
             bytes.fill(0);
             let fields: &[(usize, u32)] = match u32::try_from(at).ok() {
@@ -206,12 +239,84 @@ mod tests {
             for &(offset, value) in fields {
                 bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             }
-            if let Some((_, offset, value)) = change.filter(|&(target, ..)| at == target) {
+            for &(_, offset, value) in changes.iter().filter(|&&(target, ..)| at == target) {
                 let size = (bytes.len() - offset).min(4);
                 bytes[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
             }
             true
         })
+    }
+
+    fn walking(mode: u32, posture: u32) -> [(usize, usize, u32); 5] {
+        [
+            (MEMORY as usize, 0x48, 0),
+            (PAWN as usize, 0x1744, 0),
+            (MODE as usize, 0, mode),
+            (PAWN as usize, 0xb24, posture),
+            (PAWN as usize, 0x6b4, 32_f32.to_bits()),
+        ]
+    }
+
+    #[test]
+    fn all_gaits_share_the_same_local_player_and_mode_checks() {
+        for game in [&DX9, &DX11] {
+            for mode in 0..=10 {
+                for name in [SAM, SPY] {
+                    for role in [0, 1] {
+                        let stand = fixture_with(game, game, name, role, &walking(mode, 0)).unwrap();
+                        let crouch = fixture_with(game, game, name, role, &walking(mode, 1)).unwrap();
+                        let sprint = fixture_for(game, game, name, role, Some((MODE as usize, 0, mode))).unwrap();
+                        assert_eq!(stand.gait, Gait::Standing);
+                        assert_eq!(crouch.gait, Gait::Crouched);
+                        assert_eq!(sprint.gait, Gait::Sprint);
+                        assert_eq!(u32::from(stand.mode), mode);
+                        assert_ne!(stand, crouch);
+                        assert_ne!(stand, sprint);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walking_rejects_other_classes_remote_players_and_unknown_modes() {
+        for game in [&DX9, &DX11] {
+            for posture in [0, 1] {
+                for mode in 0..=10 {
+                    let fields = walking(mode, posture);
+                    for (class, role) in [(44, 0), (44, 1), (SAM, 2), (SPY, 2)] {
+                        assert_eq!(fixture_with(game, game, class, role, &fields), None);
+                    }
+                }
+                for mode in [11, 255] {
+                    for name in [SAM, SPY] {
+                        assert_eq!(fixture_with(game, game, name, 1, &walking(mode, posture)), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn walking_rejects_transitions_idle_input_and_stale_possession() {
+        for (object, offset, value) in [
+            (PAWN, 0xb24, 2),
+            (PAWN, 0xb24, 7),
+            (PAWN, 0x1744, 0.1_f32.to_bits()),
+            (MEMORY, 0x48, 1 << 31),
+            (PAWN, 0x6b4, 0),
+            (PAWN, 0x6b4, f32::NAN.to_bits()),
+            (CONTROLLER, 0x578, 0),
+            (CONTROLLER, 0x584, 0),
+            (VIEWPORT, 0x30, CONTROLLER + 4),
+            (STORE, 0x28, PAWN + 4),
+        ] {
+            for game in [&DX9, &DX11] {
+                let mut fields = walking(7, 1).to_vec();
+                fields.push((object as usize, offset, value));
+                assert_eq!(fixture_with(game, game, SPY, 1, &fields), None);
+            }
+        }
     }
 
     #[test]
