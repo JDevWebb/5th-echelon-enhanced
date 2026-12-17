@@ -469,6 +469,10 @@ pub struct Config {
     /// edges is only ever manual. Off by default. See `hooks::autoclimb`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_autoclimb: bool,
+    /// Match 60 FPS steering for the local Sam or Spy while moving upright, crouching
+    /// or sprinting. Keep the original SprintTurnFix key for existing settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sprint_turn_fix: bool,
     /// Opt-in: the Spies vs Mercs mercs' holographic sight draws the red dot's sight model and
     /// the red dot the holographic's (the holographic's own is blurry and close to the face).
     /// Off by default. See `hooks::game_data`.
@@ -2003,6 +2007,23 @@ HelpText = "Open Community Hub and check the server is online."
         let before = cfg.clone();
         toml::from_str::<Overrides>("").unwrap().apply(&mut cfg);
         assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn sprint_turn_fix_is_opt_in_and_round_trips() {
+        let mut cfg = super::default();
+        assert!(!cfg.sprint_turn_fix);
+        assert!(!toml::to_string(&cfg).unwrap().contains("SprintTurnFix"));
+
+        cfg.sprint_turn_fix = true;
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("SprintTurnFix = true"));
+        let mut back: Config = toml::from_str(&text).unwrap();
+        assert!(back.sprint_turn_fix);
+        back.sprint_turn_fix = false;
+        let off = toml::to_string(&back).unwrap();
+        assert!(!off.contains("SprintTurnFix"));
+        assert!(!toml::from_str::<Config>(&off).unwrap().sprint_turn_fix);
     }
 
     #[test]

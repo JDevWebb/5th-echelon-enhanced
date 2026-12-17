@@ -173,7 +173,19 @@ pub const OPTIONS: &[NewOption] = &[
         }),
         blocked: |_| None,
     },
+    NewOption {
+        id: "sprint-turn-fix",
+        title: SPRINT_TURN_TITLE,
+        text: SPRINT_TURN_TEXT,
+        recommended: false,
+        setting: Setting::Hook(|c, on| c.sprint_turn_fix = on),
+        blocked: |_| None,
+    },
 ];
+
+pub const SPRINT_TURN_TITLE: &str = "Fix slow Spy turns at high FPS";
+pub const SPRINT_TURN_TEXT: &str = "Above 60 FPS, restores normal turning while moving upright, crouching or sprinting with a keyboard or controller. \
+    Applies to your character in the campaign and co-op, and to Spies in Spies vs Mercs.";
 
 /// Shown for the mouse option while Fusion Fix removes the acceleration itself (here and in
 /// Settings › Game).
@@ -425,6 +437,22 @@ mod tests {
         let mut c = c;
         set(&mut c, true);
         assert!(c.disable_autoclimb);
+    }
+
+    #[test]
+    fn sprint_turn_fix_is_offered_off_and_only_changes_its_own_key() {
+        let option = OPTIONS.iter().find(|o| o.id == "sprint-turn-fix").unwrap();
+        assert_eq!(offered(&[option], Path::new(".")), vec![false]);
+        assert!((option.blocked)(Path::new(".")).is_none());
+        let Setting::Hook(set) = option.setting else { panic!("a uplay.toml key") };
+        let mut c = hooks_config::default();
+        c.disable_autoclimb = true;
+        c.beta.mouse_turn_per_second = true;
+        let before = c.clone();
+        set(&mut c, true);
+        assert!(c.sprint_turn_fix);
+        set(&mut c, false);
+        assert_eq!(c, before);
     }
 
     #[test]

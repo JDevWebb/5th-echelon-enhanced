@@ -84,6 +84,7 @@ pub struct GameView {
     brightness: u8,
     brightness_range: (u8, u8),
     disable_autoclimb: bool,
+    sprint_turn_fix: bool,
     holo_sight_fix: bool,
     quick_drop_emp: bool,
     mouse_turn_per_second: bool,
@@ -239,6 +240,7 @@ pub fn settings(state: tauri::State<Launcher>) -> View {
             brightness: g.cfg.brightness,
             brightness_range: (setup::gamma::MIN_BRIGHTNESS, setup::gamma::MAX_BRIGHTNESS),
             disable_autoclimb: h.disable_autoclimb,
+            sprint_turn_fix: h.sprint_turn_fix,
             holo_sight_fix: h.holo_sight_fix,
             quick_drop_emp: h.quick_drop_emp,
             mouse_turn_per_second: h.mouse_turn_per_second_on(),
@@ -450,6 +452,10 @@ pub fn set(app: tauri::AppHandle, state: tauri::State<Launcher>, key: String, va
         "disable_autoclimb" => {
             let on = b()?;
             game.update(notices, |c| c.hook_config.disable_autoclimb = on);
+        }
+        "sprint_turn_fix" => {
+            let on = b()?;
+            game.update(notices, |c| c.hook_config.sprint_turn_fix = on);
         }
         "holo_sight_fix" => {
             let on = b()?;

@@ -887,6 +887,11 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
     #[cfg(not(feature = "patch-free"))]
     crate::game_data::install(config.holo_sight_fix, config.quick_drop_emp, crate::umd_read_fix::installed());
 
+    #[cfg(not(feature = "patch-free"))]
+    if config.sprint_turn_fix {
+        crate::sprint_turn_fix::install();
+    }
+
     // Beta features (Settings › Beta features), each off unless turned on. Said in the log
     // (and so in the server's diagnostics, as a warning) so a report shows them.
     if !config.beta.is_off() {

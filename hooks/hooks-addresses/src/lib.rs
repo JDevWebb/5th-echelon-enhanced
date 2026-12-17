@@ -29,6 +29,7 @@ pub mod loadout_chooser;
 pub mod mouse_turn;
 pub mod patterns;
 pub mod quick_start;
+pub mod sprint_turn;
 pub mod umd;
 pub mod unreachable;
 
