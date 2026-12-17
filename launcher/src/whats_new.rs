@@ -45,7 +45,7 @@ pub const RELEASES: &[Release] = &[
             },
             Item {
                 title: "Fix slow Spy turns at high FPS",
-                text: "Thanks to Avraham33333, who wrote the fix and reimplemented it in Rust for our client DLL. Above 60 FPS, turning can slow down while you walk, crouch or sprint, with a keyboard or controller. It restores normal turning for your own character in the campaign, on the Paladin, in co-op and for Spies in every Spies vs Mercs mode; mercs keep their usual movement. It's off until you choose: the update asks about it, and Settings › Game changes it any time.",
+                text: "Thanks to Avraham33333, who wrote the fix. Above 60 FPS, turning can slow down while you walk, crouch or sprint, with a keyboard or controller. It restores normal turning for your own character in the campaign, on the Paladin, in co-op and for Spies in every Spies vs Mercs mode; mercs keep their usual movement. It's off until you choose: the update asks about it, and Settings › Game changes it any time.",
                 community: false,
             },
         ],
