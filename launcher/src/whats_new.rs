@@ -43,6 +43,11 @@ pub const RELEASES: &[Release] = &[
                 text: "Mouse turning the same at any frame rate, no camera shake, and a 10-degree wider field of view are now standard game options in Settings › Game. The update asks about them once; mouse turning is recommended, and the other two stay off unless you choose them. Each takes effect the next time the game starts.",
                 community: false,
             },
+            Item {
+                title: "Fix slow Spy turns at high FPS",
+                text: "Thanks to Avraham33333, who wrote the fix and reimplemented it in Rust for our client DLL. Above 60 FPS, turning can slow down while you walk, crouch or sprint, with a keyboard or controller. It restores normal turning for your own character in the campaign, on the Paladin, in co-op and for Spies in every Spies vs Mercs mode; mercs keep their usual movement. It's off until you choose: the update asks about it, and Settings › Game changes it any time.",
+                community: false,
+            },
         ],
         fixed: &[
             Fix {
