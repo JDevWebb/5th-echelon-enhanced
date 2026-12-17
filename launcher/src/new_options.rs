@@ -185,7 +185,7 @@ pub const OPTIONS: &[NewOption] = &[
 
 pub const SPRINT_TURN_TITLE: &str = "Fix slow Spy sprint turns at high FPS";
 pub const SPRINT_TURN_TEXT: &str = "Restores normal sprint turning above 60 FPS with a keyboard or controller. \
-    Applies to your character in the campaign and co-op, and to Spies in Spies vs Mercs. Supports verified Steam and Ubisoft Connect builds for DirectX 9 and 11.";
+    Applies to your character in the campaign and co-op, and to Spies in Spies vs Mercs.";
 
 /// Shown for the mouse option while Fusion Fix removes the acceleration itself (here and in
 /// Settings › Game).
