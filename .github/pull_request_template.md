@@ -14,6 +14,6 @@
 ## Checklist
 
 - [ ] No game files or anything extracted from them
-- [ ] Players or admins will notice this: a line in the next release's notes (`docs/releases/`)
+- [ ] Players or admins will notice this: a line in the next release's notes (`docs/releases/`, [guide](https://github.com/JDevWebb/5th-echelon-enhanced/blob/main/docs/releases/README.md))
 - [ ] New data about players leaves their PC or is kept: said plainly where they see it, and in docs/operations.md's privacy section
 - [ ] `release.toml`'s version left as it is

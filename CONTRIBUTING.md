@@ -68,7 +68,7 @@ The top of `build/build.sh` lists the rest (the admin UI, the proxy test, the lo
 - **Code:** match what's around it. Comments say why, not what, in plain sentences.
 - **Words players read** (the launcher, the overlay, errors, release notes): plain English, short sentences, and say what to do next.
 - **Version numbers:** leave `release.toml` alone. It names the next release with `-dev` and moves only when a release is made.
-- **Release notes:** a change players or server admins will notice gets a line in the next release's notes (`docs/releases/`).
+- **Release notes:** a change players or server admins will notice gets a line in the next release's notes (`docs/releases/`), following the [release notes guide](docs/releases/README.md).
 - **Privacy:** new data about players (logs, locations, anything sent off their PC) needs saying so plainly where players see it, and in the privacy section of [docs/operations.md](docs/operations.md#privacy).
 
 ## Rules this project can't bend
