@@ -728,16 +728,12 @@ impl SettingsPage {
                 .enabled(!running)
                 .sub("Above 60 fps the game turns less for the same mouse movement, so turning feels slow and players cap their frame rate. This scales the mouse's turn by the frame rate, so it turns as it does at 60 fps. Only the mouse: controllers are left as they are. Takes effect the next time the game starts."),
         );
-        r.add(
-            switch("no_camera_shake", "No camera shake", bo(g, "no_camera_shake"))
-                .enabled(!running)
-                .sub("The camera no longer shakes from explosions, hits and the like. Only your view: nothing changes for the other players. Takes effect the next time the game starts."),
-        );
-        r.add(
-            switch("wider_field_of_view", "Wider field of view", bo(g, "wider_field_of_view"))
-                .enabled(!running)
-                .sub("You see 10 degrees more to each side than the game's own view. Only your view: nothing changes for the other players. Takes effect the next time the game starts."),
-        );
+        r.add(switch("no_camera_shake", "No camera shake", bo(g, "no_camera_shake")).enabled(!running).sub(
+            "The camera no longer shakes from explosions, hits and the like. Only your view: nothing changes for the other players. Takes effect the next time the game starts.",
+        ));
+        r.add(switch("wider_field_of_view", "Wider field of view", bo(g, "wider_field_of_view")).enabled(!running).sub(
+            "You see 10 degrees more to each side than the game's own view. Only your view: nothing changes for the other players. Takes effect the next time the game starts.",
+        ));
         r.add_if(running, || note("Close the game to change the mouse turn and camera options."));
         let chat: Vec<(String, String)> = [("all", "Everyone"), ("team", "Team only"), ("off", "Off")]
             .iter()
