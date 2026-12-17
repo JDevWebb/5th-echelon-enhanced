@@ -18,7 +18,7 @@ pub(super) fn spring_dt(dt: f32) -> f32 {
     }
 }
 
-/// Upright and crouched movement use both secondary stages in series. The outer
+/// All three movement types use both secondary stages in series. The outer
 /// stage sees the already-updated inner angle. For a steadily turning input,
 /// each stage trails its target after the update by (1/a - 1) frames, where
 /// a = gain * step². Match their total delay in seconds at 60 Hz:
@@ -124,9 +124,9 @@ mod tests {
 
     #[test]
     fn both_steering_stages_together_preserve_the_sixty_hz_delay() {
-        for (inner, outer) in [(115.0, 115.0), (800.0, 800.0), (450.0, 800.0), (3600.0, 3600.0)] {
+        for (inner, outer) in [(115.0, 115.0), (279.6, 279.6), (800.0, 800.0), (450.0, 800.0), (3600.0, 3600.0)] {
             let delay = |dt: f32, step: f32| dt * (1.0 / (inner * step * step) + 1.0 / (outer * step * step) - 2.0);
-            for fps in [61_u16, 90, 120, 144, 266, 268, 500, 1000] {
+            for fps in [61_u16, 90, 120, 144, 266, 268, 287, 500, 1000] {
                 let dt = 1.0 / f32::from(fps);
                 let step = cascade_dt(dt, inner, outer);
                 assert!((dt..=STEP).contains(&step));

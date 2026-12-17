@@ -146,11 +146,9 @@ unsafe extern "thiscall" fn steering(movement: usize, dt: f32, frame: usize) {
     let timing = cascade.and_then(|owner| {
         let inner = spring_gain(movement, 0x464)?;
         let outer = spring_gain(movement, 0x474)?;
-        let seconds = match owner.gait {
-            player::Gait::Sprint => step,
-            player::Gait::Standing | player::Gait::Crouched => motion::cascade_dt(dt, inner, outer),
-        };
-        Some((owner.gait, seconds))
+        // The secondary path still has two stages during a sprint. The game
+        // blends its result with the primary heading, including during ramp-up.
+        Some((owner.gait, motion::cascade_dt(dt, inner, outer)))
     });
     *((frame + 0x58) as *mut f32) = second(movement, timing.map_or(dt, |(_, seconds)| seconds), frame);
     if let Some((gait, _)) = timing {
@@ -167,7 +165,7 @@ fn report_once(gait: player::Gait) {
     static SEEN: AtomicU8 = AtomicU8::new(0);
     let mask = 1 << (gait as u8);
     if SEEN.load(Relaxed) & mask == 0 && SEEN.fetch_or(mask, Relaxed) & mask == 0 {
-        info!("sprint-turn-fix: applied 60 Hz steering for {gait:?}");
+        info!("sprint-turn-fix: applied 60 Hz steering for {gait:?} (two-stage secondary timing)");
     }
 }
 
