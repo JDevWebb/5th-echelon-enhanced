@@ -82,7 +82,7 @@ const facts = computed(() => {
   ].filter(([n]) => n).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
   out.push(['Last 7 days', trouble.length ? trouble.join(' · ') : 'Nothing went wrong', trouble.length ? 'warn-text' : '']);
   const fair = (d.fair_play || []).filter(r => !r.noise).length;
-  out.push(['Fair play', fair ? `${fair} kind${fair > 1 ? 's' : ''} of note, 30 days` : 'Nothing noted', fair ? 'warn-text' : '']);
+  out.push(['Fair play', fair ? `${fair} kind${fair > 1 ? 's' : ''} of note, 14 days` : 'Nothing noted', fair ? 'warn-text' : '']);
   if (d.network_ban || x.banned_accounts) out.push(['Banned', d.network_ban ? `across the network${d.network_ban.reason ? `: ${d.network_ban.reason}` : ''}` : `${x.banned_accounts} account${x.banned_accounts > 1 ? 's' : ''}`, 'bad-text']);
   if ((d.mutes || []).length) out.push(['Muted', `in ${d.mutes.map(m => m.room).join(', ')}`, 'warn-text']);
   out.push(['Reports they sent', `${(d.reports_sent || []).length}${(d.reports_sent || []).some(r => r.status === 'open') ? `, ${(d.reports_sent || []).filter(r => r.status === 'open').length} open` : ''}`]);

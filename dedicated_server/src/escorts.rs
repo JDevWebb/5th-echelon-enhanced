@@ -12,11 +12,11 @@
 //! 1. **Boarding.** The leader's friend search for the inviting host is answered with the
 //!    private match; the members of the party it hosts are noted then, while they are still in
 //!    it.
-//! 2. **Admission.** A companion noted - a member the match's host has as a friend, neither
-//!    blocking the other - may be added to that match by its host or by itself, for
-//!    [`BOARDING_FOR`], while the leader is in the match and the companion still in its party
-//!    (`GameSessionProtocolServerImpl::escort_admitted`). Anyone else in the party needs the
-//!    host's own invitation.
+//! 2. **Admission.** A companion noted - a member the match's host may invite (friends only
+//!    in "mutual" mode, anyone unblocked in "everyone" mode) - may be added to that match by
+//!    its host or by itself, for [`BOARDING_FOR`], while the leader is in the match and the
+//!    companion still in its party (`GameSessionProtocolServerImpl::escort_admitted`). Anyone
+//!    else in the party needs the host's own invitation.
 //!
 //! 3. **Return.** The game does not take the party back. When the match is dissolved, the
 //!    leader's game leaves its party and hosts a new one, and the members, who saw their party's
@@ -50,8 +50,8 @@ const BACK_WITHIN: Duration = Duration::from_secs(5 * 60);
 struct Boarding {
     /// The private match the leader was invited into.
     room: u32,
-    /// The members of the leader's party when it accepted that may follow it in (the host's
-    /// friends).
+    /// The members of the leader's party when it accepted that may follow it in (those the
+    /// host may invite).
     companions: Vec<u32>,
     /// Everyone in the leader's party then, the leader aside: whose company in a room after the
     /// match is the party's own (`back`).
@@ -92,8 +92,8 @@ impl Escorts {
             ids
         };
         let (companions, party) = (tidy(companions), tidy(party));
-        // Kept while the party had anyone, the host's friends or not: a member who isn't may
-        // still follow its leader in, by its game's own join ([`Escorts::followed`]).
+        // Kept while the party had anyone, admitted or not: a member who isn't may still
+        // follow its leader in, by its game's own join ([`Escorts::followed`]).
         if party.is_empty() {
             if self.by_leader.get(&leader).is_some_and(|b| b.room == room && now.duration_since(b.at) < BOARDING_FOR) {
                 return;
@@ -127,10 +127,9 @@ impl Escorts {
             .map(|(leader, _)| *leader)
     }
 
-    /// `member` came into `room`: if it is a companion of a boarding for it, it is to be asked
-    /// back with its leader.
     /// Whether `member` was in the party of a leader who boarded `room` lately: its game may
-    /// join the private match by following its leader (JoinSession), the host's friend or not.
+    /// join the private match by following its leader (JoinSession), admitted by the host or
+    /// not.
     /// Anyone else's JoinSession into a private match is refused: a match lobby's players
     /// aren't pulled into one (after a lobby migration its new host leads them as a party).
     pub fn followed(&self, room: u32, member: u32, now: Instant) -> bool {
@@ -148,6 +147,8 @@ impl Escorts {
             .collect()
     }
 
+    /// `member` came into `room`: if it is a companion of a boarding for it, it is to be asked
+    /// back with its leader.
     pub fn came(&mut self, room: u32, member: u32, now: Instant) {
         for b in self.by_leader.values_mut() {
             if b.room == room && now.duration_since(b.at) < AWAY_FOR && b.companions.contains(&member) && !b.came.contains(&member) {

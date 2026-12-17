@@ -901,10 +901,10 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
         );
     }
     #[cfg(not(feature = "patch-free"))]
-    if config.beta.mouse_turn_per_second {
+    if config.mouse_turn_per_second_on() {
         crate::mouse_turn_fix::turn_per_second(true);
     } else if cfg!(feature = "test-commands") {
-        // Test clients measure the mouse with the beta off too (mouse_turn_fix's test).
+        // Test clients measure the mouse with the option off too (mouse_turn_fix's test).
         crate::mouse_turn_fix::turn_per_second(false);
     }
     // Host migration, part of every game: a match lobby carries on under a new host, and a
@@ -916,9 +916,9 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
     // unless turned off).
     // The graphics card and driver, in the log (gpu.rs; 0.5.6's AE).
     crate::gpu::log_adapters();
-    // Beta: no camera shake, a wider field of view (camera.rs; 0.5.6's S).
+    // Camera options: no camera shake, a wider field of view (camera.rs; graduated from Beta in 0.5.10).
     #[cfg(not(feature = "patch-free"))]
-    crate::camera::start(config.beta.no_camera_shake, config.beta.wider_field_of_view);
+    crate::camera::start(config.no_camera_shake_on(), config.wider_field_of_view_on());
 
     // With the in-match chat filter and the lines kept for reports (match_chat.rs).
     #[cfg(not(feature = "patch-free"))]
@@ -937,6 +937,10 @@ pub unsafe fn init(config: &Config, addr: &Addresses) {
     // signature and skips them the same way (then this does nothing).
     #[cfg(not(feature = "patch-free"))]
     crate::boot_videos::skip();
+
+    // ExitProcess runs before the loader lock: the closing notice and the router's mapping go
+    // from there (UPLAY_Quit, the old place, is never called by Blacklist).
+    crate::closing::install();
 }
 
 macro_rules! disable_configurable_hook {
@@ -985,4 +989,5 @@ pub unsafe fn deinit(config: &Config) {
     nat::deinit_hooks();
     storm::deinit_hooks(config);
     quazal::deinit_hooks(config);
+    crate::closing::deinit();
 }

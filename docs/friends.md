@@ -24,6 +24,8 @@ Blacklist has one friend list, and it's whatever the Uplay layer hands it. Upstr
 
 The Linux installer sets `mutual`, since a server on a VPS is usually public. Friend requests and blocks work in both modes; in `everyone` mode, friends are simply a shorter list in the overlay.
 
+The table describes direct invites. Two paths through a party member stay narrower, even in `everyone` mode: a party member's invite into that party, and Join through a friend who is in someone else's party, require the party's host to have that member as a friend (see [Joining a friend](#joining-a-friend)). The mode does apply to a party following its leader into an invited private match: the host admits its members who the host may invite, so anyone unblocked in `everyone` mode.
+
 The game only reads its friend list and sends invites. It never calls Uplay's other friend functions (`IsFriend`, `RequestFriendship`, `AddToBlackList`, …), so friends are managed in the overlay rather than the game's menus.
 
 The game reads its friend list once, at the online menu. When a friend is added or removed mid-session, the client tells the game the list changed (Uplay event 10000), and the game reads it again. `PushFriendList = false` in `uplay.toml` turns this off.

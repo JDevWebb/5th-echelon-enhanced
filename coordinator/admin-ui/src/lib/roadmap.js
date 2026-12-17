@@ -6,7 +6,7 @@ export const PROMOTE_LANES = [['requested', 'Requested'], ['next', 'Next'], ['la
 export const AREAS = ['Launcher', 'Overlay', 'Server', 'Admin', 'Network'];
 export const SUGGESTION_STATUSES = [['new', 'New'], ['planned', 'Planned'], ['done', 'Done'], ['declined', 'Declined']];
 /** Statuses offered when editing an item (any other text up to 24 characters works too). */
-export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'In 0.5.7', 'In 0.5.8', 'In 0.5.9', 'In beta', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
+export const STATUS_HINTS = ['In 0.5.0', 'In 0.5.1', 'In 0.5.2', 'In 0.5.3', 'In 0.5.4', 'In 0.5.5', 'In 0.5.6', 'In 0.5.7', 'In 0.5.8', 'In 0.5.9', 'In 0.5.10', 'In beta', 'Researching', 'Building', 'Mocked up', 'Planned', 'Later', 'On hold', 'When data says', 'Requested', 'Done'];
 /** The lanes the project's roadmap fills; Requested is the players' and admins' own. */
 export const PROJECT_LANES = ['shipping', 'next', 'later'];
 
@@ -17,7 +17,7 @@ export const STARTING_RELEASES = { shipping: '0.5.9', next: '0.5.10' };
  * empty roadmap starts from, and what "Update from the project's roadmap" brings one up to.
  * Requested items start hidden from players. */
 export const STARTING_ITEMS = [
-  ['shipping', 'Global matchmaking', 'One matchmaking server for everyone on the community network, so every search finds players from every region, and the game plays through the nearest relay: Falkenstein, Beauharnois, Santiago and Singapore (Silicon Valley and Sydney were retired in 0.5.7).', ['Server', 'Network'], 'In 0.5.0'],
+  ['shipping', 'Global matchmaking', 'One matchmaking server for everyone on the community network, so every search finds players from every region, and the game plays through the nearest relay: Falkenstein, Beauharnois, Santiago, Singapore and Seoul (Silicon Valley and Sydney were retired in 0.5.7).', ['Server', 'Network'], 'In 0.5.0'],
   ['shipping', 'Fair play', 'Bans that hold across the network and for the PC, the game reporting a sped-up clock or changed code, other players\' games noticing impossible movement, Report a player from the overlay, and match recordings for the admins. Report only: people decide.', ['Overlay', 'Server'], 'In 0.5.0'],
   ['shipping', 'Crash and rubberbanding fixes', 'Six crashes in the game\'s own code patched, and the rubberbanding of long sessions in 0.4.6 and 0.4.7 found and fixed.', ['Overlay'], 'In 0.5.0'],
   ['shipping', 'A redesigned launcher', 'One native app for Windows, Linux and the Steam Deck, in a dark or a light look, with a Play button that says whether you\'re ready, and the overlay to match.', ['Launcher', 'Overlay'], 'In 0.5.0'],
@@ -47,10 +47,10 @@ export const STARTING_ITEMS = [
   ['shipping', 'Fair play without 0.5.8\'s noise', 'The weapon check reads only the player\'s own weapons, held health counts only a hit undone, and 0.5.8\'s noisy reports aren\'t counted. Report only.', ['Overlay', 'Server'], 'In 0.5.9'],
   ['shipping', 'Holographic sight fix and quick-drop EMP', 'Two Spies vs Mercs game options, off until chosen: the holographic sight and the red dot swap sight models, and a Classic spy drops their EMP with one press of the whistle key. No game file changes.', ['Launcher', 'Overlay'], 'In 0.5.9'],
   ['next', 'Dedicated servers', 'Spies vs Mercs matches on servers instead of a player\'s PC: no host advantage, no host migration, and every hit refereed by the server. In beta; the other online modes come to it in turn.', ['Server', 'Network'], 'In beta'],
-  ['next', 'Turning speed at high frame rates', 'The view turns slower with the mouse above 60 fps; a fix is in Settings › Beta features, now measuring the frame rate.', ['Launcher'], 'In beta'],
-  ['next', 'Screen shake and field of view', 'Camera shake off and a wider field of view are in Settings › Beta features; they become normal game options once testers say they\'re right.', ['Launcher'], 'In beta'],
+  ['next', 'Turning speed at high frame rates', 'Graduated from Beta for 0.5.10: scales mouse turning by frame rate so it feels the same as 60 fps at any frame rate.', ['Launcher'], 'In 0.5.10'],
+  ['next', 'Screen shake and field of view', 'Graduated from Beta for 0.5.10: options to turn camera shake off and widen the field of view by 10 degrees.', ['Launcher'], 'In 0.5.10'],
   ['next', 'Matchmaking failover', 'Another server takes over matchmaking if the matchmaking server goes down.', ['Network'], 'Planned'],
-  ['later', 'More relays where players are', 'A relay comes, or comes back, where the Sessions page shows enough relayed players far from the four.', ['Network'], 'When data says'],
+  ['later', 'More relays where players are', 'A relay comes, or comes back, where the Sessions page shows enough relayed players far from the five.', ['Network'], 'When data says'],
   ['later', 'Code signing for Windows', 'A signed launcher and DLL, so antivirus programs stop guessing.', ['Release'], 'Later'],
   // Requests quote players: admins only until someone chooses to show them. (0.4.2's two are
   // answered: disconnects by Sessions' endings, chat under Next.)

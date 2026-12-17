@@ -813,7 +813,7 @@ impl Coordinator {
             "network_ban": network_ban.map(|(reason, until, at, by)| json!({ "reason": reason, "until": until, "at": at, "by": by })),
             // Their PC (F10): its ids' kinds, a virtual machine, and what it shares with banned players'.
             "hardware": self.hardware_of(server, id).await?,
-            // What their game's add-on reported (fair_play events, the last 30 days), repeats folded.
+            // What their game's add-on reported (fair_play events, the last 14 days), repeats folded.
             "fair_play": self.fair_play_reports(server, id, now).await?,
             // May play while a maintenance window closes their server (0.5.2).
             "tester": self.is_maintenance_tester(server, id).await?,
@@ -882,7 +882,7 @@ impl Coordinator {
     }
 
     /// The add-on's own fair-play reports for a player (their `fair_play` session events of the
-    /// last 30 days), newest first: the same check with the same finding is one line, with how
+    /// last 14 days, the live session-events window), newest first: the same check with the same finding is one line, with how
     /// many times and when first and last. At most [`FAIR_PLAY_SHOWN`] lines. Each line says how
     /// many of its reports came while the player was in a match with other players
     /// (`with_others`, 0.5.8): cheating alone in co-op hurts no one, in a match with others it
@@ -895,7 +895,7 @@ impl Coordinator {
         )
         .bind(server)
         .bind(id)
-        .bind(now - crate::sessions::KEEP_FOR)
+        .bind(now - crate::archive::LIVE_FOR)
         .fetch_all(&self.pool)
         .await?;
         // The player's time in matches that had someone else in them (a minute either side: the

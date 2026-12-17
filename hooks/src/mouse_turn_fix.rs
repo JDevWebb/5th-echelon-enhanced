@@ -1,6 +1,6 @@
-//! Beta (`[Beta] MouseTurnPerSecond`, the launcher's Settings › Beta features): mouse turning
-//! the same at any frame rate. Above 60 fps the game turns less for the same mouse movement,
-//! so players cap their frame rate.
+//! Game option (`MouseTurnPerSecond`, graduated from Beta in 0.5.10): mouse turning the same
+//! at any frame rate. Above 60 fps the game turns less for the same mouse movement, so players
+//! cap their frame rate.
 //!
 //! What's known (notes: blacklist-re `notes/mouse-turn-fps.md`): every camera mode turns by
 //! `input × speed × dt`, so it takes the look input as a rate per second, and the game caps the
@@ -99,18 +99,18 @@ fn assemble(stub: u32, resume: u32, data: u32, counter: u32) -> Vec<u8> {
 #[allow(clippy::cast_possible_truncation)]
 pub unsafe fn turn_per_second(scale: bool) {
     let Some(image) = crate::game_image() else {
-        warn!("mouse-turn-fix (beta): the game's sections weren't found -> skipped");
+        warn!("mouse-turn-fix: the game's sections weren't found -> skipped");
         return;
     };
     let site = match mouse_turn::locate(&image) {
         Ok(site) => site,
         Err(what) => {
-            warn!("mouse-turn-fix (beta): {what} -> skipped (unknown build?)");
+            warn!("mouse-turn-fix: {what} -> skipped (unknown build?)");
             return;
         }
     };
     let Ok(alloc) = region::alloc(DATA_AT + DATA_LEN, region::Protection::READ_WRITE_EXECUTE) else {
-        warn!("mouse-turn-fix (beta): couldn't allocate the stub -> skipped");
+        warn!("mouse-turn-fix: couldn't allocate the stub -> skipped");
         return;
     };
     let stub = alloc.as_ptr::<u8>().cast_mut();
@@ -137,7 +137,7 @@ pub unsafe fn turn_per_second(scale: bool) {
     let before = site.patch - 3;
     let at_start: [u8; 3] = crate::fusion_fix_first::bytes_at(before);
     crate::fusion_fix_first::apply_after(
-        "mouse-turn-fix (beta)",
+        "mouse-turn-fix",
         crate::fusion_fix_first::will_patch(&hooks_config::fusion_fix::MOUSE_ACCEL_KEYS),
         move || unsafe { crate::fusion_fix_first::bytes_at::<3>(before) } != at_start,
         move || unsafe { jump_to_stub(site, stub, stats) },
@@ -165,7 +165,7 @@ unsafe fn jump_to_stub(site: mouse_turn::Site, stub: usize, stats: Stats) {
     }
     if stats.scale {
         info!(
-            "mouse-turn-fix (beta): the mouse turns as at 60 fps at any frame rate (look routine @ {:#010x}, stub {:#010x})",
+            "mouse-turn-fix: the mouse turns as at 60 fps at any frame rate (look routine @ {:#010x}, stub {:#010x})",
             site.patch, stub as u32
         );
     } else {
@@ -206,13 +206,13 @@ fn sample(stats: Stats) {
             window.add(read_dt(), ran, SAMPLE_EVERY);
             if !said_scaling {
                 said_scaling = true;
-                info!("mouse-turn-fix (beta): scaling the mouse's turn ({} frames so far)", SCALED.load(Ordering::Relaxed));
+                info!("mouse-turn-fix: scaling the mouse's turn ({} frames so far)", SCALED.load(Ordering::Relaxed));
             }
         }
         if std::time::Instant::now() >= next_report {
             next_report += REPORT_EVERY;
             if let Some(line) = window.summary() {
-                info!("mouse-turn-fix (beta): {line}");
+                info!("mouse-turn-fix: {line}");
             }
             window = Window::default();
         }

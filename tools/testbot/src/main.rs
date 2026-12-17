@@ -693,6 +693,12 @@ async fn friends_mutual(ctx: &mut Ctx) -> Result<()> {
         got.as_ref().is_some_and(|(from, requested)| *from == a.name && *requested),
         "the friend's invitation isn't delivered as the requested join: {got:?}"
     );
+    let priv_game = c.create_session(PRIVATE_MATCH).await?;
+    c.add_participants(priv_game, &[], &[c.pid]).await?;
+    ensure!(
+        c.add_participants(priv_game, &[], &[b.pid]).await.is_err(),
+        "in mutual mode the host pulled a stranger into its private match"
+    );
     a.disconnect().await?;
     b.disconnect().await?;
     c.disconnect().await
@@ -2206,12 +2212,14 @@ async fn host_migration_guest(ctx: &mut Ctx) -> Result<()> {
 
 /// Nobody joins a private match uninvited: not by naming themselves twice (private and
 /// public), nor for sharing some other room with the host. The host's own party follows it
-/// in, by adding itself or being added; a stranger can't be pulled in.
+/// in, by adding itself or being added; a blocked player can't be pulled in.
 async fn private_room_join(ctx: &mut Ctx) -> Result<()> {
     let mut host = ctx.player("Host").await?;
     let mut party = ctx.player("Party").await?;
     let mut carried = ctx.player("Party").await?;
     let mut stranger = ctx.player("Stranger").await?;
+    let mut blocked = ctx.player("Blocked").await?;
+    blocked.friend_change("block", &host.name).await?;
     host.register_urls(&["prudp:/address=127.0.0.1;port=3074;sid=15;type=3"]).await?;
     let lobby = host.create_session(LOBBY).await?;
     host.add_participants(lobby, &[host.pid], &[]).await?;
@@ -2236,12 +2244,12 @@ async fn private_room_join(ctx: &mut Ctx) -> Result<()> {
         "a stranger joined a private match uninvited"
     );
     ensure!(
-        host.add_participants(game, &[], &[stranger.pid]).await.is_err(),
-        "the host pulled a stranger into its private match"
+        host.add_participants(game, &[], &[blocked.pid]).await.is_err(),
+        "the host pulled a blocked player into its private match"
     );
     ensure!(
-        stranger.wait_notification(Duration::from_millis(500)).await?.is_none(),
-        "the stranger was nudged into the match"
+        blocked.wait_notification(Duration::from_millis(500)).await?.is_none(),
+        "the blocked player was nudged into the match"
     );
 
     party
@@ -2280,7 +2288,7 @@ async fn private_room_join(ctx: &mut Ctx) -> Result<()> {
         stranger.add_participants(game, &[], &[stranger.pid]).await.is_err(),
         "a stranger joined a private match through the host's party, after the match was made"
     );
-    for p in [host, party, carried, stranger] {
+    for p in [host, party, carried, stranger, blocked] {
         p.disconnect().await?;
     }
     Ok(())
@@ -2430,10 +2438,14 @@ async fn party_escort(ctx: &mut Ctx) -> Result<()> {
         p.join_session(party).await?;
     }
 
-    // Nobody outside the party is let in, before anyone is invited.
+    // Nobody outside the party (or blocked) is let in, before anyone is invited.
     ensure!(
-        host.add_participants(game, &[], &[stray.pid]).await.is_err(),
-        "the host added a stranger to its private match"
+        host.add_participants(game, &[], &[blocker.pid]).await.is_err(),
+        "the host added a blocked player to its private match"
+    );
+    ensure!(
+        stray.add_participants(game, &[], &[stray.pid]).await.is_err(),
+        "a stranger joined the private match before anyone was invited"
     );
     ensure!(
         member.add_participants(game, &[], &[member.pid]).await.is_err(),
@@ -2486,19 +2498,20 @@ async fn party_escort(ctx: &mut Ctx) -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("no 'come in' push for the member that joined itself"))?;
     ensure!(push.ui_type == 7003 && push.ui_param_1 == other.pid && push.ui_param_2 == game, "wrong push: {push:?}");
-    // (ii), (iv) A stranger isn't, either way; nor is the member the host doesn't know, which
-    // needs the host's own invitation.
+    // (ii), (iv) An unblocked party member is admitted in "everyone" mode, and adds itself;
+    // a stranger, an outsider or a blocked member isn't.
+    unknown
+        .add_participants(game, &[], &[unknown.pid])
+        .await
+        .map_err(|e| eyre!("an unblocked party member couldn't join the match after its leader: {e}"))?;
+    let push = unknown
+        .wait_notification(Duration::from_secs(3))
+        .await?
+        .ok_or_else(|| eyre!("no 'come in' push for the unblocked party member"))?;
+    ensure!(push.ui_type == 7003 && push.ui_param_1 == unknown.pid && push.ui_param_2 == game, "wrong push: {push:?}");
     ensure!(
-        host.add_participants(game, &[], &[stray.pid]).await.is_err(),
-        "the host added a stranger to its private match after the party came"
-    );
-    ensure!(
-        unknown.add_participants(game, &[], &[unknown.pid]).await.is_err(),
-        "a party member who isn't the host's friend joined the private match with the party"
-    );
-    ensure!(
-        host.add_participants(game, &[], &[unknown.pid]).await.is_err(),
-        "the host's game took in a party member who isn't its friend"
+        host.add_participants(game, &[], &[blocker.pid]).await.is_err(),
+        "the host added a blocked party member to its private match"
     );
     ensure!(
         blocker.add_participants(game, &[], &[blocker.pid]).await.is_err(),
@@ -2516,7 +2529,7 @@ async fn party_escort(ctx: &mut Ctx) -> Result<()> {
     // (v) The match has all of them.
     let found = leader.search_with_participants(&[host.pid]).await?;
     ensure!(
-        room_in(&found, game) == Some((host.pid, sorted(vec![host.pid, leader.pid, member.pid, other.pid]))),
+        room_in(&found, game) == Some((host.pid, sorted(vec![host.pid, leader.pid, member.pid, other.pid, unknown.pid]))),
         "the match doesn't have the host, the leader and its party in it: {:?}",
         room_in(&found, game)
     );

@@ -414,11 +414,28 @@ pub fn own_weapon_seen(weapon: usize) {
     }
 }
 
+/// The own character's session number changed (from unknown, or a wrong one): weapons remembered
+/// for the old character may be another player's, so forget them. The once-a-match report flag
+/// stays, so a wrong number that already reported can't send another.
+pub fn own_peer_changed() {
+    OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    SWITCHES_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.reset();
+}
+
 /// The own character's weapons seen this match, still alive.
 fn own_weapons() -> Vec<usize> {
     let mut own = OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     own.retain(|w| crate::round_state::alive(*w));
     own.clone()
+}
+
+/// Whether the game itself gives a weapon called `name` unlimited ammo: in Spies vs Mercs both
+/// factions have unlimited sidearm ammunition, and Rookie's `PlayerWeaponSettings` has
+/// unlimited pistol magazines. Such a switch isn't evidence of a cheat; the weapon's other
+/// switches still are.
+fn unlimited_ammo_is_game_rule(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("pistol") || name.contains("crossbow")
 }
 
 /// W2: the switches on the firing components of the own character's weapons: (weapon, its
@@ -442,6 +459,10 @@ fn switches_on(f: &Found) -> Vec<(usize, String, Vec<&'static str>)> {
             }
         }
         let name = crate::round_state::kind_name(weapon).unwrap_or_else(|| String::from("?"));
+        let mut on = on;
+        if unlimited_ammo_is_game_rule(&name) {
+            on.retain(|switch| *switch != "m_bUnlimitedAmmo");
+        }
         out.push((weapon, name, on));
     }
     out
@@ -583,4 +604,26 @@ pub fn test_firing_words() {
         "Weapons: test: {total} live weapons at {offset}; bits on (bit:weapons) {}; values {values:x?}",
         on.join(" ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unlimited_ammo_is_game_rule;
+    use super::OWN_WEAPONS;
+
+    #[test]
+    fn the_games_unlimited_ammo_rule_covers_sidearms() {
+        assert!(unlimited_ammo_is_game_rule("Pistol_Proto"));
+        assert!(unlimited_ammo_is_game_rule("Crossbow_1H"));
+        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_LMG_HKMG4"));
+        assert!(!unlimited_ammo_is_game_rule("ADV_Merc_Assault_HoneyBadger"));
+    }
+
+    #[test]
+    fn a_changed_own_peer_forgets_its_weapons() {
+        super::own_weapon_seen(0x1234);
+        assert!(OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&0x1234));
+        super::own_peer_changed();
+        assert!(OWN_WEAPONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty());
+    }
 }

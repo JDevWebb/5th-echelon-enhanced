@@ -56,7 +56,10 @@ impl<T: RenderEngine> Pipeline<T> {
         mut engine: T,
         mut render_loop: RenderLoop,
     ) -> std::result::Result<Self, (Error, RenderLoop)> {
-        let (width, height) = util::win_size(hwnd);
+        let (width, height) = match util::win_size(hwnd) {
+            Ok(size) => size,
+            Err(e) => return Err((e, render_loop)),
+        };
 
         ctx.io_mut().display_size = [width as f32, height as f32];
 

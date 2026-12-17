@@ -696,22 +696,13 @@ mod tests {
     #[test]
     fn a_logs_betas_are_the_ones_it_started_with() {
         let line = |rest: &str| format!("2026-10-31T01:00:00.000Z  INFO ThreadId(01) hooks::hooks: 796: Beta features on: {rest}; the launcher sends this log");
-        assert_eq!(
-            betas_in_log(&format!("{}\nmore", line("mouse_turn_per_second, made_up"))),
-            ["mouse_turn_per_second"],
-            "only betas there are"
-        );
-        assert_eq!(
-            betas_in_log(&line("mouse_turn_per_second, host_migration")),
-            ["mouse_turn_per_second"],
-            "a 0.5.0 test build's host_migration beta isn't a beta any more"
-        );
+        // No beta features are active once 0.5.10 graduates them; graduated and unknown names
+        // are ignored.
+        assert!(betas_in_log(&format!("{}\nmore", line("mouse_turn_per_second, made_up"))).is_empty());
+        assert!(betas_in_log(&line("no_camera_shake, wider_field_of_view, host_migration")).is_empty());
         assert!(betas_in_log("no betas here").is_empty());
         // Text from elsewhere in the log (a chat line, say) doesn't count.
         assert!(betas_in_log("2026-10-31T01:00:00Z  INFO hooks::chat: 12: Kiwi: Beta features on: mouse_turn_per_second; x").is_empty());
         assert!(betas_in_log("Beta features on: mouse_turn_per_second; x").is_empty());
-        // A log a second run was added to: the later run's.
-        let two = format!("{}\n{}", line("mouse_turn_per_second"), line(""));
-        assert!(betas_in_log(&two).is_empty());
     }
 }

@@ -198,9 +198,10 @@ pub unsafe extern "system" fn window_proc(
             PostQuitMessage(0);
         },
         WM_SIZE => {
-            let (width, height) = hudhook::util::win_size(hwnd);
-            if let Some(tx) = RESIZE.get() {
-                tx.send((width as _, height as _));
+            if let Ok((width, height)) = hudhook::util::win_size(hwnd) {
+                if let Some(tx) = RESIZE.get() {
+                    tx.send((width as _, height as _));
+                }
             }
         },
         _ => {

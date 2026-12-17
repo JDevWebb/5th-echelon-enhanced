@@ -8,14 +8,6 @@ What's being worked on next, roughly in order. Plans change as testing and the g
 
 In beta from 0.5.7: Spies vs Mercs matches on servers instead of a player's PC, with no host advantage, no host migration, and every hit refereed by the server. The other online modes come to the beta in turn; co-op and the campaign stay player-hosted. Ask to join from the launcher's Play screen or **Settings › Beta testing**.
 
-### Turning speed at high frame rates
-
-A beta (**Settings › Beta features**) fixes the view turning slower with the mouse above 60 fps. From 0.5.8 its logs carry the frame rate, to settle whether turning is the same at any rate. If the logs and players say it's right, it becomes a normal game option, chosen once like 0.4.5's.
-
-### Screen shake and field of view
-
-Camera shake off and a wider field of view are beta features too, and become normal game options the same way.
-
 ### Failover for the coordinator
 
 The community coordinator behind Cloudflare, with standby coordinators on the relays ready to take over ([failover](failover.md)), as the matchmaking server has from 0.5.0.
@@ -28,7 +20,7 @@ A signed `launcher.exe` and client DLL, so antivirus programs stop guessing (see
 
 ### More relays
 
-A relay comes, or comes back, where enough players are far from the four (Falkenstein, Beauharnois, Santiago, Singapore).
+A relay comes, or comes back, where enough players are far from the five (Falkenstein, Beauharnois, Santiago, Singapore, Seoul).
 
 ## Cross-region play
 
@@ -65,6 +57,7 @@ The fix, if players ask for it:
 
 ## Done recently
 
+- **0.5.10:** private Co-op invitations from non-friends work on servers open to everyone; a normal game exit now tells the server, so crash views leave out the game's own shutdown; fair play no longer reports 0-byte code changes, other players' names and pistols' and crossbows' unlimited ammo; mouse turning at any frame rate, no camera shake and a wider field of view become standard game options. See the [release notes](releases/v0.5.10.md).
 - **0.5.9:** no more lobbies full with a seat empty (a player whose join never got in stays counted no longer), host migrations that leave out the players the new host dropped, games that reach players at every relay without the launcher's relay pick, and a player who still can't moved to the relay at the first failure; fair play without 0.5.8's noise (the weapon check reads only your own weapons, held health only a hit undone, and 0.5.8's noisy reports not counted); public matches that let nobody in left out of searches; the relays and your ping to each in Settings › Network, overlay pings that say what they are, with an estimated ping to the players in your match; games that just stop recorded as silent ends; two new game options for Spies vs Mercs, off until chosen: a holographic sight fix for mercs and a quick-drop EMP on the whistle key for Classic spies. See the [release notes](releases/v0.5.9.md).
 - **0.5.8:** the game's lost content for every player (the pre-order, DLC and Uplay-reward weapons, suits, skins and missions) and the 75-SP1 pistol back; fair play that knows the public cheat tables and trainers by name, looks for cheat tools beside the game and notices values a trainer holds, and a weapon check that reads the guns themselves (report only); the sonar goggles on AMD graphics under Linux; a launcher that tests its connection at each start and says in plain English why it can't reach the network; signing in through a relay over UDP, going online through a relay that no longer fails at random, and tunnels that are replaced within seconds when they go quiet; joining a friend from the overlay with more than 100 friends; six more of the game's own crashes patched, no more "not responding" while the game waits for the other players, and no more crash on quitting. See the [release notes](releases/v0.5.8.md).
 - **0.5.7:** beta testing from the launcher, with dedicated servers as the first beta; match hours and stones for testers; fair play without the noise (mods, sprinting and nicknames no longer reported); two little-used relays retired. See the [release notes](releases/v0.5.7.md).

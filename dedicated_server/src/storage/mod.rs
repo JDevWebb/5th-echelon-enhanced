@@ -179,12 +179,6 @@ fn attribute_sql(id: u32) -> String {
 /// still a public match: a host who closes the party or makes the match private after the
 /// request keeps the joiner out, a friend too, as a search would.
 fn invite_holds_sql(i: &str) -> String {
-    let blocked = |a: &str, b: &str| {
-        format!(
-            "EXISTS (SELECT 1 FROM relationships b WHERE b.kind = 'block'
-               AND ((b.user_id = {a} AND b.other_id = {b}) OR (b.user_id = {b} AND b.other_id = {a})))"
-        )
-    };
     let announced_invite_only = "EXISTS (SELECT 1 FROM advertised_sessions a WHERE a.session_id = g.id AND a.user_id = g.creator_id AND a.invite_only = 1)";
     let public_match = format!(
         "({kind} = 0
@@ -208,8 +202,45 @@ fn invite_holds_sql(i: &str) -> String {
                          OR EXISTS (SELECT 1 FROM guests gu WHERE gu.game_id = g.id AND gu.user_id = {i}.sender))
                     AND NOT {invitee_blocked})))",
         kind = attribute_sql(113),
-        member_blocked = blocked("g.creator_id", &format!("{i}.sender")),
-        invitee_blocked = blocked("g.creator_id", &format!("{i}.receiver")),
+        member_blocked = block_between_sql("g.creator_id", &format!("{i}.sender")),
+        invitee_blocked = block_between_sql("g.creator_id", &format!("{i}.receiver")),
+    )
+}
+
+/// SQL: whether either `a` or `b` has blocked the other.
+fn block_between_sql(a: &str, b: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM relationships b WHERE b.kind = 'block'
+           AND ((b.user_id = {a} AND b.other_id = {b}) OR (b.user_id = {b} AND b.other_id = {a})))"
+    )
+}
+
+/// SQL: whether game-session invitation `i` (a `game_session_invites` row) still holds: its
+/// session is live and its sender is still the host or a participant; the sender and receiver
+/// haven't blocked each other, and the session's host hasn't blocked either of them (nor been
+/// blocked by them); and in "mutual" mode the sender and receiver are still friends.
+/// Unfriending does not delete the row: if they become friends again before it is answered
+/// or purged, the invitation holds again.
+fn game_session_invite_holds_sql(mode: crate::config::FriendsMode, i: &str) -> String {
+    let friends = match mode {
+        crate::config::FriendsMode::Mutual => format!(
+            " AND ({i}.sender = {i}.receiver
+                  OR EXISTS (SELECT 1 FROM relationships f
+                              WHERE f.user_id = {i}.sender AND f.other_id = {i}.receiver AND f.kind = 'friend'))"
+        ),
+        crate::config::FriendsMode::Everyone => String::new(),
+    };
+    format!(
+        "EXISTS (SELECT 1 FROM game_sessions g
+           WHERE g.id = {i}.session_id AND g.type_id = {i}.session_type AND g.destroyed_at IS NULL
+             AND (g.creator_id = {i}.sender
+                  OR EXISTS (SELECT 1 FROM participants s WHERE s.game_id = g.id AND s.user_id = {i}.sender))
+             AND NOT {sender_blocked}
+             AND NOT {member_blocked}
+             AND NOT {host_blocked}{friends})",
+        sender_blocked = block_between_sql(&format!("{i}.sender"), &format!("{i}.receiver")),
+        member_blocked = block_between_sql("g.creator_id", &format!("{i}.sender")),
+        host_blocked = block_between_sql("g.creator_id", &format!("{i}.receiver")),
     )
 }
 
@@ -1809,43 +1840,55 @@ impl Storage {
         Ok(())
     }
 
-    /// Lists pending invitations addressed to `user_id`.
+    /// Lists pending invitations addressed to `user_id` that still hold.
     pub fn list_game_session_invites_received(&self, user_id: u32, session_type: u32, offset: u32, size: u32) -> Result<Vec<GameSessionInvite>> {
-        self.list_game_session_invites("receiver", user_id, session_type, offset, size)
+        self.list_game_session_invites("receiver", user_id, session_type, offset, size, true)
     }
 
     /// Lists pending invitations sent by `user_id`.
     pub fn list_game_session_invites_sent(&self, user_id: u32, session_type: u32, offset: u32, size: u32) -> Result<Vec<GameSessionInvite>> {
-        self.list_game_session_invites("sender", user_id, session_type, offset, size)
+        self.list_game_session_invites("sender", user_id, session_type, offset, size, false)
     }
 
-    /// Shared body of the two listings above; `column` selects the direction.
+    /// Shared body of the two listings above; `column` selects the direction, and `held`
+    /// applies [`game_session_invite_holds_sql`] (received lists do; sent lists show them all).
     ///
     /// `created_at` goes out in the packed date format Quazal puts on the wire ([`packed_date`]).
-    fn list_game_session_invites(&self, column: &str, user_id: u32, session_type: u32, offset: u32, size: u32) -> Result<Vec<GameSessionInvite>> {
+    fn list_game_session_invites(&self, column: &str, user_id: u32, session_type: u32, offset: u32, size: u32, held: bool) -> Result<Vec<GameSessionInvite>> {
         // `column` is never user input - it is one of the two literals above.
+        let holds = if held {
+            format!(" AND {}", game_session_invite_holds_sql(crate::friends_policy::mode(), "i"))
+        } else {
+            String::new()
+        };
         let sql = format!(
             r"SELECT
-                    session_type,
-                    session_id,
-                    sender,
-                    receiver,
-                    message,
+                    i.session_type,
+                    i.session_id,
+                    i.sender,
+                    i.receiver,
+                    i.message,
                     {created_at} AS created_at
-                FROM game_session_invites
-                WHERE {column} = ? AND session_type = ?
-                ORDER BY id
+                FROM game_session_invites i
+                WHERE i.{column} = ? AND i.session_type = ?{holds}
+                ORDER BY i.id
                 LIMIT ? OFFSET ?",
-            created_at = packed_date("created_at")
+            created_at = packed_date("i.created_at")
         );
         // A size of 0 means "no limit" on the wire; SQLite spells that -1.
         let limit = if size == 0 { -1i64 } else { i64::from(size) };
         Ok(run(sqlx::query_as(&sql).bind(user_id).bind(session_type).bind(limit).bind(offset).fetch_all(&self.pool))??)
     }
 
-    /// Counts pending invitations in one direction; `column` is `receiver` or `sender`.
-    fn count_game_session_invites(&self, column: &str, user_id: u32, session_type: u32) -> Result<u32> {
-        let sql = format!("SELECT COUNT(*) FROM game_session_invites WHERE {column} = ? AND session_type = ?");
+    /// Counts pending invitations in one direction; `column` is `receiver` or `sender`, and
+    /// `held` applies the same holds check as the received listing.
+    fn count_game_session_invites(&self, column: &str, user_id: u32, session_type: u32, held: bool) -> Result<u32> {
+        let holds = if held {
+            format!(" AND {}", game_session_invite_holds_sql(crate::friends_policy::mode(), "i"))
+        } else {
+            String::new()
+        };
+        let sql = format!("SELECT COUNT(*) FROM game_session_invites i WHERE i.{column} = ? AND i.session_type = ?{holds}");
         let (count,): (i64,) = run(sqlx::query_as(&sql).bind(user_id).bind(session_type).fetch_one(&self.pool))??;
         #[allow(clippy::cast_possible_truncation)]
         #[allow(clippy::cast_sign_loss)]
@@ -1853,11 +1896,11 @@ impl Storage {
     }
 
     pub fn count_game_session_invites_received(&self, user_id: u32, session_type: u32) -> Result<u32> {
-        self.count_game_session_invites("receiver", user_id, session_type)
+        self.count_game_session_invites("receiver", user_id, session_type, true)
     }
 
     pub fn count_game_session_invites_sent(&self, user_id: u32, session_type: u32) -> Result<u32> {
-        self.count_game_session_invites("sender", user_id, session_type)
+        self.count_game_session_invites("sender", user_id, session_type, false)
     }
 
     /// Removes a pending invitation once it has been accepted, declined or withdrawn.
@@ -2257,7 +2300,7 @@ impl Storage {
     /// they're in a live session together, `receiver` hosts one anyone may join (matchmaking
     /// reaches the host before its join does), one is on their way into a public one the other
     /// is in ([`crate::pending_joins`]: the match's players reach a newcomer before its join
-    /// does), or one invited the other (unanswered).
+    /// does), or one has a still-holding invitation for the other (unanswered).
     pub fn may_relay(&self, sender: &str, receiver: &str) -> Result<bool> {
         let ids: Vec<(u32, String)> = run(sqlx::query_as("SELECT id, name_key FROM users WHERE name_key IN (?, ?)")
             .bind(sender.to_lowercase())
@@ -2271,11 +2314,17 @@ impl Storage {
             return Ok(true);
         }
 
-        let n: i64 = run(sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM invites WHERE ((sender = ?1 AND receiver = ?2) OR (sender = ?2 AND receiver = ?1))
-                       AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP)
-                  + (SELECT COUNT(*) FROM game_session_invites WHERE (sender = ?1 AND receiver = ?2) OR (sender = ?2 AND receiver = ?1))",
-        )
+        let n: i64 = run(sqlx::query_scalar(&format!(
+            "SELECT (SELECT COUNT(*) FROM invites i
+                       WHERE ((i.sender = ?1 AND i.receiver = ?2) OR (i.sender = ?2 AND i.receiver = ?1))
+                         AND i.consumed_at IS NULL AND i.expires_at > CURRENT_TIMESTAMP
+                         AND {})
+                  + (SELECT COUNT(*) FROM game_session_invites i
+                       WHERE ((i.sender = ?1 AND i.receiver = ?2) OR (i.sender = ?2 AND i.receiver = ?1))
+                         AND {})",
+            invite_holds_sql("i"),
+            game_session_invite_holds_sql(crate::friends_policy::mode(), "i"),
+        ))
         .bind(a)
         .bind(b)
         .fetch_one(&self.pool))??;
@@ -2462,8 +2511,9 @@ impl Storage {
     pub fn is_invited(&self, user_id: u32, session_id: u32) -> Result<bool> {
         let n: i64 = run(sqlx::query_scalar(&format!(
             "SELECT (SELECT COUNT(*) FROM invites WHERE receiver = ? AND session_id = ? AND consumed_at IS NULL AND expires_at > CURRENT_TIMESTAMP AND {})
-                  + (SELECT COUNT(*) FROM game_session_invites WHERE receiver = ? AND session_id = ?)",
-            invite_holds_sql("invites")
+                  + (SELECT COUNT(*) FROM game_session_invites i WHERE i.receiver = ? AND i.session_id = ? AND {})",
+            invite_holds_sql("invites"),
+            game_session_invite_holds_sql(crate::friends_policy::mode(), "i"),
         ))
         .bind(user_id)
         .bind(session_id)
@@ -2482,6 +2532,23 @@ impl Storage {
                 .bind(receiver)
                 .fetch_one(&self.pool),
         )??;
+        Ok(n > 0)
+    }
+
+    /// Whether `sender` has a pending game-session invitation for `receiver` into `session_id`
+    /// that still holds in `mode` ([`game_session_invite_holds_sql`]).
+    pub fn game_session_invite_holds(&self, mode: crate::config::FriendsMode, session_type: u32, session_id: u32, sender: u32, receiver: u32) -> Result<bool> {
+        let n: i64 = run(sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM game_session_invites i
+             WHERE i.session_type = ? AND i.session_id = ? AND i.sender = ? AND i.receiver = ?
+               AND {}",
+            game_session_invite_holds_sql(mode, "i")
+        ))
+        .bind(session_type)
+        .bind(session_id)
+        .bind(sender)
+        .bind(receiver)
+        .fetch_one(&self.pool))??;
         Ok(n > 0)
     }
 
@@ -3387,6 +3454,83 @@ pub(crate) mod tests {
         let private = storage.create_game_session(guest, 1, "113 => 0;3 => 0;4 => 2".into()).unwrap();
         storage.add_participants(1, private, vec![], vec![guest]).unwrap();
         assert!(storage.public_session_members(guest).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The relay only trusts an invitation that still holds. A host blocking the member who
+    /// sent it ends that member's invitations; so do a host blocking the receiver and the
+    /// sender leaving the room. A party member's API invitation also needs the host's
+    /// friendship.
+    #[test]
+    fn the_relay_counts_only_invitations_that_still_hold() {
+        let (storage, dir) = temp_storage("relay-invite-holds");
+        let [h1, s1, r1, h2, s2, r2, h3, s3, r3, h4, s4, r4] = [
+            8_912_001, 8_912_002, 8_912_003, 8_912_004, 8_912_005, 8_912_006, 8_912_007, 8_912_008, 8_912_009, 8_912_010, 8_912_011, 8_912_012,
+        ];
+        for (id, name) in [
+            (h1, "RelayH1"),
+            (s1, "RelayS1"),
+            (r1, "RelayR1"),
+            (h2, "RelayH2"),
+            (s2, "RelayS2"),
+            (r2, "RelayR2"),
+            (h3, "RelayH3"),
+            (s3, "RelayS3"),
+            (r3, "RelayR3"),
+            (h4, "RelayH4"),
+            (s4, "RelayS4"),
+            (r4, "RelayR4"),
+        ] {
+            insert_user_with_id(&storage, id, name);
+        }
+        let party = |host: u32, sender: u32| {
+            let room = storage.create_game_session(host, 1, "113 => 1;3 => 8;4 => 0".into()).unwrap();
+            storage.add_participants(1, room, vec![], vec![host, sender]).unwrap();
+            room
+        };
+        let everyone = crate::config::FriendsMode::Everyone;
+
+        // The host blocks the member who sent the invitation.
+        let game = party(h1, s1);
+        storage.add_game_session_invites(1, game, s1, &[r1], "").unwrap();
+        assert!(storage.game_session_invite_holds(everyone, 1, game, s1, r1).unwrap());
+        assert!(storage.is_invited(r1, game).unwrap());
+        assert!(storage.may_relay("RelayS1", "RelayR1").unwrap());
+        run(storage.block(h1, s1)).unwrap().unwrap().unwrap();
+        assert!(
+            storage.game_session_invite_exists(game, s1, r1).unwrap(),
+            "the block pair isn't the invitation pair: the row stays, but no longer holds"
+        );
+        assert!(!storage.game_session_invite_holds(everyone, 1, game, s1, r1).unwrap(), "the host blocked the sender");
+        assert!(!storage.is_invited(r1, game).unwrap());
+        assert!(!storage.may_relay("RelayS1", "RelayR1").unwrap());
+
+        // The host blocks the receiver.
+        let game = party(h2, s2);
+        storage.add_game_session_invites(1, game, s2, &[r2], "").unwrap();
+        assert!(storage.may_relay("RelayS2", "RelayR2").unwrap());
+        run(storage.block(h2, r2)).unwrap().unwrap().unwrap();
+        assert!(storage.game_session_invite_exists(game, s2, r2).unwrap());
+        assert!(!storage.game_session_invite_holds(everyone, 1, game, s2, r2).unwrap(), "the host blocked the receiver");
+        assert!(!storage.may_relay("RelayS2", "RelayR2").unwrap());
+
+        // The sender leaves the room.
+        let game = party(h3, s3);
+        storage.add_game_session_invites(1, game, s3, &[r3], "").unwrap();
+        assert!(storage.may_relay("RelayS3", "RelayR3").unwrap());
+        storage.leave_game_session(s3, game).unwrap();
+        assert!(!storage.game_session_invite_holds(everyone, 1, game, s3, r3).unwrap(), "the sender left the room");
+        assert!(!storage.may_relay("RelayS3", "RelayR3").unwrap());
+
+        // A party member's API invitation holds while the host has the member as a friend.
+        let game = party(h4, s4);
+        run(storage.make_friends(h4, s4)).unwrap().unwrap();
+        run(storage.add_invite_async(s4, r4, Some(1), Some(game))).unwrap().unwrap();
+        assert!(storage.is_invited(r4, game).unwrap());
+        assert!(storage.may_relay("RelayS4", "RelayR4").unwrap());
+        run(storage.remove_friend(h4, s4)).unwrap().unwrap();
+        assert!(!storage.is_invited(r4, game).unwrap());
+        assert!(!storage.may_relay("RelayS4", "RelayR4").unwrap(), "the host no longer has the member as a friend");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

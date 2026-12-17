@@ -1036,6 +1036,7 @@ pub fn start() {
                     if state == "none" {
                         crate::match_chat::match_left();
                         crate::recording::match_left();
+                        crate::pawns::match_left();
                     }
                 }
                 // Nothing to say before the first match, nor of no match after a joinable one.

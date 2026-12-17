@@ -73,6 +73,8 @@ static PANEL_REFRESH: Duration = Duration::from_secs(5);
 static ESC_STOPPED: AtomicBool = AtomicBool::new(false);
 /// The game lost focus (`WM_ACTIVATEAPP`) since the last frame: an open panel closes.
 static FOCUS_LOST: AtomicBool = AtomicBool::new(false);
+/// A panic caught in the render callback has been logged (the rest of that frame is skipped).
+static RENDER_PANIC_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The screen height the sizes below are designed for.
 const DESIGN_HEIGHT: f32 = 1080.0;
@@ -3462,52 +3464,59 @@ impl ImguiRenderLoop for MyRenderLoop {
     }
 
     fn render(&mut self, ui: &mut imgui::Ui) {
-        // A frame: the freeze watch's sign the game is alive.
-        crate::crash::frame();
-        #[cfg(all(feature = "test-commands", not(feature = "patch-free")))]
-        crate::mouse_turn_fix::test::frame();
-        self.poll_keys();
-        if self.ui_state == UiState::Show {
-            self.pad_actions();
-        }
-        crate::overlay_input::set_open(self.ui_state == UiState::Show);
-        self.poll_invites();
-        self.poll_relogin();
-        self.poll_beta();
-        self.data = community::snapshot();
-        // What chat's panel shows is seen; read again while it's open.
-        let chat_shown = (self.ui_state == UiState::Show && self.tab == Tab::Chat).then(|| (self.chat_room, self.chat_with.clone().unwrap_or_default()));
-        chat::showing(chat_shown);
-        if self.ui_state == UiState::Show {
-            self.chat = chat::view();
-        }
+        let rendered = crate::catch_panic(|| {
+            // A frame: the freeze watch's sign the game is alive.
+            crate::crash::frame();
+            #[cfg(all(feature = "test-commands", not(feature = "patch-free")))]
+            crate::mouse_turn_fix::test::frame();
+            self.poll_keys();
+            if self.ui_state == UiState::Show {
+                self.pad_actions();
+            }
+            crate::overlay_input::set_open(self.ui_state == UiState::Show);
+            self.poll_invites();
+            self.poll_relogin();
+            self.poll_beta();
+            self.data = community::snapshot();
+            // What chat's panel shows is seen; read again while it's open.
+            let chat_shown = (self.ui_state == UiState::Show && self.tab == Tab::Chat).then(|| (self.chat_room, self.chat_with.clone().unwrap_or_default()));
+            chat::showing(chat_shown);
+            if self.ui_state == UiState::Show {
+                self.chat = chat::view();
+            }
 
-        if self.ui_state == UiState::Show {
-            if self.last_refresh.elapsed() >= PANEL_REFRESH {
-                community::refresh();
-                self.last_refresh = Instant::now();
+            if self.ui_state == UiState::Show {
+                if self.last_refresh.elapsed() >= PANEL_REFRESH {
+                    community::refresh();
+                    self.last_refresh = Instant::now();
+                }
+                self.show_panel(ui);
+                if hooks_config::get().is_some_and(|c| c.overlay_debug) {
+                    self.show_debug(ui);
+                }
+                // SAFETY: a query of imgui's state, inside the frame.
+                self.popup_was_open = unsafe { imgui::sys::igIsPopupOpen(std::ptr::null(), imgui::sys::ImGuiPopupFlags_AnyPopupId as i32) };
+                self.text_was_active = ui.io().want_text_input;
+            } else {
+                self.popup_was_open = false;
+                self.text_was_active = false;
             }
-            self.show_panel(ui);
-            if hooks_config::get().is_some_and(|c| c.overlay_debug) {
-                self.show_debug(ui);
+            self.show_error_banner(ui);
+            self.show_invite_toast(ui);
+            self.show_chat_toast(ui);
+            self.show_maintenance(ui);
+            self.start_initial_info();
+            self.show_initial_info(ui);
+            self.show_problem(ui);
+            self.show_notice(ui);
+            self.show_navigating(ui);
+            self.show_rating_toast(ui);
+        });
+        if let Err(panic) = rendered {
+            if !RENDER_PANIC_SAID.swap(true, Ordering::Relaxed) {
+                tracing::error!("Overlay: the render callback panicked; skipped the rest of the frame: {panic}");
             }
-            // SAFETY: a query of imgui's state, inside the frame.
-            self.popup_was_open = unsafe { imgui::sys::igIsPopupOpen(std::ptr::null(), imgui::sys::ImGuiPopupFlags_AnyPopupId as i32) };
-            self.text_was_active = ui.io().want_text_input;
-        } else {
-            self.popup_was_open = false;
-            self.text_was_active = false;
         }
-        self.show_error_banner(ui);
-        self.show_invite_toast(ui);
-        self.show_chat_toast(ui);
-        self.show_maintenance(ui);
-        self.start_initial_info();
-        self.show_initial_info(ui);
-        self.show_problem(ui);
-        self.show_notice(ui);
-        self.show_navigating(ui);
-        self.show_rating_toast(ui);
     }
 
     fn message_filter(&self, _io: &imgui::Io) -> hudhook::MessageFilter {

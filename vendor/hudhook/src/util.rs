@@ -175,11 +175,12 @@ pub fn print_dxgi_debug_messages() {
 }
 
 /// Helper that returns width and height of a given
-/// [`windows::Win32::Foundation::HWND`].
-pub fn win_size(hwnd: HWND) -> (i32, i32) {
+/// [`windows::Win32::Foundation::HWND`]. A window that has already gone (an invalid handle)
+/// is an error, not a panic.
+pub fn win_size(hwnd: HWND) -> windows::core::Result<(i32, i32)> {
     let mut rect = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut rect).unwrap() };
-    (rect.right - rect.left, rect.bottom - rect.top)
+    unsafe { GetClientRect(hwnd, &mut rect)? };
+    Ok((rect.right - rect.left, rect.bottom - rect.top))
 }
 
 /// Returns the path of the current module.

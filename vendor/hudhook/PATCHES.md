@@ -33,5 +33,9 @@ copy):
 `src/renderer/pipeline.rs`:
 - A window with no size (minimised) skips the frame and returns `Ok`, where upstream failed it
   with two logged errors each frame, thousands a second.
+- `util::win_size` returns the `GetClientRect` error instead of panicking on an invalid window
+  handle (the game closed for `4thE_Midnight` and `omar`), and `Pipeline::new` returns it as its
+  usual `(Error, RenderLoop)` instead of terminating the game. The test harness handles the
+  error as a missed resize.
 
 Remove this folder and the patch entry once an upstream release has all of these.

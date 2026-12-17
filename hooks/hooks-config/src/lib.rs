@@ -317,39 +317,30 @@ pub enum QuickStartLobby {
 /// still being tried out, each off unless the player turns it on. While any is on, the launcher
 /// sends the game's whole log to the server's admins each time the game closes (the player is
 /// told so where they turn them on), so what a beta does can be seen in real games.
+///
+/// The 0.4.6–0.5.9 betas (`MouseTurnPerSecond`, `NoCameraShake`, `WiderFieldOfView`) graduated
+/// to standard game options on `Config` in 0.5.10; their legacy `[Beta]` keys still deserialize
+/// so existing configs keep working until saved, and are not written back.
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Beta {
-    /// Mouse turning the same at any frame rate: the game turns less for the same mouse
-    /// movement above 60 fps (`hooks::mouse_turn_fix`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     pub mouse_turn_per_second: bool,
-    /// No camera shake: the camera's own shakes (explosions, hits, sprinting) off
-    /// (`hooks::camera`, 0.5.6's S).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     pub no_camera_shake: bool,
-    /// A wider field of view: 10 degrees more than the game's (`hooks::camera`, 0.5.6's S).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing)]
     pub wider_field_of_view: bool,
 }
 
 impl Beta {
     /// Every beta feature's name, as reports and logs use them (and the launcher, in this
     /// order).
-    pub const NAMES: [&'static str; 3] = ["mouse_turn_per_second", "no_camera_shake", "wider_field_of_view"];
+    pub const NAMES: [&'static str; 0] = [];
 
     /// The beta features on, by the names reports and logs use.
     #[must_use]
     pub fn on(&self) -> Vec<&'static str> {
-        [
-            (self.mouse_turn_per_second, "mouse_turn_per_second"),
-            (self.no_camera_shake, "no_camera_shake"),
-            (self.wider_field_of_view, "wider_field_of_view"),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, name)| name)
-        .collect()
+        Vec::new()
     }
 
     #[must_use]
@@ -491,6 +482,18 @@ pub struct Config {
     /// key, as well as the game's double tap. Off by default. See `hooks::game_data`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quick_drop_emp: bool,
+    /// Opt-in: mouse turning the same at any frame rate above 60 fps (`hooks::mouse_turn_fix`,
+    /// graduated from Beta in 0.5.10). Off until chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mouse_turn_per_second: bool,
+    /// Opt-in: turn camera shakes (explosions, hits, sprinting) off (`hooks::camera`, graduated
+    /// from Beta in 0.5.10). Off until chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_camera_shake: bool,
+    /// Opt-in: widen the camera's field of view by 10 degrees (`hooks::camera`, graduated from
+    /// Beta in 0.5.10). Off until chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wider_field_of_view: bool,
     /// Turns off the fixes for the game's own crashes and hangs (hooks' `scheme_pool_fix`, `particle_fix`, `storm_fix`,
     /// `voice_device_fix`, `tagging_device_fix`, `perception_fix`, `gear_list_fix`, `disruption_fix`, `umd_read_fix`, `load_order_fix`, `migration_fix`), which are on otherwise. Not shown in the launcher: for ruling them out when something goes wrong.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -766,6 +769,16 @@ impl Config {
     }
     pub fn net_capture_on(&self) -> bool {
         self.net_capture || self.on_community_network()
+    }
+    /// Whether the graduated 0.5.10 game options are enabled (including legacy `[Beta]` keys).
+    pub fn mouse_turn_per_second_on(&self) -> bool {
+        self.mouse_turn_per_second || self.beta.mouse_turn_per_second
+    }
+    pub fn no_camera_shake_on(&self) -> bool {
+        self.no_camera_shake || self.beta.no_camera_shake
+    }
+    pub fn wider_field_of_view_on(&self) -> bool {
+        self.wider_field_of_view || self.beta.wider_field_of_view
     }
 }
 
@@ -1840,22 +1853,28 @@ mod tests {
     fn beta_features_are_off_and_unwritten_unless_turned_on() {
         let mut cfg = super::default();
         assert!(cfg.beta.is_off());
-        assert!(!toml::to_string(&cfg).unwrap().contains("Beta"), "nothing written while off");
-        cfg.beta.mouse_turn_per_second = true;
+        assert!(!cfg.mouse_turn_per_second_on() && !cfg.no_camera_shake_on() && !cfg.wider_field_of_view_on());
+        let base = toml::to_string(&cfg).unwrap();
+        assert!(!base.contains("Beta"), "nothing written while off");
+
+        cfg.mouse_turn_per_second = true;
+        cfg.no_camera_shake = true;
+        cfg.wider_field_of_view = true;
         let written = toml::to_string(&cfg).unwrap();
-        assert!(written.contains("[Beta]") && written.contains("MouseTurnPerSecond = true"), "{written}");
+        assert!(
+            written.contains("MouseTurnPerSecond = true") && written.contains("NoCameraShake = true") && written.contains("WiderFieldOfView = true"),
+            "{written}"
+        );
         let back: Config = toml::from_str(&written).unwrap();
-        assert_eq!(back.beta.on(), ["mouse_turn_per_second"]);
-        let every = Beta {
-            mouse_turn_per_second: true,
-            no_camera_shake: true,
-            wider_field_of_view: true,
-        };
-        assert_eq!(every.on(), Beta::NAMES, "every beta has its name, in order");
-        // As a player would write it by hand.
-        let by_hand = format!("{}\n[Beta]\nMouseTurnPerSecond = true\n", toml::to_string(&super::default()).unwrap());
-        let back: Config = toml::from_str(&by_hand).unwrap();
-        assert!(back.beta.mouse_turn_per_second);
+        assert!(back.mouse_turn_per_second_on() && back.no_camera_shake_on() && back.wider_field_of_view_on());
+        assert!(back.beta.is_off());
+
+        // Legacy `[Beta]` keys still enable the graduated options on read, and drop `[Beta]` on save.
+        let legacy = format!("{base}\n[Beta]\nMouseTurnPerSecond = true\nNoCameraShake = true\nWiderFieldOfView = true\n");
+        let back: Config = toml::from_str(&legacy).unwrap();
+        assert!(back.mouse_turn_per_second_on() && back.no_camera_shake_on() && back.wider_field_of_view_on());
+        assert!(back.beta.is_off());
+        assert!(!toml::to_string(&back).unwrap().contains("[Beta]"));
     }
 
     /// Host migration is part of every game, not a setting (the user, 2026-11-06): the keys that

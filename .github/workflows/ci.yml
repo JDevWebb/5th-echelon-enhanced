@@ -63,7 +63,7 @@ jobs:
         run: |
           shellcheck -S warning scripts/install-server.sh scripts/harden-host.sh scripts/bots.sh \
             scripts/federation-test.sh scripts/relay-test.sh scripts/proxy-test.sh scripts/ops-test.sh scripts/beta-test.sh \
-            scripts/release.sh scripts/sign-release.sh build/build.sh
+            scripts/release.sh scripts/next-dev.sh scripts/sign-release.sh build/build.sh
       - name: Servers sharing friends, a relay elsewhere, a server behind a proxy, what the installer runs as root, and a beta end to end
         run: |
           cargo build --locked -p coordinator

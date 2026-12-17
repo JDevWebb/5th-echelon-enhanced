@@ -141,6 +141,39 @@ pub const OPTIONS: &[NewOption] = &[
         blocked: |_| None,
     },
     NewOption {
+        id: "mouse-turn-per-second",
+        title: "Mouse turning the same at any frame rate",
+        text: "Above 60 fps the game turns less for the same mouse movement, so turning feels slow and players cap their frame rate. This scales the mouse's turn by the frame rate, so it turns as it does at 60 fps. Only the mouse: controllers are left as they are.",
+        recommended: true,
+        setting: Setting::Hook(|c, on| {
+            c.mouse_turn_per_second = on;
+            c.beta.mouse_turn_per_second = false;
+        }),
+        blocked: |_| None,
+    },
+    NewOption {
+        id: "no-camera-shake",
+        title: "No camera shake",
+        text: "The camera no longer shakes from explosions, hits and the like. Only your view: nothing changes for the other players.",
+        recommended: false,
+        setting: Setting::Hook(|c, on| {
+            c.no_camera_shake = on;
+            c.beta.no_camera_shake = false;
+        }),
+        blocked: |_| None,
+    },
+    NewOption {
+        id: "wider-field-of-view",
+        title: "Wider field of view",
+        text: "You see 10 degrees more to each side than the game's own view. Only your view: nothing changes for the other players.",
+        recommended: false,
+        setting: Setting::Hook(|c, on| {
+            c.wider_field_of_view = on;
+            c.beta.wider_field_of_view = false;
+        }),
+        blocked: |_| None,
+    },
+    NewOption {
         id: "sprint-turn-fix",
         title: SPRINT_TURN_TITLE,
         text: SPRINT_TURN_TEXT,
@@ -434,5 +467,25 @@ mod tests {
             set(&mut c, true);
         }
         assert!(c.holo_sight_fix && c.quick_drop_emp);
+    }
+
+    #[test]
+    fn the_graduated_view_and_mouse_turn_options_set_their_keys_and_clear_legacy_beta() {
+        let options: Vec<&NewOption> = OPTIONS
+            .iter()
+            .filter(|o| matches!(o.id, "mouse-turn-per-second" | "no-camera-shake" | "wider-field-of-view"))
+            .collect();
+        assert_eq!(options.len(), 3);
+        assert_eq!(offered(&options, Path::new(".")), vec![true, false, false]);
+        let mut c = hooks_config::default();
+        c.beta.mouse_turn_per_second = true;
+        c.beta.no_camera_shake = true;
+        c.beta.wider_field_of_view = true;
+        for option in &options {
+            let Setting::Hook(set) = option.setting else { panic!("a uplay.toml key") };
+            set(&mut c, true);
+        }
+        assert!(c.mouse_turn_per_second && c.no_camera_shake && c.wider_field_of_view);
+        assert!(!c.beta.mouse_turn_per_second && !c.beta.no_camera_shake && !c.beta.wider_field_of_view);
     }
 }

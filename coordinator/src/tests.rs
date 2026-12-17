@@ -8232,3 +8232,10 @@ async fn a_players_timeline_marks_noise_for_both_noise_kinds() {
     assert!(noise_of(old_weapon).as_str().is_some_and(|s| s.contains("another character's gun")), "{v}");
     assert!(noise_of(real_weapon).is_null(), "{v}");
 }
+
+#[tokio::test]
+async fn the_crashes_page_looks_back_only_the_live_window() {
+    let t = start("crashes-window").await;
+    let v = t.c.crashes_view(30).await.unwrap();
+    assert_eq!(v["days"], 14);
+}

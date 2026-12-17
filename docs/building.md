@@ -49,6 +49,11 @@ By hand, the same steps are:
    ```sh
    scripts/sign-release.sh v0.4.1
    ```
+4. Move `main` on to the next `-dev` version (e.g. `0.4.2-dev`); `release.sh` does this itself, but after signing and publishing by hand (say the workflow failed the first time) run:
+   ```sh
+   scripts/next-dev.sh
+   ```
+   It sets `release.toml`, commits and pushes `main`; it refuses unless `main` is clean and the release is published, not a draft.
 
 The release workflow:
 - builds every download on Windows and Linux runners, and adds the Linux installer (`scripts/install-server.sh` at the tag), so the release's signature covers it too;

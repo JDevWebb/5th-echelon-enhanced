@@ -1,8 +1,8 @@
-//! Two beta features of the view (0.5.6's S, Montague's suggestions): no camera shake, and a
-//! wider field of view. Both are the live camera's own properties (echelon.u's `ECamera`:
-//! `m_playCameraShakes`, `m_fFreeFOVOffset`), found by name in the engine's tables as round_state
-//! finds the match manager, and set again every [`EVERY`] (the camera is made anew with each
-//! map). Only this player's view changes; nothing is sent to anyone.
+//! Two view options (`NoCameraShake`, `WiderFieldOfView`, graduated from Beta in 0.5.10): no
+//! camera shake, and a wider field of view. Both are the live camera's own properties (echelon.u's
+//! `ECamera`: `m_playCameraShakes`, `m_fFreeFOVOffset`), found by name in the engine's tables as
+//! round_state finds the match manager, and set again every [`EVERY`] (the camera is made anew
+//! with each map). Only this player's view changes; nothing is sent to anyone.
 
 use std::time::Duration;
 
