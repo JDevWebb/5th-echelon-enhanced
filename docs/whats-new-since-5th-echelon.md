@@ -104,7 +104,8 @@ Compared with upstream [5th Echelon 0.2.5](https://github.com/unixoide/5th-echel
   - its network runtime uses two threads instead of one per CPU core.
 - Signs in again on its own when the server says it's signed out.
 - A "data version mismatch" means the two copies' game data differs, almost always because of a mod that changes the game's files (a loose `PEC.ini` in `src\SYSTEM`, say). Copies with the same data play together, mods or not; the launcher warns when yours is modified. Steam and Ubisoft Connect copies, in any language, have the same data.
-- Crash fixes in the hook.
+- Crash fixes in the hook, including a co-op Extraction result row and overlay drawing errors, and a code check that no longer exhausts a DirectX 9 game's 32-bit address space.
+- Game options: mouse 1:1, a brighter picture, manual climbing, mouse turning that is the same at any frame rate, no camera shake, a wider field of view, a high-FPS Spy turning fix, a holographic sight fix and a quick-drop EMP.
 - `uplay.override.toml`, for tools that set up the game (see below).
 - A redesigned overlay.
 

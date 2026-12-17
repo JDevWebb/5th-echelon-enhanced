@@ -98,8 +98,9 @@ Tell us how it goes: bugs, ideas and questions are all welcome as [issues](https
 - **A guided setup:** game detection, the client installed, your account found or made with your identity, your save brought over (or a rank 5 one), then a Status card with a fix for each problem.
 - **The game's lost content:** the pre-order, DLC and Uplay-reward items and missions for every player, and the 75-SP1 pistol back in the game.
 - **An in-game overlay:** friends and what they're playing, requests, player search and blocking, chat, invites and lobby limits.
+- **Game options:** mouse 1:1, a brighter picture, manual climbing, mouse turning that is the same at any frame rate, no camera shake, a wider field of view, a high-FPS Spy turning fix, a holographic sight fix and a quick-drop EMP.
 - **One identity, every server:** no username or password to remember; friends follow you between a network's servers.
-- **Fixes for the game's own crashes,** patched in memory, and crash reports that get the rest fixed.
+- **Fixes for the game's own crashes,** patched in memory, and crash reports that get the rest fixed. The code check no longer exhausts a DirectX 9 game's 32-bit address space, which could close the game after about two minutes.
 - **Fair play:** bans that hold for the PC, report-only checks that know the public cheat tables, trainers and cheat tools by name, and match recordings the admins can replay.
 - **Linux and Steam Deck:** a native Linux launcher, and Proton and Wine support in the client.
 - **Signed updates** for the launcher and the servers, checked against the release key.
@@ -133,6 +134,7 @@ Every feature, for players and for operators: **[docs/features.md](docs/features
 |---|---|
 | **[unixoide](https://github.com/unixoide)** | Created 5th Echelon: the dedicated server, the Quazal/PRUDP/RMC implementation, the launcher, the game hook and the protocol research |
 | **[Matthias Walther (MPW1412)](https://github.com/MPW1412)** | Invites into private matches, worked out in the game itself ([#123](https://github.com/unixoide/5th-echelon/pull/123)); the DLL version parser building on any OS ([#124](https://github.com/unixoide/5th-echelon/pull/124)); the Linux findings on CD keys and many-core CPUs ([#98](https://github.com/unixoide/5th-echelon/issues/98)); joining a friend's game without an invite ([#6](https://github.com/JDevWebb/5th-echelon-enhanced/pull/6)) |
+| **[Avraham33333](https://github.com/Avraham33333)** | Wrote the high-FPS Spy turning fix ([PR #22](https://github.com/JDevWebb/5th-echelon-enhanced/pull/22)) |
 | **[Thiago (Thiagogob)](https://github.com/Thiagogob)** | Found why the game says "service not available" under Wine/Proton, and fixed it by emulating the network check Wine lacks ([#128](https://github.com/unixoide/5th-echelon/pull/128)); the reason Linux and Steam Deck work |
 | **[Sergey P. (ThirteenAG)](https://github.com/ThirteenAG)** | Contributions to upstream 5th Echelon |
 | **[koteykaby](https://github.com/koteykaby)** | Contributions to upstream 5th Echelon |

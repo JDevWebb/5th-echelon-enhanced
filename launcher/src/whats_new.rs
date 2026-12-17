@@ -59,12 +59,24 @@ pub const RELEASES: &[Release] = &[
                 rest: " now tells the server, so it records a normal close and the game's own shutdown is no longer mistaken for a crash.",
             },
             Fix {
-                lead: "Fair play's check of its own code",
-                rest: " no longer reports \"0 bytes changed\"; another player's character is no longer reported as showing your name, and unlimited ammo on pistols and crossbows (which the game itself gives) is no longer reported.",
+                lead: "A co-op Extraction crash",
+                rest: " is guarded: a result row's lookup that returns nothing now takes the game's own no-value path instead of reading through it.",
+            },
+            Fix {
+                lead: "The code check on DirectX 9",
+                rest: " no longer runs the game out of memory after about two minutes: it reads the game's code in small blocks instead of copying the whole section.",
             },
             Fix {
                 lead: "The overlay",
                 rest: " no longer ends the game if its window has gone or a frame panics: it skips the rest of that frame and tries again on the next one.",
+            },
+            Fix {
+                lead: "Fair play's check of its own code",
+                rest: " no longer reports \"0 bytes changed\", and unlimited ammo the game itself gives a weapon is no longer reported. Another player's character is no longer reported as showing your name.",
+            },
+            Fix {
+                lead: "Fair play after a connection gap",
+                rest: " no longer reads an old heartbeat as the add-on's checks having stopped when the server has not heard a game for more than three minutes. A continuous stream with missing heartbeats still reports.",
             },
         ],
     },
