@@ -100,6 +100,8 @@ mod round_state;
 mod route_check;
 mod scheme_pool_fix;
 mod speed_check;
+#[cfg(not(feature = "patch-free"))]
+mod sprint_turn_fix;
 mod storm_fix;
 mod tagging_device_fix;
 mod teams_fix;

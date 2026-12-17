@@ -10,12 +10,6 @@ use crate::commands::Launcher;
 use crate::tauri::Manager;
 use crate::tauri::WindowCall;
 
-fn sprint_option(on: bool, running: bool) -> R {
-    switch("controller_sprint_turn", "Fix slow Spy turning at high FPS", on)
-        .enabled(!running)
-        .sub("Sprint Lab targets 60 FPS sprint steering at higher frame rates in DirectX 11. Works in campaign, co-op and as a Spy in public and private matches. Merc movement stays unchanged.")
-}
-
 const NAT: [(&str, &str); 3] = [("auto", "Automatic"), ("relay", "Always through the server"), ("off", "LAN or VPN only")];
 
 fn nat_says(id: &str) -> &'static str {
@@ -717,15 +711,12 @@ impl SettingsPage {
                 .enabled(!running)
                 .sub("The game climbs and vaults over edges by itself when you sprint into them. This turns that off, so climbing is only ever manual. Takes effect the next time the game starts."),
         );
-        if let Some(on) = g.get("controller_sprint_turn").and_then(Value::as_bool) {
-            r.add(sprint_option(on, running));
-            r.add_if(running, || note("Close the game to change climbing or sprint steering."));
-        } else {
-            r.add_if(running, || note("Close the game to change automatic climbing."));
-        }
-        if let Some(error) = g.get("sprint_turn_error").and_then(Value::as_str) {
-            r.add(warn(error));
-        }
+        r.add(
+            switch("sprint_turn_fix", launcher::new_options::SPRINT_TURN_TITLE, bo(g, "sprint_turn_fix"))
+                .enabled(!running)
+                .sub(format!("{} Takes effect the next time the game starts.", launcher::new_options::SPRINT_TURN_TEXT)),
+        );
+        r.add_if(running, || note("Close the game to change automatic climbing or sprint turning."));
         r.add(
             switch("holo_sight_fix", "Holographic sight fix (Spies vs Mercs mercs)", bo(g, "holo_sight_fix"))
                 .enabled(!running)
@@ -1517,19 +1508,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::SettingsPage;
-
-    #[test]
-    fn sprint_switch_preserves_the_choice_while_blacklist_runs() {
-        for on in [false, true] {
-            for running in [false, true] {
-                let row = super::sprint_option(on, running);
-                assert_eq!(row.id, "controller_sprint_turn");
-                assert_eq!(row.kind, "switch");
-                assert_eq!(row.on, on);
-                assert_eq!(row.enabled, !running);
-            }
-        }
-    }
 
     /// Switching servers while the first server's relays are being measured must not record the
     /// new server as asked: once the probe finishes, the new one is measured.
