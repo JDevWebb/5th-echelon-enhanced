@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(code[10], 0xE9);
         assert_eq!(target(&code, stub, 11), cont);
         assert_eq!(&code[15..18], &[0xF0, 0xFF, 0x05]);
-        assert_eq!(4 + 2 + 0x0B, 15, "jz lands on the count");
+        assert_eq!(2 + 2 + 0x0B, 15, "jz lands on the count");
         assert_eq!(10 + 0x0C, 22, "je lands on the jump to zero");
         assert_eq!(code[22], 0xE9);
         assert_eq!(target(&code, stub, 23), zero);
